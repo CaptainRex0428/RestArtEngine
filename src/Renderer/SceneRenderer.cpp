@@ -1933,29 +1933,76 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     std::memcpy(&projectionValues, cameraView.projection.data(), sizeof(projectionValues));
     const XMMATRIX view = XMLoadFloat4x4(&viewValues);
     XMMATRIX projection = XMLoadFloat4x4(&projectionValues);
+    const XMMATRIX unjitteredViewProjection = view * projection;
     const XMVECTOR eye = XMVectorSet(cameraView.position[0], cameraView.position[1], cameraView.position[2], 1);
     const bool wantsRayScene = !state.native12 && (settings.rayTracing || settings.shadowMethod == ShadowMethod::AnalyticRay);
     const auto lighting = gatherLighting(world, settings.lightIntensity);
-    const bool hardwareImageExpected = diagnosticMainScene && settings.hardwareRayTracing &&
-        state.hardwarePipelineReady && state.hardwareRayTracing && state.hardwareRayTracing->supported() &&
-        !state.hardwareRuntimeFailed && std::all_of(world.actors.begin(),world.actors.end(),[&](const scene::Actor& actor) {
-            if (!actor.visible || actor.light || actor.camera || !validTransform(actor)) return true;
-            const auto* mesh=assets.findMesh(actor.mesh.meshId);
-            if (!mesh) return true;
-            bool compatible=true;
-            meshAttributes::sections(*mesh,[&](std::uint32_t,std::uint32_t count,std::uint32_t slot) {
-                const auto* material=resolveMaterial(assets,actor.mesh.materialForSlot(*mesh,slot),materialOverride);
-                if(count && material && !material->hardwareDepthCompatible()) compatible=false;
-            });
-            return compatible;
+    const bool rasterGiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace ||
+        isProbeGi(settings.globalIllumination.method);
+    // A visible material with a raster-only depth state keeps hardware primary
+    // visibility and GI inconsistent with the raster receiver. The request is
+    // retained and the reason is reported; the raster path still renders.
+    bool hardwareDepthCompatible = true;
+    const assets::MaterialAsset* incompatibleDepthMaterial = nullptr;
+    for (const auto& actor : world.actors) {
+        if (actor.light || !actor.visible || !validTransform(actor)) continue;
+        const auto* mesh = assets.findMesh(actor.mesh.meshId);
+        if (!mesh || mesh->indices.empty()) continue;
+        meshAttributes::sections(*mesh, [&](std::uint32_t, std::uint32_t count, std::uint32_t slot) {
+            const auto* material = resolveMaterial(assets, actor.mesh.materialForSlot(*mesh, slot), materialOverride);
+            if (count && material && !material->hardwareDepthCompatible()) {
+                hardwareDepthCompatible = false; incompatibleDepthMaterial = material;
+            }
         });
-    const auto aaPolicy = state.resolveAntiAliasing(settings,hardwareImageExpected);
+        if (!hardwareDepthCompatible) break;
+    }
+    const bool hardwareBackendAllowed = state.native12
+        ? (state.hardwareRayTracing && state.hardwareRayTracing->nativeMode())
+        : state.backendSelection.allowD3D12Bridge;
+    if (diagnosticMainScene) {
+        if (hardwareDepthCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
+        state.hardwareDepthWasCompatible = hardwareDepthCompatible;
+        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareDepthCompatible) {
+            state.hardwareStatus = "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
+                "' uses a raster-only depth state. Use ZTest Less/LessEqual and ZWrite On for DXR/GI.";
+            if (settings.globalIllumination.method != GlobalIlluminationMethod::Disabled)
+                state.giStatus.reason = state.hardwareStatus;
+        }
+    }
+    // Resolve per-frame capabilities, then compose the pass list declaratively.
+    // Everything below executes what the declaration contains; no pass is
+    // reached through a hidden branch outside this list.
+    const bool realtimeGiRequested = settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing &&
+        settings.globalIllumination.mode == GlobalIlluminationMode::Realtime;
+    const bool rasterShadowMap = settings.shadowMethod != ShadowMethod::AnalyticRay &&
+        settings.shadowMethod != ShadowMethod::Disabled &&
+        (lighting.info[1] < .5f || lighting.info[2] >= 0);
+    const bool debugGiIndirect = settings.debugView == 11;
+    const bool debugGiProbes = settings.debugView == 12;
+    const bool deferredGiView = diagnosticMainScene && settings.path == RenderPath::Deferred;
+    const bool rasterGiLightingView = deferredGiView && (settings.debugView == 0 || debugGiIndirect);
+    const bool ssgiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace;
+    const bool ddgiMethod = isProbeGi(settings.globalIllumination.method);
+    const bool screenSpaceGi = ssgiMethod && rasterGiLightingView &&
+        (settings.globalIllumination.indirectDiffuse || settings.globalIllumination.indirectSpecular);
+    const bool updateProbeGrid = ddgiMethod && deferredGiView &&
+        ((rasterGiLightingView && settings.globalIllumination.indirectDiffuse) || debugGiProbes);
+    const bool rasterSpecular = rasterGiMethod && rasterGiLightingView &&
+        settings.globalIllumination.indirectSpecular;
+    const bool probeGridGi = updateProbeGrid || (ddgiMethod && rasterSpecular);
+    const bool dxrAvailable = diagnosticMainScene && hardwareDepthCompatible && hardwareBackendAllowed &&
+        settings.hardwareRayTracing && state.hardwarePipelineReady && state.hardwareRayTracing &&
+        state.hardwareRayTracing->supported() && !state.hardwareRuntimeFailed;
+    const bool hardwareReflection = dxrAvailable && rasterSpecular && settings.hardwareRayTracingReflections;
+    const bool screenSpaceSpecular = rasterSpecular && !hardwareReflection;
+    // Projection jitter is safe for world-space DXR probes. Only dispatches
+    // that produce a camera image require the raster camera to remain fixed.
+    const bool hardwareImage = hardwareReflection || (dxrAvailable && !rasterGiMethod);
+    const auto aaPolicy = state.resolveAntiAliasing(settings, hardwareImage);
     const bool antiAliasing = aaPolicy.effective != AntiAliasingMethod::Disabled;
     const bool temporalAntiAliasing = aaPolicy.effective == AntiAliasingMethod::TAA;
     const XMFLOAT4 aaViewport(static_cast<float>(viewportX),static_cast<float>(viewportY),
         static_cast<float>(viewportWidth),static_cast<float>(viewportHeight));
-    const bool rasterGiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace ||
-        isProbeGi(settings.globalIllumination.method);
     if (antiAliasing) state.ensureAntiAliasingTargets(targetWidth,targetHeight,temporalAntiAliasing);
     if (temporalAntiAliasing)
         state.prepareTemporalAntiAliasing(settings,world,assets,materialOverride,cameraView,lighting,aaViewport,projection);
@@ -1964,7 +2011,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.aaStatus = aaPolicy;
         state.aaStatus.historyRevision = state.aaHistoryRevision;
     }
-    const auto aaConstants = state.antiAliasingConstants(settings,cameraView,view*projection,aaViewport);
+    const auto aaConstants = state.antiAliasingConstants(settings,cameraView,view*projection,unjitteredViewProjection,aaViewport);
     state.raySceneActive = wantsRayScene;
     if (wantsRayScene) state.rayLastUsed = Impl::Clock::now();
     if (wantsRayScene && !state.prepareRayTriangles(world, assets, error, materialOverride)) return false;
@@ -2062,62 +2109,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         }
     }
     state.uploadConstants(state.shadowBuffer, shadowData);
-    // A visible material with a raster-only depth state keeps hardware primary
-    // visibility and GI inconsistent with the raster receiver. The request is
-    // retained and the reason is reported; the raster path still renders.
-    bool hardwareDepthCompatible = true;
-    const assets::MaterialAsset* incompatibleDepthMaterial = nullptr;
-    for (const auto& actor : world.actors) {
-        if (actor.light || !actor.visible || !validTransform(actor)) continue;
-        const auto* mesh = assets.findMesh(actor.mesh.meshId);
-        if (!mesh || mesh->indices.empty()) continue;
-        meshAttributes::sections(*mesh, [&](std::uint32_t, std::uint32_t count, std::uint32_t slot) {
-            const auto* material = resolveMaterial(assets, actor.mesh.materialForSlot(*mesh, slot), materialOverride);
-            if (count && material && !material->hardwareDepthCompatible()) {
-                hardwareDepthCompatible = false; incompatibleDepthMaterial = material;
-            }
-        });
-        if (!hardwareDepthCompatible) break;
-    }
-    const bool hardwareBackendAllowed = state.native12
-        ? (state.hardwareRayTracing && state.hardwareRayTracing->nativeMode())
-        : state.backendSelection.allowD3D12Bridge;
-    if (diagnosticMainScene) {
-        if (hardwareDepthCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
-        state.hardwareDepthWasCompatible = hardwareDepthCompatible;
-        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareDepthCompatible) {
-            state.hardwareStatus = "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
-                "' uses a raster-only depth state. Use ZTest Less/LessEqual and ZWrite On for DXR/GI.";
-            if (settings.globalIllumination.method != GlobalIlluminationMethod::Disabled)
-                state.giStatus.reason = state.hardwareStatus;
-        }
-    }
-    // Resolve per-frame capabilities, then compose the pass list declaratively.
-    // Everything below executes what the declaration contains; no pass is
-    // reached through a hidden branch outside this list.
-    const bool realtimeGiRequested = settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing &&
-        settings.globalIllumination.mode == GlobalIlluminationMode::Realtime;
-    const bool rasterShadowMap = settings.shadowMethod != ShadowMethod::AnalyticRay &&
-        settings.shadowMethod != ShadowMethod::Disabled &&
-        (lighting.info[1] < .5f || lighting.info[2] >= 0);
-    const bool debugGiIndirect = settings.debugView == 11;
-    const bool debugGiProbes = settings.debugView == 12;
-    const bool deferredGiView = diagnosticMainScene && settings.path == RenderPath::Deferred;
-    const bool rasterGiLightingView = deferredGiView && (settings.debugView == 0 || debugGiIndirect);
-    const bool ssgiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace;
-    const bool ddgiMethod = isProbeGi(settings.globalIllumination.method);
-    const bool screenSpaceGi = ssgiMethod && rasterGiLightingView &&
-        (settings.globalIllumination.indirectDiffuse || settings.globalIllumination.indirectSpecular);
-    const bool updateProbeGrid = ddgiMethod && deferredGiView &&
-        ((rasterGiLightingView && settings.globalIllumination.indirectDiffuse) || debugGiProbes);
-    const bool rasterSpecular = rasterGiMethod && rasterGiLightingView &&
-        settings.globalIllumination.indirectSpecular;
-    const bool probeGridGi = updateProbeGrid || (ddgiMethod && rasterSpecular);
-    const bool dxrAvailable = diagnosticMainScene && hardwareDepthCompatible && hardwareBackendAllowed &&
-        settings.hardwareRayTracing && state.hardwarePipelineReady && state.hardwareRayTracing &&
-        state.hardwareRayTracing->supported() && !state.hardwareRuntimeFailed;
-    const bool hardwareReflection = dxrAvailable && rasterSpecular && settings.hardwareRayTracingReflections;
-    const bool screenSpaceSpecular = rasterSpecular && !hardwareReflection;
     RayConstants rays{};
     // The exact mirror path is limited to small scenes fully represented by
     // the existing built-in primitive contract. Partial lists use the voxel path.
@@ -2177,8 +2168,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool primitiveReflections = screenSpaceSpecular && rays.info.z > 0.5f;
     const bool worldReflectionFallback = screenSpaceSpecular && !primitiveReflections;
     const bool hardwareProbeGi = dxrAvailable && updateProbeGrid && !worldProbeGi;
-    const bool hardwareTransport = hardwareReflection || hardwareProbeGi ||
-        (dxrAvailable && !rasterGiMethod);
+    const bool hardwareTransport = hardwareImage || hardwareProbeGi;
     const bool realtimeIndirect = hardwareTransport && realtimeGiRequested &&
         (settings.debugView == 0 || debugGiIndirect);
     const bool probeFallbackGi = screenSpaceGi && !hardwareReflection;
@@ -2691,13 +2681,15 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             frame.timingFrameId = (state.collectingDiagnostics && (hardwareProbeGi || hardwareReflection))
                 ? state.diagnosticFrame.frameId : 0;
             frame.lighting = lighting;
-            std::memcpy(frame.sceneConstants.data(), &data, sizeof(data));
+            SceneConstants hardwareScene = data;
+            XMStoreFloat4x4(&hardwareScene.viewProjection, unjitteredViewProjection);
+            std::memcpy(frame.sceneConstants.data(), &hardwareScene, sizeof(hardwareScene));
             frame.sceneConstants[31] = settings.hardwareRayTracingReflections ? 1.0f : 0.0f;
             // Material footprint calculations need the actual viewport extent.
             frame.sceneConstants[32] = static_cast<float>(viewportWidth);
             frame.sceneConstants[33] = static_cast<float>(viewportHeight);
             XMFLOAT4X4 inverseViewProjection;
-            XMStoreFloat4x4(&inverseViewProjection, XMMatrixInverse(nullptr, view * projection));
+            XMStoreFloat4x4(&inverseViewProjection, XMMatrixInverse(nullptr, unjitteredViewProjection));
             std::memcpy(frame.inverseViewProjection.data(), &inverseViewProjection, sizeof(inverseViewProjection));
             frame.width = static_cast<std::uint32_t>(viewportWidth);
             frame.height = static_cast<std::uint32_t>(viewportHeight);
@@ -3231,7 +3223,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         }
         case RenderPassKind::AntiAliasingPresent: {
             state.beginDiagnosticPass(pass.name);
-            state.presentTemporalAntiAliasing(destinationImage,aaConstants,view*XMLoadFloat4x4(&projectionValues));
+            state.presentTemporalAntiAliasing(destinationImage,aaConstants,unjitteredViewProjection);
             break;
         }
         case RenderPassKind::SelectionComposite: {

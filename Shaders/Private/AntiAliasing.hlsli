@@ -27,26 +27,41 @@ float4 AaBilinear(Texture2D<float4> image, float2 p)
     return lerp(lerp(image.Load(int3(AaClampPixel(i), 0)), image.Load(int3(AaClampPixel(i + int2(1,0)), 0)), t.x),
                 lerp(image.Load(int3(AaClampPixel(i + int2(0,1)), 0)), image.Load(int3(AaClampPixel(i + 1), 0)), t.x), t.y);
 }
-float AaLuma(float3 color) { return dot(color, float3(0.299,0.587,0.114)); }
+float3 AaColor(int2 p) { return aaSource.Load(int3(AaClampPixel(p), 0)).rgb; }
 
 float4 PSFXAA(FullscreenOutput input) : SV_TARGET
 {
     const float2 p = input.position.xy;
-    const float3 center = aaSource.Load(int3(int2(p),0)).rgb;
-    const float m = AaLuma(center);
-    const float n = AaLuma(AaBilinear(aaSource, p + float2(0,-1)).rgb);
-    const float s = AaLuma(AaBilinear(aaSource, p + float2(0,1)).rgb);
-    const float w = AaLuma(AaBilinear(aaSource, p + float2(-1,0)).rgb);
-    const float e = AaLuma(AaBilinear(aaSource, p + float2(1,0)).rgb);
+    const int2 pixel = int2(p);
+    const float3 center = AaColor(pixel);
+    const float3 north = AaColor(pixel + int2(0,-1)), south = AaColor(pixel + int2(0,1));
+    const float3 west = AaColor(pixel + int2(-1,0)), east = AaColor(pixel + int2(1,0));
+    const float3 span = max(center,max(max(north,south),max(west,east))) -
+        min(center,min(min(north,south),min(west,east)));
+    // Dark coloured boundaries can be almost isoluminant. Choose one signed
+    // contrast signal for the whole edge search, including its two endpoints.
+    float3 axis = float3(0.299,0.587,0.114);
+    const float3 channelSpan = span * float3(0.85,1.0,0.65);
+    const float strongest = max(channelSpan.x,max(channelSpan.y,channelSpan.z));
+    if (strongest < 2.0 / 255.0) return float4(center,1);
+    const float lumM = dot(center,axis), lumN = dot(north,axis), lumS = dot(south,axis);
+    const float lumW = dot(west,axis), lumE = dot(east,axis);
+    const float lumSpan = max(lumM,max(max(lumN,lumS),max(lumW,lumE))) -
+        min(lumM,min(min(lumN,lumS),min(lumW,lumE)));
+    if (lumSpan < 0.7 * strongest)
+        axis = channelSpan.y == strongest ? float3(0,1,0) :
+            (channelSpan.x == strongest ? float3(1,0,0) : float3(0,0,1));
+    const float m = dot(center,axis), n = dot(north,axis), s = dot(south,axis);
+    const float w = dot(west,axis), e = dot(east,axis);
     const float minimum = min(m,min(min(n,s),min(w,e)));
     const float maximum = max(m,max(max(n,s),max(w,e)));
     const float range = maximum-minimum;
-    if (range < max(0.0312,maximum*0.125)) return float4(center,1);
+    if (range < max(2.0 / 255.0,maximum*0.0625)) return float4(center,1);
 
-    const float nw = AaLuma(AaBilinear(aaSource,p+float2(-1,-1)).rgb);
-    const float ne = AaLuma(AaBilinear(aaSource,p+float2(1,-1)).rgb);
-    const float sw = AaLuma(AaBilinear(aaSource,p+float2(-1,1)).rgb);
-    const float se = AaLuma(AaBilinear(aaSource,p+float2(1,1)).rgb);
+    const float nw = dot(AaColor(pixel+int2(-1,-1)),axis);
+    const float ne = dot(AaColor(pixel+int2(1,-1)),axis);
+    const float sw = dot(AaColor(pixel+int2(-1,1)),axis);
+    const float se = dot(AaColor(pixel+int2(1,1)),axis);
     const float horizontal = abs(nw+sw-2*w)+2*abs(n+s-2*m)+abs(ne+se-2*e);
     const float vertical = abs(nw+ne-2*n)+2*abs(w+e-2*m)+abs(sw+se-2*s);
     const bool edgeHorizontal = horizontal >= vertical;
@@ -64,12 +79,12 @@ float4 PSFXAA(FullscreenOutput input) : SV_TARGET
     [unroll] for (int step = 0; step < 10; ++step)
     {
         if (!foundA) {
-            deltaA = AaLuma(AaBilinear(aaSource,edge-tangent*distanceA).rgb)-edgeMean;
+            deltaA = dot(AaBilinear(aaSource,edge-tangent*distanceA).rgb,axis)-edgeMean;
             foundA = abs(deltaA)>=gradient*0.25;
             if (!foundA) distanceA+=step<4 ? 1.0 : 2.0;
         }
         if (!foundB) {
-            deltaB = AaLuma(AaBilinear(aaSource,edge+tangent*distanceB).rgb)-edgeMean;
+            deltaB = dot(AaBilinear(aaSource,edge+tangent*distanceB).rgb,axis)-edgeMean;
             foundB = abs(deltaB)>=gradient*0.25;
             if (!foundB) distanceB+=step<4 ? 1.0 : 2.0;
         }
@@ -99,6 +114,11 @@ float4 PSTAA(FullscreenOutput input) : SV_TARGET
     world /= max(abs(world.w),1e-8)*(world.w<0 ? -1 : 1);
     const bool background = depth>=1.0;
     const float linearDepth = background ? 0 : min(65504.0,max(0.0,dot(world.xyz-aaCurrentEye.xyz,aaCurrentForward.xyz)));
+    // An unchanged camera maps every subsample back to this exact output
+    // pixel. Alternating foreground, background and narrow reflection hits
+    // are its coverage samples. Scene edits already invalidate this history.
+    if (aaParameters.y > 0.5 && aaCurrentEye.w > 0.5)
+        return float4(lerp(aaHistory.Load(int3(p,0)).rgb, current, aaParameters.x), linearDepth);
     float3 outputColor = PSFXAA(input).rgb;
     if (aaParameters.y>0.5)
     {

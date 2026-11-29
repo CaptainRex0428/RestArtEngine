@@ -1228,7 +1228,7 @@ int wmain(int argc, wchar_t** argv) {
         if (aaSelfTest) {
             if (aaUiSelfTest) {
                 if (!runAntiAliasingUiSmoke(renderer, ui, editor, project, captureDir, error)) throw std::runtime_error(error);
-            } else runAntiAliasingSmoke(renderer, captureDir);
+            } else runAntiAliasingSmoke(renderer, captureDir, editor.world(), editor.assets());
             return 0;
         }
         if (cameraSelfTest) {

@@ -6,6 +6,7 @@ AntiAliasingStatus aaStatus;
 bool aaHistoryValid = false;
 unsigned aaHistoryRead = 0;
 std::uint32_t aaHistoryFrames = 0;
+unsigned aaJitterIndex = 0;
 std::uint64_t aaHistoryRevision = 0, aaSceneKey = 0;
 GlobalIlluminationSettings aaPreviousGi{};
 XMFLOAT4X4 aaPreviousViewProjection{};
@@ -21,6 +22,7 @@ static float aaHalton(unsigned index, unsigned base) {
 void invalidateAntiAliasing() {
     aaHistoryValid = false;
     aaHistoryFrames = 0;
+    aaJitterIndex = 0;
     ++aaHistoryRevision;
 }
 
@@ -50,7 +52,11 @@ std::uint64_t antiAliasingSceneKey(const SceneSettings& settings, const scene::W
     const auto value = [&](const auto& item) { bytes(&item,sizeof(item)); };
     value(revision); value(settings.viewId); value(settings.path); value(settings.shadowMethod);
     value(settings.rayTracing); value(settings.frustumCulling);
-    if (!linearGi) { value(settings.exposure); value(settings.debugView); }
+    if (!linearGi) {
+        value(settings.exposure); value(settings.debugView);
+        value(settings.hardwareRayTracing); value(settings.hardwareRayTracingShadows);
+        value(settings.hardwareRayTracingReflections);
+    }
     value(settings.roughness); value(settings.metallic); value(settings.baseColor);
     value(settings.antiAliasing.temporalCurrentWeight); value(viewport); value(world.blackBackground);
     value(lighting); value(camera.projection);
@@ -120,7 +126,7 @@ void prepareTemporalAntiAliasing(const SceneSettings& settings, const scene::Wor
     aaPreviousGi = settings.globalIllumination;
     aaSceneKey = key;
     // Apply clip-space offsets to x/y using w, for perspective and orthographic.
-    const unsigned sample = aaHistoryFrames % 16 + 1;
+    const unsigned sample = aaJitterIndex + 1;
     const float jitterX = (aaHalton(sample,2)-.5f)*2/viewport.z;
     const float jitterY = (aaHalton(sample,3)-.5f)*2/viewport.w;
     aaJitterPixels = XMFLOAT2(jitterX*viewport.z*.5f,-jitterY*viewport.w*.5f);
@@ -130,11 +136,15 @@ void prepareTemporalAntiAliasing(const SceneSettings& settings, const scene::Wor
 }
 
 AntiAliasingConstants antiAliasingConstants(const SceneSettings& settings, const camera::View& camera,
-    const XMMATRIX& viewProjection, const XMFLOAT4& viewport) const {
+    const XMMATRIX& viewProjection, const XMMATRIX& unjitteredViewProjection, const XMFLOAT4& viewport) const {
     AntiAliasingConstants result{};
     XMStoreFloat4x4(&result.inverseViewProjection,XMMatrixInverse(nullptr,viewProjection));
     result.previousViewProjection = aaPreviousViewProjection;
-    result.currentEye = XMFLOAT4(camera.position[0],camera.position[1],camera.position[2],0);
+    XMFLOAT4X4 stableViewProjection;
+    XMStoreFloat4x4(&stableViewProjection, unjitteredViewProjection);
+    const bool stationary = aaHistoryValid &&
+        std::memcmp(&stableViewProjection,&aaPreviousViewProjection,sizeof(stableViewProjection)) == 0;
+    result.currentEye = XMFLOAT4(camera.position[0],camera.position[1],camera.position[2],stationary ? 1.0f : 0.0f);
     result.currentForward = XMFLOAT4(camera.forward[0],camera.forward[1],camera.forward[2],0);
     result.previousEye = aaPreviousEye; result.previousForward = aaPreviousForward;
     result.viewport = viewport;
@@ -179,6 +189,7 @@ void presentTemporalAntiAliasing(const rhi::TextureHandle& target, const AntiAli
     aaHistoryRead = 1-aaHistoryRead;
     aaHistoryValid = true;
     aaHistoryFrames = std::min(aaHistoryFrames+1,65536u);
+    aaJitterIndex = (aaJitterIndex + 1) % 16;
     XMStoreFloat4x4(&aaPreviousViewProjection,viewProjection);
     aaPreviousEye = aaData.currentEye; aaPreviousForward = aaData.currentForward;
     aaStatus.accumulatedFrames = aaHistoryFrames;

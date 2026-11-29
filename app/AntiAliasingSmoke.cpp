@@ -99,7 +99,7 @@ Pixels downsampleReference(const Pixels& high) {
 // Build the same edge ROI for every method, from the independent 4x reference.
 // Include a one-pixel ring around high contrast edges so blur cannot improve
 // the score simply by moving an edge outside the measured pixels.
-std::vector<bool> edgeMask(const Pixels& reference) {
+std::vector<bool> edgeMask(const Pixels& reference, int threshold = 32) {
     std::vector<bool> result(static_cast<std::size_t>(width) * height, false);
     for (std::uint32_t y = 2; y + 2 < height; ++y)
         for (std::uint32_t x = 2; x + 2 < width; ++x) {
@@ -108,7 +108,7 @@ std::vector<bool> edgeMask(const Pixels& reference) {
                 const auto at = (static_cast<std::size_t>(int(y) + dy) * width + int(x) + dx) * 4;
                 low = std::min(low, int(reference[at])); high = std::max(high, int(reference[at]));
             }
-            if (high - low > 32) result[static_cast<std::size_t>(y) * width + x] = true;
+            if (high - low > threshold) result[static_cast<std::size_t>(y) * width + x] = true;
         }
     return result;
 }
@@ -122,7 +122,7 @@ double edgeError(const Pixels& image, const Pixels& reference, const std::vector
             error += std::abs(int(image[p * 4 + c]) - int(reference[p * 4 + c]));
         ++count;
     }
-    require(count > 500, "Supersampling fixture has too few visible edges.");
+    require(count > 100, "Supersampling fixture has too few visible edges.");
     return error / (count * 3);
 }
 
@@ -156,7 +156,8 @@ rae::assets::MeshAsset edgeMesh() {
 } // namespace
 
 void runAntiAliasingSmoke(rae::renderer::SceneRenderer& renderer,
-    const std::filesystem::path& outputDirectory) {
+    const std::filesystem::path& outputDirectory, const rae::scene::World& projectWorld,
+    const rae::assets::AssetLibrary& projectAssets) {
     using namespace rae;
     using AA = renderer::AntiAliasingMethod;
     using Pass = renderer::RenderPassKind;
@@ -227,9 +228,11 @@ void runAntiAliasingSmoke(rae::renderer::SceneRenderer& renderer,
             require(renderer.ensureSceneTargetSize(w, h, error), error);
             settings.viewportWidth = static_cast<int>(w); settings.viewportHeight = static_cast<int>(h);
         };
+        const scene::World* renderWorld = &world;
+        const assets::AssetLibrary* renderLibrary = &library;
         const auto render = [&](bool read = true) {
             FrameScope frame;
-            require(renderer.render(settings, world, library, error), error);
+            require(renderer.render(settings, *renderWorld, *renderLibrary, error), error);
             auto pixels = read ? readScene(renderer, settings.viewportWidth, settings.viewportHeight) : Pixels{};
             require(renderer.present(false, error), error);
             return pixels;
@@ -248,6 +251,89 @@ void runAntiAliasingSmoke(rae::renderer::SceneRenderer& renderer,
             require(hasPass(renderer, Pass::AntiAliasingPresent) == (effective == AA::TAA),
                 "Formal pipeline does not present the AA result.");
         };
+
+        const auto edgeSettings = settings;
+        for (const auto* actorName : {"Mirror sphere", "Satin sphere"}) {
+            const auto mirror = std::find_if(projectWorld.actors.begin(), projectWorld.actors.end(),
+                [&](const scene::Actor& actor) { return actor.visible && actor.name == actorName; });
+            if (mirror == projectWorld.actors.end()) continue;
+            const std::string prefix = mirror->name == "Mirror sphere" ? "cornell-mirror" : "cornell-satin";
+            renderWorld = &projectWorld;
+            renderLibrary = &projectAssets;
+            settings = renderer::SceneSettings{};
+            settings.editorViewport = true;
+            settings.path = renderer::RenderPath::Deferred;
+            settings.hardwareRayTracing = settings.hardwareRayTracingShadows = true;
+            settings.hardwareRayTracingReflections = false;
+            settings.globalIllumination.method = renderer::GlobalIlluminationMethod::SoftwareWorld;
+            settings.globalIllumination.indirectDiffuse = false;
+            settings.globalIllumination.indirectSpecular = true;
+            settings.exposure = .38f;
+            settings.cameraYaw = settings.cameraPitch = 0;
+            settings.cameraDistance = 1.75f;
+            settings.cameraLens.verticalFovDegrees = 50;
+            std::copy_n(mirror->transform.position, 3, settings.cameraTarget);
+            settings.antiAliasing.method = AA::Disabled;
+            setSize(width * referenceScale, height * referenceScale);
+            const auto reference = downsampleReference(render());
+            setSize(width, height);
+            const auto off = render();
+            settings.antiAliasing.method = AA::FXAA;
+            const auto fxaa = render();
+            expectAA(AA::FXAA, AA::FXAA);
+            settings.antiAliasing.method = AA::TAA;
+            const auto taa = accumulate(48);
+            expectAA(AA::TAA, AA::TAA);
+            require(renderer.globalIlluminationStatus().softwareReflectionGeometry ==
+                renderer::SoftwareReflectionGeometry::Primitives && renderer.antiAliasingStatus().accumulatedFrames >= 48,
+                "Cornell mirror did not use primitive reflections and retain temporal samples.");
+
+            // The centered sphere projects to a circle. Separate its silhouette
+            // from dark material boundaries inside the reflection, so a smooth
+            // outer ring cannot conceal jagged reflected geometry.
+            const double radius = mirror->transform.scale[0];
+            const double distance = settings.cameraDistance;
+            const double radiusPixels = .5 * height / std::tan(25.0 * 3.141592653589793 / 180.0) *
+                radius / std::sqrt(distance * distance - radius * radius);
+            std::vector<bool> silhouette(width * height), reflection(width * height);
+            for (unsigned y = 1; y + 1 < height; ++y) for (unsigned x = 1; x + 1 < width; ++x) {
+                const std::size_t p = y * width + x;
+                const double r = std::hypot(x + .5 - .5 * width, y + .5 - .5 * height);
+                silhouette[p] = std::abs(r - radiusPixels) < 2.5;
+                if (r > radiusPixels - 4) continue;
+                int contrast = 0, brightest = 0;
+                for (unsigned c = 0; c < 3; ++c) {
+                    int low = 255, high = 0;
+                    for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                        const int value = reference[4 * ((int(y) + dy) * width + int(x) + dx) + c];
+                        low = std::min(low, value);
+                        high = std::max(high, value);
+                    }
+                    contrast = std::max(contrast, high - low);
+                    brightest = std::max(brightest, high);
+                }
+                reflection[p] = contrast >= 10 && brightest < 128;
+            }
+            savePixels(output / (prefix + "-reference.bmp"), reference, width, height);
+            savePixels(output / (prefix + "-off.bmp"), off, width, height);
+            savePixels(output / (prefix + "-fxaa.bmp"), fxaa, width, height);
+            savePixels(output / (prefix + "-taa.bmp"), taa, width, height);
+            const auto checkMirrorEdges = [&](const std::string& region, const std::vector<bool>& mask) {
+                const double aliasedError = edgeError(off, reference, mask);
+                const double spatialError = edgeError(fxaa, reference, mask);
+                const double temporalError = edgeError(taa, reference, mask);
+                report["quality"].push_back({{"path", region}, {"off", aliasedError}, {"fxaa", spatialError},
+                    {"taa_48_frames", temporalError}, {"edge_pixels", std::count(mask.begin(), mask.end(), true)}});
+                saveReport();
+                require(spatialError < aliasedError && temporalError < aliasedError,
+                    region + " failed to improve on the single-sample raster result.");
+            };
+            checkMirrorEdges(prefix + "-silhouette", silhouette);
+            checkMirrorEdges(prefix + "-dark-reflections", reflection);
+        }
+        settings = edgeSettings;
+        renderWorld = &world;
+        renderLibrary = &library;
 
         for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
             settings.path = path;
@@ -484,8 +570,29 @@ void runAntiAliasingSmoke(rae::renderer::SceneRenderer& renderer,
         savePixels(output / "hot-compile-retained.bmp", retainedImage, width, height);
         pass("Valid hot compilation updates pixels/resets history; invalid candidates retain revision and pixels");
 
+        require(renderer.applyShaderSource(identitySource, error), error);
+        // A dark saturated edge remains visible even when its luminance
+        // contrast falls below the fixed threshold of a bright-edge fixture.
+        auto& darkRed = library.materials.front();
+        darkRed.baseColor[0] = .012f;
+        darkRed.baseColor[1] = darkRed.baseColor[2] = 0;
+        settings.exposure = 1;
+        settings.antiAliasing.method = AA::Disabled;
+        setSize(width * referenceScale, height * referenceScale);
+        const auto darkReference = downsampleReference(render());
+        setSize(width, height);
+        const auto darkOff = render();
+        settings.antiAliasing.method = AA::FXAA;
+        const auto darkFxaa = render();
+        const auto darkMask = edgeMask(darkReference, 3);
+        const double darkOffError = edgeError(darkOff, darkReference, darkMask);
+        const double darkFxaaError = edgeError(darkFxaa, darkReference, darkMask);
+        report["quality"].push_back({{"path", "dark-red-silhouette"}, {"off", darkOffError},
+            {"fxaa", darkFxaaError}, {"edge_pixels", std::count(darkMask.begin(), darkMask.end(), true)}});
+        saveReport();
+        require(darkOffError > .1 && darkFxaaError < darkOffError * .97,
+            "FXAA missed dark chromatic silhouettes against the supersampled reference.");
         if (renderer.hardwareRayTracingSupported()) {
-            require(renderer.applyShaderSource(identitySource, error), error);
             settings.debugView = 0;
             settings.hardwareRayTracing = true;
             settings.antiAliasing.method = AA::TAA;
@@ -517,6 +624,20 @@ void runAntiAliasingSmoke(rae::renderer::SceneRenderer& renderer,
                 "AA caused realtime GI history to reset on every frame.");
             require(renderer.hardwareRayTracingDispatchCount() > dispatchBefore,
                 "GI policy check did not execute any hardware ray-tracing dispatches.");
+            settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ProbeGrid;
+            settings.globalIllumination.indirectDiffuse = settings.globalIllumination.indirectSpecular = true;
+            settings.hardwareRayTracingReflections = false;
+            accumulate(4);
+            expectAA(AA::TAA, AA::TAA);
+            const auto probesOnly = renderer.globalIlluminationStatus();
+            require(probesOnly.usesHardwareProbeTrace && !probesOnly.usesHardwareReflections &&
+                renderer.antiAliasingStatus().accumulatedFrames >= 4,
+                "DXR probes with raster reflections did not preserve temporal sampling.");
+            settings.hardwareRayTracingReflections = true;
+            render(false);
+            expectAA(AA::TAA, AA::FXAA);
+            require(renderer.globalIlluminationStatus().usesHardwareReflections,
+                "Enabling DXR reflections did not activate the pixel-aligned reflection path.");
             report["dxr"] = "executed";
             pass("Progressive GI bypasses AA; realtime GI explains TAA-to-FXAA fallback without jitter resets");
         } else {
