@@ -32,6 +32,7 @@ void setTheme(EditorTheme theme);
 // consistent; the outline fields are editor-only and never reach scene data.
 struct UiPreferences {
     EditorTheme theme = EditorTheme::Black;
+    bool vsync = true;
     // Shared by the import picker and external file drops. Successful FBX
     // imports report skipped zero-area triangles; disabling rejects the source.
     bool importSkipDegenerateTriangles = true;

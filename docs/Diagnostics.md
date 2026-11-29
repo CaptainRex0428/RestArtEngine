@@ -10,6 +10,8 @@ CPU Trace、Runtime 消息、Frame Inspector、GPU Pass 计时已接入 D3D11 �
 
 ## 工具的职责
 
+测量编辑器帧率时，可运行 `RestArtEngine --project <工程> --frames 240 --vsync --trace-output frames.json`。使用相同相机、视口尺寸和 GI 设置，跳过预热帧，按连续应用帧的开始时间计算实际帧间隔。控制台同时报告场景目标尺寸和最近一次完成的 GPU 计时。GPU 场景耗时只覆盖渲染命令，应用帧间隔还包括编辑器、队列等待和呈现。`--no-vsync` 可单次关闭垂直同步。编辑器内切换 VSync 会保存到用户偏好。
+
 | 工具 | 回答的问题 | 当前行为 |
 | --- | --- | --- |
 | Profiler / Trace | 哪一段工作耗时，卡顿发生在哪一帧？ | CPU 线程时间线、嵌套 Scope、包含/自身耗时聚合、帧耗时和 Trace JSON；D3D11 / D3D12 实际 GPU Pass 时间戳。 |

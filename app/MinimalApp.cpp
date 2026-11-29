@@ -751,6 +751,7 @@ int wmain(int argc, wchar_t** argv) {
     unsigned giCaptureWidth = 1281, giCaptureHeight = 721;
     bool renderScaleTest = false, materialRenderStateTest = false, lightingSelfTest = false, meshAttributesSelfTest = false, cameraSelfTest = false;
     std::optional<bool> hardwareRtOverride;
+    std::optional<bool> vsyncOverride;
     std::optional<MainRenderBackend> backendOverride;
     std::optional<bool> backendFallbackOverride;
     bool temporaryCaptures = false, explicitCaptureDir = false, disableGc = false;
@@ -828,6 +829,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == "--allow-backend-fallback") backendFallbackOverride = true;
             else if (arg == "--no-backend-fallback") backendFallbackOverride = false;
             else if (arg == "--no-ui") showUI = false;
+            else if (arg == "--vsync") vsyncOverride = true;
+            else if (arg == "--no-vsync") vsyncOverride = false;
             else if (arg == "--forward") settings.path = RenderPath::Forward;
             else if (arg == "--deferred") settings.path = RenderPath::Deferred;
             else if (arg == "--rt") settings.rayTracing = true;
@@ -869,6 +872,7 @@ int wmain(int argc, wchar_t** argv) {
                     "--mesh-attributes-self-test (material slots and UV0-3 GPU validation)\n"
                     "--self-test --editor-self-test --capture-dir PATH (GPU validation and BMP captures)\n"
                     "--trace-output PATH (record application frames to Chrome Trace JSON)\n"
+                    "--vsync | --no-vsync (override the editor presentation preference for this run)\n"
                     "--loading-report PATH (record real startup stages, resource counts and presentation events as JSONL)\n"
                     "F9/Capture: Save As dialog; --frames alone does not save an image.\n"
                     "--gc-settings PATH --gc-interval SECONDS --gc-idle SECONDS --gc-capture-age SECONDS --no-gc\n"
@@ -909,6 +913,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         SetProcessDPIAware();
         rae::imgui::uiPreferences() = rae::imgui::loadUiPreferences(rae::imgui::defaultUiPreferencesPath());
+        vsync = vsyncOverride.value_or(rae::imgui::uiPreferences().vsync);
         rae::imgui::currentTheme() = rae::imgui::uiPreferences().theme;
         if (selfTest) { vsync = false; frameLimit = 14; }
         if (native12SelfTest) {
@@ -1445,6 +1450,14 @@ int wmain(int argc, wchar_t** argv) {
         if (!traceOutput.empty()) {
             rae::diagnostics::profiler().stop();
             if (!rae::diagnostics::profiler().save(traceOutput, error)) throw std::runtime_error(error);
+            std::cout << "Presentation: VSync " << (vsync ? "on" : "off")
+                << ", scene target " << renderer.sceneTextureWidth() << 'x' << renderer.sceneTextureHeight() << '\n';
+            const auto& timings = renderer.diagnosticsFrame();
+            if (timings.gpuStatus == GpuTimingStatus::Ready) {
+                std::cout << "Last resolved scene GPU frame " << timings.gpuFrameId << ": " << timings.gpuTotalMs << " ms\n";
+                for (const auto& pass : timings.gpuPasses)
+                    std::cout << "  " << pass.name << ": " << pass.gpuMs << " ms\n";
+            }
         }
         ui.shutdown();
         const auto rhiStats = renderer.rhiStatistics();

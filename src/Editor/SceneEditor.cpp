@@ -3809,7 +3809,11 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
                 ImGui::TextWrapped("This view needs an active realtime GI method. Probe markers require a probe GI method.");
         }
         ImGui::TextWrapped("Data views inspect renderer values; editor display settings do not change material assets.");
-        ImGui::Checkbox("VSync", &vsync);
+        if (ImGui::Checkbox("VSync", &vsync)) {
+            auto& preferences = imgui::uiPreferences();
+            preferences.vsync = vsync;
+            imgui::saveUiPreferences(imgui::defaultUiPreferencesPath(), preferences);
+        }
         bool quadLayout = quadView_;
         if (ImGui::Checkbox("Four views", &quadLayout)) setQuadView(quadLayout);
         if (quadView_) {

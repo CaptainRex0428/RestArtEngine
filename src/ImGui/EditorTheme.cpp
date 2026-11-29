@@ -181,6 +181,8 @@ void readPreferences(const std::filesystem::path& path, UiPreferences& preferenc
         if (line.rfind("theme=", 0) == 0) {
             preferences.theme = line.find("darkblue") != std::string::npos || line.find("dark_blue") != std::string::npos
                 ? EditorTheme::DarkBlue : EditorTheme::Black;
+        } else if (line == "vsync=on" || line == "vsync=off") {
+            preferences.vsync = line == "vsync=on";
         } else if (line == "import_skip_degenerate_triangles=on") {
             preferences.importSkipDegenerateTriangles = true;
         } else if (line == "import_skip_degenerate_triangles=off") {
@@ -228,6 +230,7 @@ void saveUiPreferences(const std::filesystem::path& path, const UiPreferences& p
     std::ofstream stream(path, std::ios::trunc);
     if (!stream) return;
     stream << "theme=" << (preferences.theme == EditorTheme::DarkBlue ? "darkblue" : "black") << '\n';
+    stream << "vsync=" << (preferences.vsync ? "on" : "off") << '\n';
     stream << "import_skip_degenerate_triangles=" << (preferences.importSkipDegenerateTriangles ? "on" : "off") << '\n';
     stream << "gizmo_negative_axis_hints=" << (preferences.gizmoNegativeAxisHints ? "on" : "off") << '\n';
     stream << "outline=" << (preferences.selectionOutline ? "on" : "off") << '\n';
