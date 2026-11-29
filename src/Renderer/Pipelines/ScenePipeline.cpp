@@ -133,6 +133,8 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
             PipelineResource::None, writes);
     }
 
+    const bool cachedWorldProbes = inputs.worldProbeGi && inputs.worldProbeAtlasCached && !inputs.worldProbeLightingDirty;
+    const auto diffuseAtlas = cachedWorldProbes ? PipelineResource::ProbeHistory : PipelineResource::ProbeAtlas;
     if (inputs.path == RenderPath::Deferred) {
         add(RenderPassKind::GBuffer, "GBuffer",
             PipelineResource::None,
@@ -146,10 +148,10 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ProbeLinearRadiance | PipelineResource::ScreenSpaceDirectCurrent);
         else
             add(RenderPassKind::DeferredLighting, "Deferred lighting / debug", shadingInputs, rasterColor);
-        if (inputs.probeFallbackGi || (inputs.probeGridGi && inputs.updateProbeGrid && !inputs.hardwareProbeGi)) {
-            if (inputs.worldProbeGi && inputs.worldProbeLightingDirty)
-                add(RenderPassKind::WorldProbeLighting, "World probe surface lighting",
-                    PipelineResource::WorldProbeScene, PipelineResource::WorldProbeRadiance);
+        if (inputs.worldProbeGi && inputs.worldProbeLightingDirty)
+            add(RenderPassKind::WorldProbeLighting, "World probe surface lighting",
+                PipelineResource::WorldProbeScene, PipelineResource::WorldProbeRadiance);
+        if (inputs.probeFallbackGi || (inputs.probeGridGi && inputs.updateProbeGrid && !inputs.hardwareProbeGi && !cachedWorldProbes)) {
             add(RenderPassKind::ProbeRayTrace, inputs.worldProbeGi ? "World-space probe rays" : "Screen-space probe rays",
                 inputs.worldProbeGi ? PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance :
                     PipelineResource::GBufferPosition | PipelineResource::GBufferNormal | PipelineResource::ProbeLinearRadiance |
@@ -207,7 +209,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
             auto compositeReads = PipelineResource::ScreenSpaceDirectCurrent |
                 PipelineResource::GBufferAlbedo | PipelineResource::GBufferNormal |
                 PipelineResource::GBufferPosition;
-            if (inputs.updateProbeGrid) compositeReads |= PipelineResource::ProbeAtlas;
+            if (inputs.updateProbeGrid) compositeReads |= diffuseAtlas;
             if (inputs.hardwareProbeGi) compositeReads |= PipelineResource::ProbeDepthMoments;
             if (inputs.screenSpaceSpecular || inputs.hardwareReflection)
                 compositeReads |= PipelineResource::ScreenSpaceRawSpecular;
@@ -257,8 +259,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
 
     if (inputs.giDebugProbes && inputs.updateProbeGrid) {
         add(RenderPassKind::GiDebugOverlay, "GI probe debug overlay",
-            PipelineResource::SceneDepth | PipelineResource::ProbeAtlas,
-            PipelineResource::SceneColor);
+            PipelineResource::SceneDepth | diffuseAtlas, PipelineResource::SceneColor);
     }
 
     if (inputs.frameCapture) {

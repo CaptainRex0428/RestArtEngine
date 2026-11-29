@@ -150,6 +150,7 @@ struct PipelineBuildInputs {
     bool hardwareProbeGi = false;
     bool worldProbeGi = false;
     bool worldProbeLightingDirty = false;
+    bool worldProbeAtlasCached = false;
     bool screenSpaceGi = false;
     bool screenSpaceSpecular = false;
     bool hardwareReflection = false;

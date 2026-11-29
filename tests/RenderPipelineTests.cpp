@@ -193,6 +193,19 @@ void probeGridInputs() {
             contains(passAt(world, indexOf(world, RenderPassKind::GiDebugOverlay)).reads, PipelineResource::ProbeAtlas) &&
             validatePipeline(world).valid, "World probes render and debug their atlas independently of screen/DXR transport.");
     }
+    build.worldProbeAtlasCached = true;
+    build.worldProbeLightingDirty = false;
+    const auto reused = buildScenePipeline(build);
+    require(validatePipeline(reused).valid && !hasKind(reused, RenderPassKind::ProbeRayTrace) &&
+        !hasKind(reused, RenderPassKind::ProbeUpdate) && !hasKind(reused, RenderPassKind::WorldProbeLighting) &&
+        contains(passAt(reused, indexOf(reused, RenderPassKind::ProbeComposite)).reads, PipelineResource::ProbeHistory) &&
+        contains(passAt(reused, indexOf(reused, RenderPassKind::GiDebugOverlay)).reads, PipelineResource::ProbeHistory),
+        "A completed world atlas feeds composition and debug without additional transport work.");
+    build.worldProbeLightingDirty = true;
+    const auto changed = buildScenePipeline(build);
+    require(hasKind(changed, RenderPassKind::WorldProbeLighting) && hasKind(changed, RenderPassKind::ProbeRayTrace) &&
+        hasKind(changed, RenderPassKind::ProbeUpdate) && validatePipeline(changed).valid,
+        "World lighting edits must override a cached world atlas in the current frame.");
 }
 
 void probeGridReflections() {

@@ -1812,7 +1812,30 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         const auto closePixels = maskCount(closeMask);
         require(closePixels > 6000, "Near-wall sphere interior is missing from the close-up.");
         settings.debugView = 11;
+        renderer.setDiagnosticsEnabled(true);
         const auto indirect = capture(48);
+        std::vector<double> totals;
+        std::map<std::string, std::vector<double>> passTimes;
+        std::uint64_t lastGpuFrame = 0;
+        for (unsigned i = 0; i < 24; ++i) {
+            TraceFrame frame;
+            require(renderer.render(settings, fixture, fixtureAssets, error, &donor), error);
+            const auto& timing = renderer.diagnosticsFrame();
+            if (i >= 4 && timing.gpuStatus == GpuTimingStatus::Ready && timing.gpuFrameId > lastGpuFrame) {
+                lastGpuFrame = timing.gpuFrameId;
+                totals.push_back(timing.gpuTotalMs);
+                for (const auto& pass : timing.gpuPasses) passTimes[pass.name].push_back(pass.gpuMs);
+            }
+            require(renderer.present(false, error), error);
+        }
+        require(!totals.empty(), "World probe steady-state timing did not receive GPU timestamps.");
+        const auto median = [](std::vector<double>& values) {
+            std::sort(values.begin(), values.end());
+            return values[values.size() / 2];
+        };
+        report["steadyWorldTiming"] = {{"measuredFrames", totals.size()}, {"medianGpuFrameMs", median(totals)}};
+        for (auto& [name, values] : passTimes)
+            report["steadyWorldTiming"]["medianGpuPassMs"][name] = median(values);
         savePixels(output / "near-wall-sphere-indirect.bmp", indirect, width, height);
         savePixels(output / "near-wall-sphere-normals.bmp", closeNormals, width, height);
         std::vector<double> localContrast;
@@ -1845,6 +1868,42 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
             (average[0] + average[1] + average[2]) / 3 > .09,
             "Near-wall sphere lost its indirect energy or red-wall contribution.");
         require(contrast99 <= 2.5, "Near-wall sphere contains localized dark patches.");
+        const auto ran = [&](RenderPassKind kind) {
+            const auto& passes = renderer.activePipeline().passes;
+            return std::any_of(passes.begin(), passes.end(), [&](const auto& pass) { return pass.kind == kind; });
+        };
+        const auto hasAtlas = [&] { return renderer.globalIlluminationStatus().usesWorldSpaceProbes; };
+        require(hasAtlas() && !ran(RenderPassKind::ProbeRayTrace) && !ran(RenderPassKind::ProbeUpdate),
+            "Static world did not reuse its diffuse probe atlas.");
+        require(capture(1) == indirect, "Reusing a static world atlas changed its displayed output.");
+        settings.cameraYaw += .005f;
+        (void)capture(1);
+        require(hasAtlas() && !ran(RenderPassKind::ProbeRayTrace), "Camera rotation retraced camera-independent world probes.");
+        settings.cameraYaw -= .005f;
+        gi.indirectDiffuseIntensity = 0.5f;
+        const auto attenuated = capture(1);
+        require(hasAtlas() && !ran(RenderPassKind::ProbeRayTrace) && changedPixels(indirect, attenuated, 2) > 500,
+            "Live diffuse intensity must scale the visible cached result without retracing.");
+        gi.indirectDiffuseIntensity = 3.61f;
+        settings.debugView = 12;
+        (void)capture(1);
+        require(hasAtlas() && ran(RenderPassKind::GiDebugOverlay) && !ran(RenderPassKind::ProbeRayTrace),
+            "World probe debug view did not use the retained atlas.");
+        settings.debugView = 11;
+        std::fill_n(fixture.environment.areaLight.radiance, 3, 0.0f);
+        const auto lightOff = capture(1);
+        require(ran(RenderPassKind::WorldProbeLighting) && ran(RenderPassKind::ProbeRayTrace) &&
+            ran(RenderPassKind::ProbeUpdate) && changedPixels(indirect, lightOff, 2) > 500,
+            "Turning off the emitter must replace stale world radiance on the first frame.");
+        const auto lightOffSettled = capture(40);
+        report["coldEdit"] = {{"firstFrameMean", meanColour(lightOff, closeMask)},
+            {"settledMean", meanColour(lightOffSettled, closeMask)}};
+        require(changedPixels(lightOff, lightOffSettled, 2) < width * height / 50,
+            "First edited frame retained energy from the old light.");
+        renderer.resetGlobalIllumination();
+        (void)capture(1);
+        require(ran(RenderPassKind::ProbeRayTrace) && ran(RenderPassKind::ProbeUpdate),
+            "Explicit GI reset must restart static world sampling.");
         report["validationErrors"] = renderer.validationErrorCount() - initialErrors;
         require(report["validationErrors"] == 0, "World GI GPU validation error.");
         report["passed"] = true;

@@ -2192,10 +2192,16 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         const bool rasterGiActive = screenSpaceGi || probeGridGi;
         const bool rasterHistoryActive = screenSpaceGi || updateProbeGrid;
         const bool hardwareHistory = ddgiMethod ? hardwareProbeGi : hardwareTransport;
-        // The blend factor controls the next write. Existing probe radiance
-        // and visibility samples are still valid at the new hysteresis.
         auto historySettings = settings.globalIllumination;
-        historySettings.probeHysteresis = 0.0f;
+        if (worldProbeGi) {
+            // Artistic gain is applied when looking up SH. Changing the
+            // blend factor restarts refinement of a retained world estimate.
+            historySettings.indirectDiffuseIntensity = 1.0f;
+        } else {
+            // Continuously updating screen and DXR probes reuse their samples
+            // and apply a new blend factor on their next write.
+            historySettings.probeHysteresis = 0.0f;
+        }
         if (ddgiMethod) {
             // Reflection controls do not change the atlas radiance or visibility.
             const GlobalIlluminationSettings defaults;
@@ -2281,13 +2287,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.temporalAntiAliasing = temporalAntiAliasing;
     pipelineInputs.selectionOutline = selectionOutline && !state.native12;
     pipelineInputs.frameCapture = diagnosticMainScene && state.captureRequested;
-    auto pipeline = buildScenePipeline(pipelineInputs);
-    const auto pipelineValidation = validatePipeline(pipeline);
-    if (!pipelineValidation.valid) {
-        error = "Render pipeline declaration is inconsistent: " + pipelineValidation.error;
-        return false;
-    }
-    if (diagnosticMainScene) state.pipeline = pipeline;
 
     const D3D11_VIEWPORT sceneViewport{static_cast<float>(viewportX), static_cast<float>(viewportY),
         static_cast<float>(viewportWidth), static_cast<float>(viewportHeight), 0, 1};
@@ -2416,6 +2415,22 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.probeLayoutShOrder = probeSettings.probeShOrder;
         state.probeLayoutValid = true;
     }
+    // Integrate a fixed angular budget on a static world before reusing its
+    // atlas. Higher SH order needs more samples. Zero hysteresis explicitly
+    // requests independent, rotating single-frame estimates.
+    const unsigned worldSampleBudget = probeSettings.probeShOrder == 2 ? 1024u : 512u;
+    const unsigned worldUpdateLimit = (worldSampleBudget + probeSettings.probeRayCount - 1u) /
+        std::max(1u, probeSettings.probeRayCount);
+    pipelineInputs.worldProbeAtlasCached = worldProbeGi && state.probeAtlasValid && !worldProbeLightingDirty &&
+        probeSettings.probeHysteresis > 0.0f && state.probeUpdateFrame >= worldUpdateLimit;
+    if (pipelineInputs.worldProbeAtlasCached) state.giStatus.usesWorldSpaceProbes = true;
+    auto pipeline = buildScenePipeline(pipelineInputs);
+    const auto pipelineValidation = validatePipeline(pipeline);
+    if (!pipelineValidation.valid) {
+        error = "Render pipeline declaration is inconsistent: " + pipelineValidation.error;
+        return false;
+    }
+    if (diagnosticMainScene) state.pipeline = pipeline;
     if (updateProbeGrid) {
         std::ostringstream volume;
         volume.precision(3);
