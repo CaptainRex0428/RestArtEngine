@@ -449,16 +449,16 @@ float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
     float4 normalMetal = normalBuffer.Load(pixel);
     float3 normal = normalize(normalMetal.xyz);
     float roughness = albedoBuffer.Load(pixel).a;
-    // Polished world-space metals trace at the actual receiver during
+    // Polished metals trace at the actual receiver during
     // composition. Reserve the half-resolution buffer for broad lobes.
-    if (probeParameters.w > 4.5 && normalMetal.a >= 0.5 && roughness <= 0.16) return 0.0;
+    if (normalMetal.a >= 0.5 && roughness <= 0.16) return 0.0;
     float3 reflection = reflect(-CameraViewDirection(position.xyz), normal);
     // A single glossy ray produces high-contrast hit/miss speckle on
     // rough walls. Integrate a small stratified disk within this frame.
     uint2 cell = uint2(tracePixel);
     uint stratum = (cell.x & 1u) + 2u * (cell.y & 1u);
     float2 phase = SsgiSequence(cell >> 1u) + float(stratum) * 0.25;
-    bool primitiveLobe = probeParameters.w > 4.5 && normalMetal.a >= 0.5 && rayInfo.z > 0.5;
+    bool primitiveLobe = normalMetal.a >= 0.5 && rayInfo.z > 0.5;
     if (primitiveLobe) { stratum = 0; phase = float2(0.125, 0.5); }
     float3 tangent = SsgiTangent(reflection);
     float3 bitangent = cross(reflection, tangent);
@@ -490,7 +490,7 @@ float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
             bounced += probeColorSource.Load(hitPixel).rgb * hitCoverage;
             coverage += hitCoverage;
         }
-        if (probeParameters.w > 4.5 && normalMetal.a >= 0.5 && hitCoverage < 1.0)
+        if (normalMetal.a >= 0.5 && hitCoverage < 1.0)
         {
             float4 world = SsrCompleteWorldMiss(position.xyz, normal, direction, hitCoverage);
             bounced += world.rgb;
@@ -531,7 +531,7 @@ SsgiSpatialResolve SsgiResolveSpatial(int2 pixel, float3 position, float3 normal
     SsgiSpatialResolve result = (SsgiSpatialResolve)0;
     bool diffuseEnabled = giScreenSpace.x > 0.5 && metallic < 1.0;
     bool specularEnabled = giHistory.w > 0.5 && giHistory.w < 1.5;
-    if (specularEnabled && probeParameters.w > 4.5 && metallic >= 0.5 && albedo.a <= 0.16)
+    if (specularEnabled && metallic >= 0.5 && albedo.a <= 0.16)
     {
         // Near-mirror silhouettes change direction rapidly on curved receivers.
         // Trace their exact G-buffer pixel instead of interpolating four hit IDs.

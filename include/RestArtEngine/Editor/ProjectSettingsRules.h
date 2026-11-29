@@ -45,7 +45,10 @@ enum class ProjectRenderingEdit { Backend, HardwareRayTracing, GiMethod, GiMode 
 
 [[nodiscard]] inline const char* rasterReflectionLabel(const renderer::GlobalIlluminationStatus& status) noexcept {
     if (status.usesHardwareReflections) return "DXR";
-    if (status.usesScreenSpaceReflections) return "Screen space (SSR)";
+    if (status.softwareReflectionGeometry == renderer::SoftwareReflectionGeometry::Primitives)
+        return "SSR + software primitives (metals)";
+    if (status.softwareReflectionGeometry == renderer::SoftwareReflectionGeometry::Voxels)
+        return "SSR + world voxels (metals)";
     return "Off";
 }
 

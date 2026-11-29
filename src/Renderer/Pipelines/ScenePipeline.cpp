@@ -119,10 +119,10 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
     if (inputs.rasterShadowMap) directLightingReads |= PipelineResource::ShadowMap;
     if (inputs.realtimeIndirect) directLightingReads |= PipelineResource::IndirectLighting;
     PipelineResource worldReflectionReads = PipelineResource::None;
-    if (inputs.worldReflectionFallback) {
+    if (inputs.worldReflectionFallback)
         worldReflectionReads = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
-        if (inputs.rasterShadowMap) worldReflectionReads |= PipelineResource::ShadowMap;
-    }
+    if (inputs.primitiveReflections && inputs.rasterShadowMap)
+        worldReflectionReads |= PipelineResource::ShadowMap;
 
     if (inputs.rasterShadowMap)
         add(RenderPassKind::ShadowMap, "Shadow map",
@@ -187,11 +187,9 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                     PipelineResource::ScreenSpaceFilteredIndirect);
         }
         if (inputs.screenSpaceSpecular) {
-            const auto source = inputs.probeGridGi ? PipelineResource::ScreenSpaceDirectCurrent :
-                PipelineResource::ProbeLinearRadiance;
             add(RenderPassKind::ScreenSpaceGiSpecular, "Screen-space reflections",
                 PipelineResource::GBufferNormal | PipelineResource::GBufferPosition |
-                    PipelineResource::GBufferAlbedo | source | worldReflectionReads |
+                    PipelineResource::GBufferAlbedo | PipelineResource::ScreenSpaceDirectCurrent | worldReflectionReads |
                     (inputs.probeFallbackGi ? PipelineResource::ProbeAtlas : PipelineResource::None),
                 PipelineResource::ScreenSpaceRawSpecular);
         }
@@ -202,7 +200,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ScreenSpaceHistory | PipelineResource::SceneDepth |
                 PipelineResource::MotionVectors |
                 PipelineResource::GBufferAlbedo | PipelineResource::GBufferNormal |
-                PipelineResource::GBufferPosition;
+                PipelineResource::GBufferPosition | worldReflectionReads;
             if (inputs.probeFallbackGi) compositeReads |= PipelineResource::ProbeAtlas;
             if (inputs.screenSpaceSpecular || inputs.hardwareReflection)
                 compositeReads = compositeReads | PipelineResource::ScreenSpaceRawSpecular;

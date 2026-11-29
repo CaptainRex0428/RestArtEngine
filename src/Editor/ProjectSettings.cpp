@@ -172,7 +172,7 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             ImGui::SetTooltip("Controls DXR probe shadows. Secondary reflection hits test light visibility unless scene shadows are disabled.");
         ImGui::EndDisabled();
         if (rasterGi && gi.indirectSpecular)
-            ImGui::TextWrapped("Ray-traced reflections include off-screen geometry. With this option off, reflections use screen-space tracing.");
+            ImGui::TextWrapped("DXR traces reflections against scene geometry. With DXR reflections off, metals can still reflect off-screen primitives or voxelized geometry.");
         if (realtimePathGi)
             ImGui::TextWrapped("Realtime path tracing uses the selected Forward or Deferred direct-light shadows.");
 

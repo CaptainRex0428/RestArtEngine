@@ -235,6 +235,8 @@ void probeGridReflections() {
         contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ProbeComposite)).reads, sharedOutputs),
         "Combined DXR must publish the probe atlas, moments and scene reflections.");
     require(!hasKind(pipeline, RenderPassKind::ScreenSpaceGiSpecular) &&
+        !hasKind(pipeline, RenderPassKind::WorldProbeLighting) &&
+        !contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ProbeComposite)).reads, PipelineResource::WorldProbeScene) &&
         !hasKind(pipeline, RenderPassKind::HardwareResolve) && validatePipeline(pipeline).valid,
         "DDGI plus DXR reflections must composite without SSR or a hardware image resolve.");
 
@@ -257,7 +259,7 @@ void probeGridReflections() {
         validatePipeline(pipeline).valid, "SSR must also work without a probe update.");
     build.worldReflectionFallback = true;
     build.rasterShadowMap = true;
-    const auto worldInputs = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance | PipelineResource::ShadowMap;
+    const auto worldInputs = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
     for (const bool dirty : {true, false}) {
         build.worldProbeLightingDirty = dirty;
         pipeline = buildScenePipeline(build);
@@ -266,6 +268,65 @@ void probeGridReflections() {
             contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ScreenSpaceGiSpecular)).reads, worldInputs) &&
             contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ProbeComposite)).reads, worldInputs) &&
             validatePipeline(pipeline).valid, "World reflection-only frames must reuse surface lighting independently of diffuse probes.");
+    }
+}
+
+void sharedSoftwareReflections() {
+    for (const bool ssgi : {true, false}) {
+        auto build = inputs(RenderPath::Deferred);
+        build.screenSpaceGi = ssgi;
+        build.probeGridGi = !ssgi;
+        build.hardwareTransport = build.hardwareProbeGi = !ssgi;
+        build.screenSpaceSpecular = true;
+        build.worldProbeLightingDirty = true;
+        const auto compositeKind = ssgi ? RenderPassKind::ScreenSpaceGiComposite : RenderPassKind::ProbeComposite;
+        for (const bool primitive : {true, false}) {
+            build.primitiveReflections = primitive;
+            build.worldReflectionFallback = !primitive;
+            build.probeFallbackGi = ssgi && !primitive;
+            const auto pipeline = buildScenePipeline(build);
+            const auto specular = indexOf(pipeline, RenderPassKind::ScreenSpaceGiSpecular);
+            const auto composite = indexOf(pipeline, compositeKind);
+            require(validatePipeline(pipeline).valid &&
+                indexOf(pipeline, RenderPassKind::ProbeLinearSource) < specular && specular < composite,
+                "Software reflections must trace the current HDR source before GI composition.");
+            require(hasKind(pipeline, RenderPassKind::WorldProbeLighting) == !primitive &&
+                (primitive || indexOf(pipeline, RenderPassKind::WorldProbeLighting) < specular),
+                "Mixed geometry needs fresh voxel lighting; analytic scenes can skip the voxel pass.");
+            for (const auto pass : {specular, composite}) {
+                const auto reads = passAt(pipeline, pass).reads;
+                require(contains(reads, PipelineResource::ScreenSpaceDirectCurrent) &&
+                    !contains(reads, PipelineResource::ProbeLinearRadiance) &&
+                    contains(reads, PipelineResource::ShadowMap) == primitive &&
+                    contains(reads, PipelineResource::WorldProbeScene) == !primitive &&
+                    contains(reads, PipelineResource::WorldProbeRadiance) == !primitive,
+                    "Rough and mirror reflections must declare the same HDR source and active world inputs.");
+            }
+            require(contains(passAt(pipeline, specular).writes, PipelineResource::ScreenSpaceRawSpecular) &&
+                contains(passAt(pipeline, composite).reads, PipelineResource::ScreenSpaceRawSpecular),
+                "Software reflections must publish the rough specular term for composition.");
+            if (ssgi) {
+                const auto diffuseReads = passAt(pipeline, indexOf(pipeline, RenderPassKind::ScreenSpaceGi)).reads;
+                require(contains(diffuseReads, PipelineResource::ProbeLinearRadiance) &&
+                    !contains(diffuseReads, PipelineResource::ScreenSpaceDirectCurrent) &&
+                    !contains(diffuseReads, PipelineResource::WorldProbeRadiance) &&
+                    contains(passAt(pipeline, composite).reads, build.probeFallbackGi ?
+                        PipelineResource::ScreenSpaceFilteredIndirect : PipelineResource::ScreenSpaceRawIndirect),
+                    "SSGI diffuse must keep its diffuse bounce source and its own reconstruction.");
+            } else {
+                const auto probeResources = PipelineResource::ProbeAtlas | PipelineResource::ProbeDepthMoments;
+                require(passAt(pipeline, indexOf(pipeline, RenderPassKind::HardwareTransport)).writes == probeResources &&
+                    contains(passAt(pipeline, composite).reads, probeResources),
+                    "Hardware DDGI probes must coexist with software specular.");
+            }
+        }
+        build.primitiveReflections = true;
+        build.worldReflectionFallback = build.rasterShadowMap = false;
+        const auto unshadowed = buildScenePipeline(build);
+        require(validatePipeline(unshadowed).valid &&
+            !contains(passAt(unshadowed, indexOf(unshadowed, RenderPassKind::ScreenSpaceGiSpecular)).reads, PipelineResource::ShadowMap) &&
+            !contains(passAt(unshadowed, indexOf(unshadowed, compositeKind)).reads, PipelineResource::ShadowMap),
+            "Primitive reflection hits sample sun shadows only when the raster shadow map is available.");
     }
 }
 
@@ -618,6 +679,7 @@ int main() {
         screenSpaceGiInputs();
         probeGridInputs();
         probeGridReflections();
+        sharedSoftwareReflections();
         hardwareTransport();
         postChain();
         antiAliasingChain();

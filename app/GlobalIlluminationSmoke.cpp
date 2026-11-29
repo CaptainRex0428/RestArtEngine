@@ -1827,8 +1827,8 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         const float wallX = rightWall.transform.position[0];
         const float backZ = find("Back wall").transform.position[2];
         const float lowerY = floor.transform.position[1], upperY = find("Ceiling").transform.position[1];
-        unsigned expectedHits = 0, matches = 0, expectedMisses = 0, wrong = 0;
-        unsigned neighbourHits = 0, neighbourMatches = 0, neighbourMisses = 0, neighbourFalseHits = 0;
+        // 0 excludes ambiguous silhouette pixels; 1 expects a hit; 2 expects a miss.
+        Mask wallOracle(width * height), neighbourOracle(width * height);
         for (unsigned p = 0; p < width * height; ++p) {
             const auto i = 4 * p;
             if (mirrorNormals[i + 2] < 150 ||
@@ -1855,10 +1855,8 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
             }
             // Exclude rays at the wall silhouette, where the geometric-normal
             // readback and the voxel surface each have finite precision.
-            const bool tinted = int(mirrorRed[i]) > int(mirrorBlue[i]) + 3 &&
-                int(mirrorBlue[i + 2]) > int(mirrorRed[i + 2]) + 3;
-            if (margin > .16) { ++expectedHits; matches += tinted; }
-            if (margin < -.16) { ++expectedMisses; wrong += tinted; }
+            if (margin > .16) wallOracle[p] = 1;
+            if (margin < -.16) wallOracle[p] = 2;
             double along = 0, offsetSquared = 0, directionSquared = 0;
             for (unsigned k = 0; k < 3; ++k) {
                 const double offset = neighbour.transform.position[k] - point[k];
@@ -1869,21 +1867,86 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
             }
             const double separation = std::sqrt(std::max(0.0, offsetSquared -
                 (along > 0 ? along * along / directionSquared : 0.0))) - neighbour.transform.scale[0];
-            const bool neighbourTinted = int(neighbourRed[i]) > int(neighbourBlue[i]) + 3 &&
-                int(neighbourBlue[i + 2]) > int(neighbourRed[i + 2]) + 3;
             // Exclude the subpixel edge band of the quantized normal readback.
-            if (separation < -.025) { ++neighbourHits; neighbourMatches += neighbourTinted; }
-            if (separation > .025) { ++neighbourMisses; neighbourFalseHits += neighbourTinted; }
+            if (separation < -.025) neighbourOracle[p] = 1;
+            if (separation > .025) neighbourOracle[p] = 2;
         }
-        require(expectedHits > 1000 && expectedMisses > 1000, "Mirror oracle lacks positive or negative coverage.");
-        report["nearMirror"] = {{"expectedHits", expectedHits}, {"matchedHits", matches},
-            {"expectedMisses", expectedMisses}, {"falseHits", wrong}};
-        report["reflectedNeighbour"] = {{"expectedHits", neighbourHits}, {"matchedHits", neighbourMatches},
-            {"expectedMisses", neighbourMisses}, {"falseHits", neighbourFalseHits}};
-        require(neighbourHits > 100 && neighbourMisses > 1000 && neighbourMatches >= .99 * neighbourHits &&
-            neighbourFalseHits < .0005 * neighbourMisses, "Nearby sphere lacks a distinct reflected silhouette.");
-        require(matches > expectedHits * .75 && wrong < expectedMisses * .05,
-            "The tinted wall did not match the analytic mirror reflection silhouette.");
+        const auto checkSilhouette = [&](Json& row, const Mask& oracle, const Pixels& red, const Pixels& blue,
+                                         double minMatched, double maxFalse, const std::string& label) {
+            unsigned expectedHits = 0, matched = 0, expectedMisses = 0, falseHits = 0;
+            for (std::size_t p = 0; p < oracle.size(); ++p) {
+                const auto i = p * 4;
+                const bool tinted = int(red[i]) > int(blue[i]) + 3 && int(blue[i + 2]) > int(red[i + 2]) + 3;
+                if (oracle[p] == 1) { ++expectedHits; matched += tinted; }
+                if (oracle[p] == 2) { ++expectedMisses; falseHits += tinted; }
+            }
+            row = {{"expectedHits", expectedHits}, {"matchedHits", matched},
+                {"expectedMisses", expectedMisses}, {"falseHits", falseHits}};
+            require(expectedHits > 100 && expectedMisses > 1000 && matched >= minMatched * expectedHits &&
+                falseHits < maxFalse * expectedMisses, label + " reflection disagrees with the analytic silhouette.");
+        };
+        require(maskCount(wallOracle) > 1000, "Mirror wall oracle lacks positive coverage.");
+        checkSilhouette(report["nearMirror"], wallOracle, mirrorRed, mirrorBlue, .75, .05, "Software World wall");
+        checkSilhouette(report["reflectedNeighbour"], neighbourOracle, neighbourRed, neighbourBlue,
+            .99, .0005, "Software World neighbour");
+        const auto savedMirrorSettings = settings;
+        for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::ProbeGrid}) {
+            const bool ddgi = method == GlobalIlluminationMethod::ProbeGrid;
+            const std::string name = ddgi ? "ddgi" : "ssgi";
+            auto& row = report["sharedReflections"][name];
+            settings.hardwareRayTracing = testDxr;
+            settings.hardwareRayTracingReflections = false;
+            gi.method = method;
+            gi.indirectDiffuse = gi.indirectSpecular = true;
+            settings.debugView = 11;
+            const auto compareDonor = [&](const auto& actor, const Mask& oracle, const char* label,
+                                          double minMatched, double maxFalse) {
+                donor.id = actor.mesh.materialId;
+                setBlue(false);
+                const auto red = capture(2);
+                setBlue(true);
+                const auto blue = capture(2);
+                checkSilhouette(row[label], oracle, red, blue, minMatched, maxFalse, name + " " + label);
+            };
+            compareDonor(rightWall, wallOracle, "wall", .75, .05);
+            fixture.environment.overrideLighting = true;
+            fixture.environment.environmentIntensity = 1;
+            compareDonor(neighbour, neighbourOracle, "neighbour", .99, .0005);
+            const auto status = renderer.globalIlluminationStatus();
+            row["hardwareProbes"] = status.usesHardwareProbeTrace;
+            row["hardwareReflections"] = status.usesHardwareReflections;
+            require(status.effective == method && !status.usesHardwareReflections &&
+                status.softwareReflectionGeometry == SoftwareReflectionGeometry::Primitives &&
+                status.usesHardwareProbeTrace == (ddgi && testDxr) && (!ddgi || status.usesScreenSpaceProbes == !testDxr),
+                name + " rendered the mirror with unexpected GI contributions: " + status.reason);
+            fixture.environment = originalEnvironment;
+            donor.id = {};
+            settings.debugView = 0;
+            savePixels(output / (name + "-near-mirror-lit.bmp"), capture(2), width, height);
+            gi.indirectSpecular = false;
+            settings.debugView = 11;
+            const auto diffuseOnly = capture(2);
+            // The wall hit mask selects single-surface pixels on the pure-metal receiver.
+            Mask metal = wallOracle;
+            std::replace(metal.begin(), metal.end(), std::uint8_t{2}, std::uint8_t{0});
+            const auto disabled = meanColour(diffuseOnly, metal);
+            row["metalDiffuseOnly"] = disabled;
+            const auto inactive = renderer.globalIlluminationStatus();
+            require(*std::max_element(disabled.begin(), disabled.end()) < .001 &&
+                inactive.usesHardwareProbeTrace == (ddgi && testDxr) &&
+                inactive.softwareReflectionGeometry == SoftwareReflectionGeometry::None,
+                name + " disabling indirect specular left a metal reflection or interrupted diffuse transport.");
+            if (testDxr) {
+                gi.indirectSpecular = true;
+                settings.hardwareRayTracingReflections = true;
+                (void)capture(1);
+                const auto dxr = renderer.globalIlluminationStatus();
+                require(dxr.effective == method && dxr.usesHardwareReflections && !dxr.usesScreenSpaceReflections &&
+                    dxr.softwareReflectionGeometry == SoftwareReflectionGeometry::None &&
+                    dxr.usesHardwareProbeTrace == ddgi, name + " failed to switch exclusively to DXR reflections.");
+            }
+        }
+        settings = savedMirrorSettings;
         // Replace the wall with the same transformed geometry split into two
         // imported material sections. Only the second slot changes colour.
         auto sectionWall = *assets.findMesh(rightWall.mesh.meshId);
@@ -1897,22 +1960,29 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         fixtureAssets.meshes.push_back(std::move(sectionWall));
         donor.id = greyId;
         settings.debugView = 11;
-        setBlue(false);
-        const auto sectionRed = capture(2);
-        setBlue(true);
-        const auto sectionBlue = capture(2);
-        unsigned sectionChanged = 0, sectionUnchanged = 0;
-        for (unsigned i = 0; i < 4 * width * height; i += 4) {
-            // Restrict to mirror pixels that reflected this wall in the all-primitive fixture.
-            if (std::equal(mirrorNormals.begin() + i, mirrorNormals.begin() + i + 3, mirrorBackground.begin() + i) ||
-                int(mirrorRed[i]) <= int(mirrorBlue[i]) + 3 || int(mirrorBlue[i + 2]) <= int(mirrorRed[i + 2]) + 3) continue;
-            if (int(sectionRed[i]) > int(sectionBlue[i]) + 3 && int(sectionBlue[i + 2]) > int(sectionRed[i + 2]) + 3)
-                ++sectionChanged;
-            else if (std::equal(sectionRed.begin() + i, sectionRed.begin() + i + 3, sectionBlue.begin() + i))
-                ++sectionUnchanged;
+        for (auto method : {GlobalIlluminationMethod::SoftwareWorld, GlobalIlluminationMethod::ScreenSpace,
+                            GlobalIlluminationMethod::ProbeGrid}) {
+            gi.method = method;
+            setBlue(false);
+            const auto sectionRed = capture(2);
+            setBlue(true);
+            const auto sectionBlue = capture(2);
+            unsigned sectionChanged = 0, sectionUnchanged = 0;
+            for (unsigned i = 0; i < 4 * width * height; i += 4) {
+                // Restrict to mirror pixels that reflected this wall in the all-primitive fixture.
+                if (std::equal(mirrorNormals.begin() + i, mirrorNormals.begin() + i + 3, mirrorBackground.begin() + i) ||
+                    int(mirrorRed[i]) <= int(mirrorBlue[i]) + 3 || int(mirrorBlue[i + 2]) <= int(mirrorRed[i + 2]) + 3) continue;
+                if (int(sectionRed[i]) > int(sectionBlue[i]) + 3 && int(sectionBlue[i + 2]) > int(sectionRed[i + 2]) + 3)
+                    ++sectionChanged;
+                else if (std::equal(sectionRed.begin() + i, sectionRed.begin() + i + 3, sectionBlue.begin() + i))
+                    ++sectionUnchanged;
+            }
+            auto& metrics = method == GlobalIlluminationMethod::SoftwareWorld ? report["importedWall"] :
+                report["sharedReflections"][method == GlobalIlluminationMethod::ScreenSpace ? "ssgi" : "ddgi"]["importedWall"];
+            metrics = {{"changedReflectionPixels", sectionChanged}, {"unchangedReflectionPixels", sectionUnchanged}};
+            require(renderer.globalIlluminationStatus().softwareReflectionGeometry == SoftwareReflectionGeometry::Voxels &&
+                sectionChanged > 150 && sectionUnchanged > 150, "Imported wall reflection did not preserve both material slots.");
         }
-        report["importedWall"] = {{"changedReflectionPixels", sectionChanged}, {"unchangedReflectionPixels", sectionUnchanged}};
-        require(sectionChanged > 150 && sectionUnchanged > 150, "Imported wall reflection did not preserve both material slots.");
         donor = mirrorDonor;
         gi.indirectDiffuse = true;
         gi.indirectSpecular = false;

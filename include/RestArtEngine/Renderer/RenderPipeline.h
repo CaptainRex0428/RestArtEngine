@@ -149,6 +149,7 @@ struct PipelineBuildInputs {
     bool realtimeIndirect = false;
     bool hardwareProbeGi = false;
     bool worldProbeGi = false;
+    bool primitiveReflections = false;
     bool worldReflectionFallback = false;
     bool worldProbeLightingDirty = false;
     bool worldProbeAtlasCached = false;

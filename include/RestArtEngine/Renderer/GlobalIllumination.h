@@ -153,6 +153,8 @@ inline constexpr float kGiMaxIndirectDiffuseIntensity = 8.0f;
     return gi;
 }
 
+enum class SoftwareReflectionGeometry { None, Primitives, Voxels };
+
 struct GlobalIlluminationStatus {
     GlobalIlluminationMethod requested = GlobalIlluminationMethod::Disabled;
     GlobalIlluminationMethod effective = GlobalIlluminationMethod::Disabled;
@@ -175,6 +177,7 @@ struct GlobalIlluminationStatus {
     std::uint32_t screenProbeRayBudget = 0;
     bool usesWorldSpaceProbes = false;
     bool usesScreenSpaceReflections = false;
+    SoftwareReflectionGeometry softwareReflectionGeometry = SoftwareReflectionGeometry::None;
     std::string reason;
 };
 

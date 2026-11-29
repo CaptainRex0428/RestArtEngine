@@ -1005,8 +1005,12 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
         const auto ddgiSpecular = uiSettings.globalIllumination.indirectSpecular;
         const auto requireDdgiReflections = [&](bool enabled) {
             const auto status = renderer.globalIlluminationStatus();
-            const auto* label = enabled ? "Scene reflections: Screen space (SSR)" : "Scene reflections: Off";
+            using Geometry = renderer::SoftwareReflectionGeometry;
+            const auto* label = !enabled ? "Scene reflections: Off" :
+                status.softwareReflectionGeometry == Geometry::Primitives ? "Scene reflections: SSR + software primitives (metals)" :
+                "Scene reflections: SSR + world voxels (metals)";
             require(status.usesScreenSpaceProbes && status.usesScreenSpaceReflections == enabled &&
+                (status.softwareReflectionGeometry != Geometry::None) == enabled &&
                 !status.usesHardwareReflections && uiText.find(label) != std::string::npos,
                 "DDGI did not report the separate active reflection path.");
         };

@@ -6,7 +6,7 @@ GI 描述场景中的间接光照。引擎通过平台无关的 `GlobalIlluminat
 | --- | --- | --- |
 | GI 算法 `method` | Disabled／Path tracing／Screen space (SSGI)／Probe grid (DDGI)／Software world GI (voxel probes) | 路径追踪采样场景光路。SSGI 从可见表面取样。DDGI 使用 DXR 或屏幕探针射线。Software world GI 在世界体素网格上进行软件追踪，可接收离屏表面反弹。 |
 | 更新模式 `mode` | Progressive accumulation／Realtime | 路径追踪可输出渐进式完整画面，或为光栅提供实时间接光。三种 Deferred 光栅 GI 均实时更新。 |
-| 间接贡献 | Indirect diffuse／Indirect specular | 路径追踪、SSGI 和 DDGI 均可分别控制漫反射和镜面反射。DDGI 由探针提供低频漫反射，镜面使用独立的 SSR 或 DXR。 |
+| 间接贡献 | Indirect diffuse／Indirect specular | 路径追踪、SSGI 和 DDGI 均可分别控制漫反射和镜面反射。DDGI 由探针提供低频漫反射，镜面使用独立的软件反射或 DXR。 |
 | SSGI 性能与范围 | 质量档、漫反射方向数、步数、半径、厚度 | 调整采样工作量、世界空间追踪范围与交点容差。 |
 | DDGI 性能与范围 | 质量档、网格尺寸、每探针光线数、SH 阶数、屏幕空间步数、间距、自动拟合、历史权重 | 调整空间覆盖、方向精度、更新成本和收敛速度。 |
 | 路径采样 `sampling` | Uniform／ReSTIR | 实时路径追踪可分别调整直接光与间接光的 reservoir 候选。 |
@@ -19,7 +19,7 @@ Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred
 
 ## 配置入口
 
-打开 `Project → Project Settings... → Rendering`（F3），在 `GI method` 选择方法。使用 SSGI、DDGI 或 Software world GI 时选择 Deferred，页面提供 `Use Deferred` 快捷入口。`Active in last scene frame` 显示最近场景帧使用的 GI 或探针来源，`Scene reflections` 显示实际镜面来源（DXR、SSR 或 Off）。`Active quality` 显示活动档位，仅启用 DDGI 镜面时省略探针档位。顶部 GI 状态可打开同一页面。
+打开 `Project → Project Settings... → Rendering`（F3），在 `GI method` 选择方法。使用 SSGI、DDGI 或 Software world GI 时选择 Deferred，页面提供 `Use Deferred` 快捷入口。`Active in last scene frame` 显示最近场景帧使用的 GI 或探针来源，`Scene reflections` 显示实际镜面来源（DXR、SSR 配合解析图元或体素、Off）。`Active quality` 显示活动档位，仅启用 DDGI 镜面时省略探针档位。顶部 GI 状态可打开同一页面。
 
 选择路径追踪会请求硬件光追，再由 `GI mode` 选择更新方式。显式关闭硬件或选择不提供 DXR 的启动后端时，编辑器关闭硬件反射和阴影，并把路径追踪切至 Disabled。SSGI 或 DDGI 的请求继续保留，按实际能力执行。GI 数值、材质草稿和场景编辑在视口实时更新，`Save project settings`／`Save All` 将项目请求写入 `.raproject`。
 
@@ -28,13 +28,13 @@ Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred
 | GI mode（路径追踪） | Progressive accumulation | 渐进模式输出完整画面，实时模式输出线性 HDR 间接光，供 Forward／Deferred 消费。 |
 | Indirect diffuse (color bleeding) | 开启 | 接收表面的间接漫反射贡献。 |
 | Indirect diffuse intensity | 1.0，范围 0–8 | 间接漫反射的艺术强度。1 保持原始光照，0 关闭该贡献，大于 1 强化互染；不改变直接光或间接镜面反射。 |
-| Indirect specular (reflections) | 开启 | 路径追踪的间接镜面，或 SSGI／DDGI 的屏幕空间反射（SSR）或 DXR 反射。 |
+| Indirect specular (reflections) | 开启 | 路径追踪的间接镜面，或 SSGI／DDGI 的软件反射或 DXR 反射。 |
 | Samples per frame | 1，范围 1–16 | 每次有效主场景提交的每像素路径样本预算；批次受剩余目标或历史预算限制。 |
 | Target samples／History samples | 256，范围 1–65536 | 渐进模式的停止目标，或实时模式的历史权重上限。 |
 | Max bounces | 4，范围 1–12 | 最多着色的表面数，包含相机首先看到的表面。1 不着色第二个表面，仍可接收采样到的环境；2 开始包含物体间表面反弹。 |
 | Restart accumulation | 手动操作 | 下一次主场景帧重新建立历史，不修改资产或项目参数。 |
 
-在 F3 的 `Rendering` 页选 `Probe grid (DDGI)`，使用 `Indirect diffuse (color bleeding)` 控制探针互染，再使用 `Indirect specular (reflections)` 控制物体倒影。开启 `Hardware ray tracing` 与 `Ray-traced reflections` 后，可用的 DXR 设备在场景几何中追踪倒影。若保留硬件光追并关闭 `Ray-traced reflections`，探针可继续用 DXR，倒影改用 SSR。严格 D3D11 则使用屏幕空间探针和 SSR。关闭 `Indirect diffuse` 后，Lit 和 GI indirect 仍可合成镜面，漫反射探针停止更新。查看 `Active in last scene frame` 可确认实际路径。
+在 F3 的 `Rendering` 页选 `Probe grid (DDGI)`，使用 `Indirect diffuse (color bleeding)` 控制探针互染，再使用 `Indirect specular (reflections)` 控制物体倒影。开启 `Hardware ray tracing` 与 `Ray-traced reflections` 后，可用的 DXR 设备在场景几何中追踪倒影。若保留硬件光追并关闭 `Ray-traced reflections`，探针可继续用 DXR，金属倒影改用软件几何追踪。严格 D3D11 使用屏幕空间探针，也能使用同一套软件反射。关闭 `Indirect diffuse` 后，Lit 和 GI indirect 仍可合成镜面，漫反射探针停止更新。查看 `Active in last scene frame` 可确认实际路径。
 
 `Ray-traced reflections` 也控制 GI 关闭时的硬件反射预览和 SSGI 的反射后端。路径追踪由自身的 `Indirect specular` 控制镜面贡献。Deferred 主表面的直接光阴影继续使用场景的阴影设置。
 
@@ -96,7 +96,7 @@ Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred
 
 ## Deferred 实时 GI
 
-SSGI 与 DDGI 用于 Deferred 主场景，包括编辑器场景视口和运行时主视图。材质球和缩略图使用独立预览。两种 GI 共享一次全分辨率线性光照，产生两张图像。一张保存可见表面的直接漫反射，供 SSGI 和屏幕空间探针在命中时采样。另一张保存光栅光照基底，供 DDGI 的 SSR 读取。启用间接镜面时先从光栅基底移出环境镜面，由 SSR 或 DXR 的未命中部分补回。最终在 HDR 中合成间接贡献，统一应用曝光与显示转换，Lit 可继续经过抗锯齿。
+SSGI 与 DDGI 用于 Deferred 主场景，包括编辑器场景视口和运行时主视图。材质球和缩略图使用独立预览。两种 GI 共享一次全分辨率线性光照，产生两张图像。一张保存可见表面的直接漫反射，供 SSGI 和屏幕空间探针在命中时采样。另一张保存光栅光照基底，供三种光栅 GI 的屏幕反射读取。启用间接镜面时先从光栅基底移出环境镜面，由选定反射通道的未命中部分补回。最终在 HDR 中合成间接贡献，统一应用曝光与显示转换，Lit 可继续经过抗锯齿。
 
 两种实时算法共用 `Scene.hlsl` 的 HDR 光照输出。屏幕射线与历史重建位于 `Shaders/Private/ScreenSpaceGi.hlsli`。探针采样、软件追踪与可视化位于 `ProbeGridGi.hlsli`，`HardwareRayTracing.hlsl` 的探针内核和光栅查询复用 `ProbeLighting.hlsli` 的方向与 SH 基函数。
 
@@ -146,10 +146,14 @@ SSGI 和 DDGI 各自保存质量档与 Custom 参数。预设只解析本帧的�
 
 ### 实时镜面反射
 
-当 `Indirect specular` 生效时，SSGI 和 DDGI 复用同一套反射追踪和合成规则。纯金属的间接漫反射为零，反射仍按 Base Color、粗糙度和视角产生。各追踪器输出入射辐射与命中权重，合成只对未命中部分采环境，再在接收面应用一次 Fresnel 和粗糙度权重。开关间接镜面仍保留主表面的直接光高光。
+当 `Indirect specular` 生效时，SSGI、DDGI 和 Software world GI 复用同一套反射追踪和合成规则。纯金属的间接漫反射为零，反射仍按 Base Color、粗糙度和视角产生。各追踪器输出入射辐射与命中权重，合成只对未命中部分采环境，再在接收面应用一次 Fresnel 和粗糙度权重。开关间接镜面仍保留主表面的直接光高光。
 
-- **SSR** 每轴以主视口一半的分辨率追踪，粗糙度低于 0.25 时取 1 个方向，达到 0.25 时取 2 个，达到 0.45 时取 4 个，在当帧覆盖反射瓣。先将射线裁剪到视锥，再在重叠的步段内求切平面交点，并重投影核对位置和法线。射程末端和屏边渐减命中权重，剩余权重用于环境或探针回退。近镜面以双线性权重重建，较粗糙的表面逐渐转为 3×3 B 样条，遇到法线、表面距离、粗糙度或金属度突变时拒绝邻居。DDGI 读取不含探针间接光的当前帧 HDR 光栅基底，其中包含命中物体的直接镜面。SSGI 仍读取直接漫反射缓冲，在有屏幕空间探针时可为宽反射瓣的未命中方向补充低频光照。SSR 只能命中当前视图中有 G-buffer 数据的表面，画外和被遮挡的物体会缺失。
+- **SSR** 每轴以主视口一半的分辨率追踪，粗糙度低于 0.25 时取 1 个方向，达到 0.25 时取 2 个，达到 0.45 时取 4 个，在当帧覆盖反射瓣。先将射线裁剪到视锥，再在重叠的步段内求切平面交点，并重投影核对位置和法线。射程末端和屏边渐减命中权重，剩余权重用于环境或探针回退。近镜面以双线性权重重建，较粗糙的表面逐渐转为 3×3 B 样条，遇到法线、表面距离、粗糙度或金属度突变时拒绝邻居。屏幕命中读取当前帧 HDR 光栅基底，包含命中物体的直接高光。SSGI 的屏幕探针还能为宽反射瓣的未命中方向补充低频光照。非金属的屏幕追踪依赖当前 G-buffer 的可见表面。
 - **DXR** 以全分辨率追踪一次物体倒影，可命中加速结构内的屏幕外几何。近镜面沿主反射方向取 1 条射线，一般光泽表面取 4 条稳定方向。低 Fresnel 的粗糙非金属表面取 2 条对跖方向，将反射瓣分成 3×3 像素覆盖的九个采样层。宽瓣使用 3×3 几何与材质约束重建；镜面及一般光泽表面使用本像素结果。命中时按射线锥宽调整高光，宽瓣的矩形灯照明使用中心可见性和有限立体角近似。该通道着色倒影中的直接光，目前只做一层物体倒影，使用当前帧。需要逐级反射或倒影内完整的间接光时，可使用路径追踪。
+
+**软件金属反射**可与三种光栅 GI 的漫反射独立切换。金属度至少为 0.5、粗糙度不超过 0.16 的表面按全分辨率接收点求反射方向，保留相邻物体在曲面上的轮廓。当场景全部由最多 12 个单材质、无显式 UV 的内置球、平面和立方体组成时，金属反射射线按实例变换和剔除设置选择最近几何交点，镜中可见画外及被遮挡的表面。命中点沿反射视线计算直接光高光，使用与光栅相同的灯光和阴影设置。命中另一金属时再追踪一次反射。较粗糙的金属在半分辨率缓冲中采样反射瓣。
+
+含导入网格、多材质分段或超出上述规模的场景先追踪屏幕内命中，金属反射剩余的权重沿同一方向查询世界体素缓存。世界体素的分辨率限制了画外轮廓和细小几何的精度，颜色取自命中面的辐亮度。软件镜面可独立更新所需的体素表面光照。Cornell 的 `--world-gi-self-test` 使用默认 2 m、8 步预算和固定机位，在右镜球内检查远墙、相邻球的倒影边界，以及导入墙面分槽换色。
 
 DDGI 的 `SSR distance`、`SSR steps`、`SSR thickness` 默认分别为 2 m、8 步、0.2 m，对应项目的 `screenSpaceRadius`、`screenSpaceSteps`、`screenSpaceThickness`。提高距离后可一并提高步数，以免步长过大漏过薄表面。探针质量档独立控制探针预算。Cornell 换色回归使用 8 m、32 步检查远墙倒影，并另外用默认预算检查镜面路径。
 
@@ -163,11 +167,7 @@ DDGI 的 `SSR distance`、`SSR steps`、`SSR thickness` 默认分别为 2 m、8 
 
 ### Software world GI (voxel probes)
 
-在 Deferred 主视图选择 `Software world GI (voxel probes)` 并开启 `Indirect diffuse`。关闭硬件光追后，移出相机的红墙仍能把受光后的颜色反弹到画面内的中性地板。在 `GI indirect` 中关闭间接镜面可以单独检查这部分贡献。开启间接镜面时，使用下述软件反射或已请求且可用的 DXR 反射。
-
-软件镜面反射也可单独启用。金属度至少为 0.5、粗糙度不超过 0.16 的表面按全分辨率接收点求反射方向，保留相邻物体在曲面上的轮廓。当场景全部由最多 12 个单材质、无显式 UV 的内置球、平面和立方体组成时，金属反射射线按实例变换和剔除设置选择最近几何交点，镜中可见画外及被遮挡的表面。命中点沿反射视线计算直接光高光，使用与光栅相同的灯光和阴影设置。命中另一金属时再追踪一次反射。较粗糙的金属在半分辨率缓冲中采样反射瓣。
-
-含导入网格、多材质分段或超出上述规模的场景先追踪屏幕内命中，金属反射剩余的权重沿同一方向查询世界体素缓存。世界体素的分辨率限制了画外轮廓和细小几何的精度，颜色取自命中面的辐亮度。仅启用镜面时仍更新有变化的表面光照，同时跳过漫反射探针追踪和 SH 投影。Cornell 的 `--world-gi-self-test` 使用默认 2 m、8 步预算和固定机位，在右镜球内检查远墙、相邻球的倒影边界，以及导入墙面分槽换色。
+在 Deferred 主视图选择 `Software world GI (voxel probes)` 并开启 `Indirect diffuse`。关闭硬件光追后，移出相机的红墙仍能把受光后的颜色反弹到画面内的中性地板。在 `GI indirect` 中关闭间接镜面可以单独检查这部分贡献。开启间接镜面时，使用上述软件反射或已请求且可用的 DXR 反射。
 
 引擎以所有可见几何 Actor 的世界包围盒建立均匀体素网格，按三角形和体素相交结果记录材质槽、几何法线、平面偏移和双面状态。每个占用体素的两个朝向分别缓存受到的直接漫反射光。方向灯、点光、聚光和矩形灯使用场景实际参数，天空使用低频近似。开启场景阴影时，投影灯的采样点通过同一世界网格检测遮挡。探针按 DDA 算法逐格前进，命中后读取表面辐亮度，每条射线的结果供全部 SH 系数复用。接收面沿法线向外偏移 0.45 个探针单元，再以二次 B 样条混合至多 27 个相邻探针。按探针到接收面切平面的有符号距离逐渐降低权重，在平面背面降至零，抑制封闭曲面内低辐亮度探针形成的局部暗点。
 
@@ -178,7 +178,7 @@ DDGI 的 `SSR distance`、`SSR steps`、`SSR thickness` 默认分别为 2 m、8 
 | 网格尺寸 | 体素网格最长轴取最大探针轴数的两倍，限制为 16–64 格。Low、Medium、High 分别为 16、24、32 格，其余轴按场景比例分配。单元尺寸决定薄墙与细节可分辨的尺度。 |
 | `probeHysteresis`、`indirectDiffuseIntensity` | 分别控制探针历史平滑程度和最终接收面的漫反射强度。世界射线按体素交点步进，`probeScreenSpaceSteps` 只影响屏幕追踪。 |
 
-几何或剔除方式变化时，引擎在 CPU 重建体素覆盖。只调整材质底色或金属度时，复用原有体素归属并更新反射率。灯光移动、换色或亮度变化时在 GPU 重新计算表面光照。固定布局下，相机旋转、平移和视野变化均可复用世界光照。间接漫反射和镜面均停用、切换 GI 方法或改用 Forward 时，主视图释放专用世界缓存。最大 64³ 场景网格的几何和双面辐亮度纹理合计 6 MiB。CPU 留存约 3 MiB 的打包表面及材质索引，探针历史、射线图集和体素化临时分配另计。
+几何或剔除方式变化时，引擎在 CPU 重建体素覆盖。只调整材质底色或金属度时，复用原有体素归属并更新反射率。灯光移动、换色或亮度变化时在 GPU 重新计算表面光照。固定布局下，相机旋转、平移和视野变化均可复用世界光照。当主视图的漫反射探针和金属倒影均无需体素时，引擎释放世界缓存。最大 64³ 场景网格的几何和双面辐亮度纹理合计 6 MiB。CPU 留存约 3 MiB 的打包表面及材质索引，探针历史、射线图集和体素化临时分配另计。
 
 静态世界探针按 SH 阶数分配角度采样预算。L1 每探针追踪至少 512 个方向，L2 至少 1024 个方向。每帧按配置的 `Probe rays` 成批投影。复用 SH 图集前还需积累与迟滞相符的样本数，使大面积间接光接近其稳态噪声水平。30³ 网格、每探针 32 条射线、SH-L1、迟滞 0.89 时，经过 260 次稳定更新后，每帧省去 864,000 条 DDA 射线和 SH 投影。首帧、场景或光照变化、网格移动、热编译成功及手动重置时立即重新采样。相机转动和漫反射强度滑块只改变显示。迟滞设为 0 时保留每帧重新采样的行为。
 

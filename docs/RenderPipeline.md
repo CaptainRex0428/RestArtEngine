@@ -77,7 +77,7 @@
 
 几个刻意的取舍：
 
-- **常量缓冲和采样器不算边**。`b0`–`b9` 在帧准备及逐对象绘制时更新，不列入这张粗粒度图像依赖表；实际 RHI 命令仍记录上传与绑定，不代表它们没有生命周期或同步要求；把它们画进图里只会让图变成绑定清单。
+- **常量缓冲和采样器不算边**。`b0`–`b10` 在帧准备及逐对象绘制时更新，不列入这张粗粒度图像依赖表；实际 RHI 命令仍记录上传与绑定，不代表它们没有生命周期或同步要求；把它们画进图里只会让图变成绑定清单。
 - **`RayTriangleScene` 是外部输入**。它在 Pass 列表开始前由 `prepareRayTriangles()` 准备好，校验器把它当作帧输入（`pipelineFrameInputs`），而不是要求某个 Pass 生产它。
 - **场景几何本身不是资源**。所有绘制类 Pass 都隐含读取世界与资产；把它抽象成资源没有信息量。
 - **一个资源可以有多个写者**（`SceneColor` 会被光照写、被硬件回读覆盖、被 DOF 改写），但**任何读取都必须发生在至少一个写者之后**。这正是校验器检查的核心。
@@ -98,8 +98,8 @@
 | 4 | Deferred lighting / debug 或 GI linear lighting | 按实际算法二选一 | G-buffer、有效阴影与几何输入 | 普通场景色，或 GI 使用的 HDR 光栅基底与反弹源 |
 | 5 | Screen-space probe rays → Project probe rays into SH | 软件 DDGI 或 SSGI 探针回退 | G-buffer、当前反弹源、上一帧 SH | 每射线辐射度 → 本帧 SH |
 | 6 | SSGI trace | SSGI | 当前反弹源、几何、有效历史与回退探针 | 半分辨率漫反射 |
-| 7 | Screen-space reflections | SSGI 或 DDGI 启用镜面并使用 SSR | G-buffer，SSGI 读取直接漫反射及可用回退探针，DDGI 读取 HDR 光栅基底 | 半分辨率镜面辐射与命中权重 |
-| 8 | SSGI composite 或 DDGI composite | 对应算法实际启用 | 光栅基底、几何与实际启用的漫反射、镜面输出 | 合成场景色；SSGI 同步写下一帧漫反射历史 |
+| 7 | Screen-space reflections | 光栅 GI 启用软件反射 | G-buffer、HDR 光栅基底及适用的回退探针，金属反射按场景读取阴影图或世界体素 | 半分辨率镜面辐射与命中权重 |
+| 8 | SSGI composite 或 DDGI composite | 对应算法实际启用 | 光栅基底、几何与实际启用的漫反射、镜面输出，抛光金属在此按全分辨率求软件反射 | 合成场景色；SSGI 同步写下一帧漫反射历史 |
 | 9 | Hardware image resolve | 硬件完整图像路径 | HardwareImage | SceneColor |
 | 10 | 后处理、选中轮廓、探针可视化与帧捕获 | 各自满足条件 | 场景色和对应资源 | 最终视口及可选捕获 |
 

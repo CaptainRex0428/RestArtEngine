@@ -54,7 +54,7 @@ DXR 通道可在 Windows 的原生 D3D12 和 D3D11 + DXR 混合后端运行。�
 
 Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到上限仍继续更新；场景或相机变化使历史整体重置。实时解析采用 5×5 几何／材质边缘感知空间滤波，粗糙度小于 0.12 的近镜面表面不做空间模糊。Progressive 仍按目标样本停止，当前没有该模式的降噪器。
 
-`Ray-traced reflections` 控制硬件预览，也会在 SSGI 或 DDGI 开启 `Indirect specular` 时把镜面后端选为 DXR。DDGI 可同时执行 DXR 探针与 DXR 镜面，关闭该反射选项可继续使用 DXR 探针并切回 SSR。DDGI 仅启用镜面时只提交反射 dispatch；两个阶段同时启用时共用场景加速结构和提交，分别写入 HDR 镜面结果与探针 SH、距离矩。Deferred 合成读取启用的输出。
+`Ray-traced reflections` 控制硬件预览，也会在 SSGI 或 DDGI 开启 `Indirect specular` 时把镜面后端选为 DXR。DDGI 可同时执行 DXR 探针与 DXR 镜面，关闭该反射选项可继续使用 DXR 探针，倒影切回软件路径。普通表面使用 SSR，金属表面可通过解析图元或世界体素获取画外几何。DDGI 仅启用镜面时只提交反射 dispatch；两个阶段同时启用时共用场景加速结构和提交，分别写入 HDR 镜面结果与探针 SH、距离矩。Deferred 合成读取启用的输出。
 
 `Ray-traced shadows` 控制硬件预览、渐进路径追踪及 DXR 探针的光源遮挡。独立 DXR 镜面的命中着色与实时路径追踪的次级光照按光源检查可见性，场景全局阴影 Disabled 可关闭这些测试。Deferred 和实时路径追踪的主表面直接光沿用光栅阴影。路径追踪的两个间接贡献开关只分类第一接收表面的 BRDF，次级表面保留完整光传输，因此漫反射 GI 仍可出现在路径追踪的镜面里。SSGI／DDGI 的 DXR 镜面只计算一次物体倒影，具体限制见[实时镜面反射](GlobalIllumination.md#实时镜面反射)。
 
