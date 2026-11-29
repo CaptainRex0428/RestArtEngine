@@ -12,7 +12,7 @@ struct ResourceName {
     const char* name;
 };
 
-constexpr std::array<ResourceName, 28> resourceNames{{
+constexpr std::array<ResourceName, 29> resourceNames{{
     {PipelineResource::SceneColor, "SceneColor"},
     {PipelineResource::SceneDepth, "SceneDepth"},
     {PipelineResource::ShadowMap, "ShadowMap"},
@@ -33,6 +33,7 @@ constexpr std::array<ResourceName, 28> resourceNames{{
     {PipelineResource::WorldProbeRadiance, "World probe radiance"},
     {PipelineResource::WorldProbeScene, "World probe scene"},
     {PipelineResource::ProbeHistory, "Raw probe history"},
+    {PipelineResource::CachedWorldProbeAtlas, "Cached filtered world probe atlas"},
     {PipelineResource::ProbeRayRadiance, "Probe ray radiance"},
     {PipelineResource::ScreenSpaceDirectCurrent, "ScreenSpaceDirectCurrent"},
     {PipelineResource::MotionVectors, "MotionVectors"},
@@ -85,7 +86,7 @@ const char* toString(RenderPassKind kind) noexcept {
     case RenderPassKind::ProbeLinearSource: return "DDGI linear source";
     case RenderPassKind::WorldProbeLighting: return "World probe surface lighting";
     case RenderPassKind::ProbeRayTrace: return "Screen-space probe rays";
-    case RenderPassKind::ProbeSpatialFilter: return "Filter screen probe SH";
+    case RenderPassKind::ProbeSpatialFilter: return "Filter probe SH";
     case RenderPassKind::ProbeUpdate: return "DDGI probe update";
     case RenderPassKind::ProbeComposite: return "DDGI composite";
     case RenderPassKind::ForwardBackground: return "Forward background";
@@ -139,7 +140,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
     }
 
     const bool cachedWorldProbes = inputs.worldProbeGi && inputs.worldProbeAtlasCached && !inputs.worldProbeLightingDirty;
-    const auto diffuseAtlas = cachedWorldProbes ? PipelineResource::ProbeHistory : PipelineResource::ProbeAtlas;
+    const auto diffuseAtlas = cachedWorldProbes ? PipelineResource::CachedWorldProbeAtlas : PipelineResource::ProbeAtlas;
     if (inputs.path == RenderPath::Deferred) {
         add(RenderPassKind::GBuffer, "GBuffer",
             PipelineResource::None,
@@ -164,11 +165,11 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ProbeRayRadiance);
             add(RenderPassKind::ProbeUpdate, "Project probe rays into SH",
                 PipelineResource::ProbeRayRadiance | PipelineResource::ProbeHistory,
-                inputs.worldProbeGi ? PipelineResource::ProbeHistory | PipelineResource::ProbeAtlas : PipelineResource::ProbeHistory);
-            if (!inputs.worldProbeGi)
-                add(RenderPassKind::ProbeSpatialFilter, "Filter screen probe SH",
-                    PipelineResource::ProbeHistory | PipelineResource::GBufferPosition | PipelineResource::GBufferNormal,
-                    PipelineResource::ProbeAtlas);
+                PipelineResource::ProbeHistory);
+            const auto filterGeometry = inputs.worldProbeGi ? PipelineResource::WorldProbeScene :
+                PipelineResource::GBufferPosition | PipelineResource::GBufferNormal;
+            add(RenderPassKind::ProbeSpatialFilter, inputs.worldProbeGi ? "Filter world probe SH" : "Filter screen probe SH",
+                PipelineResource::ProbeHistory | filterGeometry, PipelineResource::ProbeAtlas);
         }
         const bool filterDiffuse = inputs.probeFallbackGi && inputs.screenSpaceDiffuse;
         if (inputs.screenSpaceGi) {

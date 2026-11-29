@@ -182,14 +182,18 @@ void probeGridInputs() {
         const auto world = buildScenePipeline(build);
         const auto trace = indexOf(world, RenderPassKind::ProbeRayTrace);
         const auto project = indexOf(world, RenderPassKind::ProbeUpdate);
+        const auto filterWorld = indexOf(world, RenderPassKind::ProbeSpatialFilter);
         require(hasKind(world, RenderPassKind::WorldProbeLighting) == dirty &&
             (!dirty || indexOf(world, RenderPassKind::WorldProbeLighting) < trace),
             "World lighting is reinjected before ray tracing only when its cache is dirty.");
         require(passAt(world, trace).reads == (PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance) &&
-            trace < project && project < indexOf(world, RenderPassKind::ProbeComposite) &&
-            contains(passAt(world, project).writes, PipelineResource::ProbeHistory | PipelineResource::ProbeAtlas),
-            "World probes sample the offscreen scene and publish SH for deferred composition.");
-        require(!hasKind(world, RenderPassKind::ProbeSpatialFilter) && !hasKind(world, RenderPassKind::HardwareTransport) &&
+            trace < project && project < filterWorld && filterWorld < indexOf(world, RenderPassKind::ProbeComposite) &&
+            passAt(world, project).writes == PipelineResource::ProbeHistory &&
+            passAt(world, filterWorld).reads == (PipelineResource::ProbeHistory | PipelineResource::WorldProbeScene) &&
+            passAt(world, filterWorld).writes == PipelineResource::ProbeAtlas,
+            "World probes must filter raw temporal SH against world geometry into a separate atlas.");
+        require(!hasKind(world, RenderPassKind::HardwareTransport) &&
+            contains(passAt(world, indexOf(world, RenderPassKind::ProbeComposite)).reads, PipelineResource::ProbeAtlas) &&
             contains(passAt(world, indexOf(world, RenderPassKind::GiDebugOverlay)).reads, PipelineResource::ProbeAtlas) &&
             validatePipeline(world).valid, "World probes render and debug their atlas independently of screen/DXR transport.");
     }
@@ -198,9 +202,10 @@ void probeGridInputs() {
     const auto reused = buildScenePipeline(build);
     require(validatePipeline(reused).valid && !hasKind(reused, RenderPassKind::ProbeRayTrace) &&
         !hasKind(reused, RenderPassKind::ProbeUpdate) && !hasKind(reused, RenderPassKind::WorldProbeLighting) &&
-        contains(passAt(reused, indexOf(reused, RenderPassKind::ProbeComposite)).reads, PipelineResource::ProbeHistory) &&
-        contains(passAt(reused, indexOf(reused, RenderPassKind::GiDebugOverlay)).reads, PipelineResource::ProbeHistory),
-        "A completed world atlas feeds composition and debug without additional transport work.");
+        !hasKind(reused, RenderPassKind::ProbeSpatialFilter) &&
+        contains(passAt(reused, indexOf(reused, RenderPassKind::ProbeComposite)).reads, PipelineResource::CachedWorldProbeAtlas) &&
+        contains(passAt(reused, indexOf(reused, RenderPassKind::GiDebugOverlay)).reads, PipelineResource::CachedWorldProbeAtlas),
+        "A completed filtered world atlas feeds composition and debug without repeating the filter or transport.");
     build.worldProbeLightingDirty = true;
     const auto changed = buildScenePipeline(build);
     require(hasKind(changed, RenderPassKind::WorldProbeLighting) && hasKind(changed, RenderPassKind::ProbeRayTrace) &&

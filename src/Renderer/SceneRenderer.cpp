@@ -2422,6 +2422,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.probeLayoutShOrder = probeSettings.probeShOrder;
         state.probeLayoutValid = true;
     }
+    // A viewport resize replaces the raw atlas even when the probe layout and
+    // scene are unchanged. Start the new atlas with its own sample count.
+    if (worldProbeGi && !state.probeAtlasValid) state.probeUpdateFrame = 0;
     // Integrate a fixed angular budget on a static world before reusing its
     // atlas. Higher SH order needs more samples. Zero hysteresis explicitly
     // requests independent, rotating single-frame estimates.
@@ -2434,7 +2437,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const float movingWindow = 1.0f / std::max(1.0f - probeSettings.probeHysteresis, 1.0f / 1024.0f);
     const float settledWindow = std::min(1024.0f, 1.0f + 16.0f * (movingWindow - 1.0f));
     const unsigned worldUpdateLimit = std::max(angularUpdates, static_cast<unsigned>(std::ceil(2.0f * settledWindow - 1.0f)));
-    pipelineInputs.worldProbeAtlasCached = worldProbeGi && state.probeAtlasValid && !worldProbeLightingDirty &&
+    pipelineInputs.worldProbeAtlasCached = worldProbeGi && state.probeAtlasValid && state.filteredProbeAtlas && !worldProbeLightingDirty &&
         probeSettings.probeHysteresis > 0.0f && state.probeUpdateFrame >= worldUpdateLimit;
     if (pipelineInputs.worldProbeAtlasCached) state.giStatus.usesWorldSpaceProbes = true;
     auto pipeline = buildScenePipeline(pipelineInputs);
@@ -3093,9 +3096,15 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 if (!state.filteredProbeAtlas || state.filteredProbeAtlas->description().width != columns ||
                     state.filteredProbeAtlas->description().height != rows)
                     state.filteredProbeAtlas = state.rhiDevice->createTexture({columns, rows, 1,
-                        rhi::Format::RGBA16Float, true, "Filtered screen probe SH"});
+                        rhi::Format::RGBA16Float, true, "Filtered probe SH"});
                 rasterPass.colors = {{state.filteredProbeAtlas, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}}};
-                rasterPass.reads = {{state.gbufferImages[1], 1}, {state.gbufferImages[2], 2}, {state.probeAtlasA, 14}};
+                rasterPass.reads = {{state.probeAtlasA, 14}};
+                if (worldProbeGi) {
+                    rasterPass.reads.push_back({state.worldProbeSurface, 22});
+                } else {
+                    rasterPass.reads.push_back({state.gbufferImages[1], 1});
+                    rasterPass.reads.push_back({state.gbufferImages[2], 2});
+                }
             } else {
                 rasterPass.colors = {{state.probeAtlasB, rhi::LoadOp::DontCare, rhi::StoreOp::Store, {}}};
                 rasterPass.reads = {{state.probeRayImage, 13}, {state.probeAtlasA, 14}};
@@ -3125,7 +3134,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             rasterPass.reads = {{state.gbufferImages[0], 0}, {state.gbufferImages[1], 1},
                 {state.gbufferImages[2], 2}, {state.ssgiDirectCurrentImage, 17}};
             if (updateProbeGrid && state.probeAtlasValid)
-                rasterPass.reads.push_back({(hardwareProbeGi || worldProbeGi) ? state.probeAtlasA : state.filteredProbeAtlas, 14});
+                rasterPass.reads.push_back({hardwareProbeGi ? state.probeAtlasA : state.filteredProbeAtlas, 14});
             if (state.giStatus.usesHardwareProbeTrace)
                 rasterPass.reads.push_back({state.probeDepthAtlasImage, 20});
             bindSoftwareReflectionInputs(rasterPass, pass.reads);
@@ -3243,7 +3252,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             debugPass.name = pass.name;
             debugPass.colors = {{destinationImage, rhi::LoadOp::Load, rhi::StoreOp::Store, {}}};
             debugPass.depth = rhi::DepthAttachment{state.sceneDepthImage, 0, rhi::LoadOp::Load};
-            debugPass.reads = {{(hardwareProbeGi || worldProbeGi) ? state.probeAtlasA : state.filteredProbeAtlas, 14}};
+            debugPass.reads = {{hardwareProbeGi ? state.probeAtlasA : state.filteredProbeAtlas, 14}};
             commands.beginRenderPass(debugPass);
             commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 0, std::span(&state.sceneBuffer, 1));
             commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 7, std::span(&state.lightingBuffer, 1));

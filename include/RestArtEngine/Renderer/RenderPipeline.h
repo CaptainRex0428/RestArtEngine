@@ -73,6 +73,7 @@ enum class PipelineResource : std::uint64_t {
     ScreenSpaceFilteredIndirect = 1ull << 25,
     WorldProbeScene = 1ull << 26,
     WorldProbeRadiance = 1ull << 27,
+    CachedWorldProbeAtlas = 1ull << 28,
 };
 
 constexpr PipelineResource operator|(PipelineResource left, PipelineResource right) noexcept {
@@ -174,7 +175,8 @@ struct PipelineBuildInputs {
 // input instead of demanding a producer pass.
 inline constexpr PipelineResource pipelineFrameInputs = PipelineResource::RayTriangleScene |
     PipelineResource::PreviousAntiAliasingHistory | PipelineResource::ScreenSpaceHistory |
-    PipelineResource::ProbeHistory | PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
+    PipelineResource::ProbeHistory | PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance |
+    PipelineResource::CachedWorldProbeAtlas;
 
 [[nodiscard]] RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs);
 

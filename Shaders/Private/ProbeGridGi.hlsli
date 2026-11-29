@@ -335,6 +335,46 @@ bool ProbeFilterCrossesVisibleSurface(float3 center, float3 neighbor, float2 vie
         abs(dot(cameraForward.xyz, delta)) <= (footprint + precision) / viewCosine;
 }
 
+// Filter the displayed world estimate only. A visibility query along each grid
+// axis covers both neighbors on that side and keeps thin partitions opaque.
+float3 FilterWorldProbeSH(int3 coordinate, uint3 dimensions, uint coefficientCount,
+    uint coefficient, float3 centerPosition, float3 center)
+{
+    float3 sum = center;
+    float weightSum = 1.0;
+    [unroll] for (uint axis = 0; axis < 3; ++axis)
+    {
+        [unroll] for (int sign = -1; sign <= 1; sign += 2)
+        {
+            int available = sign < 0 ? coordinate[axis] : int(dimensions[axis]) - 1 - coordinate[axis];
+            int radius = min(available, dimensions[axis] >= 16u ? 2 : 1);
+            if (radius == 0) continue;
+            float3 direction = 0.0;
+            direction[axis] = float(sign);
+            float spacing = probeCellSize[axis];
+            float limit = float(radius) * spacing;
+            int2 hit;
+            float3 hitVoxel;
+            if (TraceWorldVoxels(centerPosition, direction, limit, hit, hitVoxel))
+            {
+                float3 hitPosition = worldVoxelOriginPitch.xyz + hitVoxel * worldVoxelOriginPitch.w;
+                limit = dot(hitPosition - centerPosition, direction) - 0.012 * worldVoxelOriginPitch.w;
+            }
+            [unroll] for (int step = 1; step <= 2; ++step)
+            {
+                if (step > radius || float(step) * spacing > limit) continue;
+                int3 neighbor = coordinate;
+                neighbor[axis] += step * sign;
+                int2 slot = int2((neighbor.x + neighbor.z * dimensions.x) * coefficientCount + coefficient, neighbor.y);
+                float weight = step == 1 ? 0.75 : 0.3;
+                sum += weight * probeAtlasRead.Load(int3(slot, 0)).rgb;
+                weightSum += weight;
+            }
+        }
+    }
+    return sum / weightSum;
+}
+
 float4 PSProbeSpatialFilter(FullscreenOutput input) : SV_TARGET
 {
     uint2 pixel = uint2(input.position.xy);
@@ -351,6 +391,9 @@ float4 PSProbeSpatialFilter(FullscreenOutput input) : SV_TARGET
 
     int3 coordinate = int3(column % dimensions.x, pixel.y, column / dimensions.x);
     float3 centerPosition = probeOrigin.xyz + (float3(coordinate) + 0.5) * probeCellSize.xyz;
+    [branch] if (probeParameters.w > 4.5)
+        return float4(FilterWorldProbeSH(coordinate, dimensions, coefficientCount, coefficient,
+            centerPosition, center.rgb), centerWindow);
     float2 viewportSize = max(giViewport.yz, 1.0);
     float3 sum = center.rgb;
     float weights = 1.0;

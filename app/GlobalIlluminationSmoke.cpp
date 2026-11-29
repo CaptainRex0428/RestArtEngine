@@ -2121,6 +2121,81 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         (void)capture(1);
         require(ran(RenderPassKind::ProbeRayTrace) && ran(RenderPassKind::ProbeUpdate),
             "Explicit GI reset must restart static world sampling.");
+        // Inspect broad indirectly lit planes at the Cornell editor viewpoint.
+        // The near-wall sphere test above deliberately looks away from these surfaces.
+        fixture = world;
+        donor.id = {};
+        settings.cameraDistance = 6;
+        settings.cameraTarget[0] = settings.cameraTarget[2] = 0;
+        settings.cameraTarget[1] = 2;
+        settings.debugView = 3;
+        const auto roomNormals = capture(1);
+        Mask ceiling(width * height), backWall(width * height);
+        for (std::size_t p = 0; p < ceiling.size(); ++p) {
+            const auto i = p * 4;
+            const auto neutral = [](int channel) { return std::abs(channel - 128) <= 2; };
+            ceiling[p] = neutral(roomNormals[i]) && roomNormals[i + 1] < 3 && neutral(roomNormals[i + 2]);
+            backWall[p] = neutral(roomNormals[i]) && neutral(roomNormals[i + 1]) && roomNormals[i + 2] > 252;
+        }
+        // A four-pixel ring spans roughly a probe on the rear wall at 320x192.
+        // Erode by the full radius so no sample can cross a wall or sphere edge.
+        constexpr int radius = 4;
+        ceiling = erodeMask(ceiling, width, height, radius);
+        backWall = erodeMask(backWall, width, height, radius);
+        const auto measurePlane = [&](const Pixels& image, const Mask& mask, Json& row, double maxRms,
+                                      double minMean, double maxMean, const std::string& label) {
+            const auto count = maskCount(mask);
+            require(count > 250, "World GI plane interior is missing from the room view.");
+            const auto luminance = [&](std::size_t p) {
+                return .2126 * image[4*p] + .7152 * image[4*p + 1] + .0722 * image[4*p + 2];
+            };
+            double squared = 0;
+            for (std::size_t p = 0; p < mask.size(); ++p) {
+                if (!mask[p]) continue;
+                const double neighbours = (luminance(p - radius) + luminance(p + radius) +
+                    luminance(p - radius * width) + luminance(p + radius * width)) * .25;
+                const double residual = luminance(p) - neighbours;
+                squared += residual * residual;
+            }
+            const auto meanRgb = meanColour(image, mask);
+            const double meanY = .2126 * meanRgb[0] + .7152 * meanRgb[1] + .0722 * meanRgb[2];
+            const double rms = std::sqrt(squared / count);
+            row = {{"pixels", count}, {"meanRgb", meanRgb}, {"residualRmsBytes", rms}, {"rmsLimit", maxRms}};
+            require(rms <= maxRms && meanY >= minMean && meanY <= maxMean,
+                label + " world-probe blotch or irradiance regression: " + row.dump());
+        };
+        settings.debugView = 11;
+        settings.giDebugExposureEv = 0;
+        renderer.resetGlobalIllumination();
+        unsigned previousRoomFrame = 0;
+        Pixels settledRoom;
+        for (const unsigned frame : {1u, 8u, 280u}) {
+            auto room = capture(frame - previousRoomFrame);
+            previousRoomFrame = frame;
+            const auto label = "room-indirect-" + std::to_string(frame);
+            savePixels(output / (label + ".bmp"), room, width, height);
+            auto& measured = report["roomPlanes"][std::to_string(frame)];
+            measurePlane(room, ceiling, measured["ceiling"], frame == 1 ? 2.65 : 1.05, .20, .34, label + " ceiling");
+            measurePlane(room, backWall, measured["backWall"], frame == 1 ? 1.30 : .55, .14, .24, label + " back wall");
+            if (frame == 280) settledRoom = std::move(room);
+        }
+        require(!ran(RenderPassKind::ProbeRayTrace), "Room did not reach the cached probe state.");
+        // A swap-chain resize rebuilds scene targets independently of the
+        // editor's ensureSceneTargetSize call. Keep the same viewport and
+        // exercise that path directly, starting from a fully converged atlas.
+        require(renderer.resize(width + 32, height + 16, error), error);
+        for (unsigned i = 0; i < 2; ++i) {
+            TraceFrame trace;
+            require(renderer.render(settings, fixture, fixtureAssets, error, &donor), error);
+            require(ran(RenderPassKind::ProbeRayTrace) && ran(RenderPassKind::ProbeUpdate),
+                "Recreated world-probe atlas froze before its second update.");
+            require(renderer.present(false, error), error);
+        }
+        require(renderer.resize(width, height, error), error);
+        const auto restoredRoom = capture(280);
+        require(!ran(RenderPassKind::ProbeRayTrace) && restoredRoom == settledRoom,
+            "Restoring the original viewport did not recover the converged world GI image.");
+        report["roomResizeRecovered"] = true;
         report["validationErrors"] = renderer.validationErrorCount() - initialErrors;
         require(report["validationErrors"] == 0, "World GI GPU validation error.");
         report["passed"] = true;
