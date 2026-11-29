@@ -3740,10 +3740,10 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
             }
         }
         ImGui::SameLine();
-        ImGui::TextDisabled("Project: %s | %s / %s | %.0f FPS | F1 UI, F2 pipeline, F11 fullscreen",
+        ImGui::TextDisabled("Project: %s | %s / %s | %.0f FPS%s | F1 UI, F2 pipeline, F11 fullscreen",
             project_.name.c_str(), renderer.mainBackendSelection().effective == renderer::MainRenderBackend::D3D12
                 ? "DX12" : renderer.hardwareRayTracingActive() ? "DX11 + DXR" : "DX11",
-            renderer.adapterName().c_str(), ImGui::GetIO().Framerate);
+            renderer.adapterName().c_str(), ImGui::GetIO().Framerate, vsync ? " (VSync)" : "");
         ImGui::End();
 
     } else {
@@ -3814,6 +3814,7 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
             preferences.vsync = vsync;
             imgui::saveUiPreferences(imgui::defaultUiPreferencesPath(), preferences);
         }
+        ImGui::SetItemTooltip("Synchronize presentation to the display. Turn off to measure uncapped editor FPS.");
         bool quadLayout = quadView_;
         if (ImGui::Checkbox("Four views", &quadLayout)) setQuadView(quadLayout);
         if (quadView_) {

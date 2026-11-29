@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <dwmapi.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
@@ -1451,7 +1452,16 @@ int wmain(int argc, wchar_t** argv) {
             rae::diagnostics::profiler().stop();
             if (!rae::diagnostics::profiler().save(traceOutput, error)) throw std::runtime_error(error);
             std::cout << "Presentation: VSync " << (vsync ? "on" : "off")
-                << ", scene target " << renderer.sceneTextureWidth() << 'x' << renderer.sceneTextureHeight() << '\n';
+                << ", scene target " << renderer.sceneTextureWidth() << 'x' << renderer.sceneTextureHeight();
+            if (settings.viewportWidth > 0 && settings.viewportHeight > 0)
+                std::cout << ", viewport " << settings.viewportWidth << 'x' << settings.viewportHeight;
+            std::cout << '\n';
+            DWM_TIMING_INFO desktopTiming{};
+            desktopTiming.cbSize = sizeof(desktopTiming);
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &desktopTiming)) && desktopTiming.rateCompose.uiDenominator) {
+                std::cout << "Desktop composition: " << static_cast<double>(desktopTiming.rateCompose.uiNumerator) /
+                    desktopTiming.rateCompose.uiDenominator << " Hz\n";
+            }
             const auto& timings = renderer.diagnosticsFrame();
             if (timings.gpuStatus == GpuTimingStatus::Ready) {
                 std::cout << "Last resolved scene GPU frame " << timings.gpuFrameId << ": " << timings.gpuTotalMs << " ms\n";
