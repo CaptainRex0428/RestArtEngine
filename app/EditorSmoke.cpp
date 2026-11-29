@@ -155,6 +155,76 @@ struct ImGuiContextScope {
     explicit ImGuiContextScope(ImGuiContext* context) { ImGui::SetCurrentContext(context); }
     ~ImGuiContextScope() { ImGui::SetCurrentContext(previous); }
 };
+void captureD3D11PlatformWindow(rae::renderer::SceneRenderer& renderer, ImGuiContext* context,
+    const ImGuiWindow* window, const std::filesystem::path& path) {
+    // Redraw this real platform viewport and read its swapchain before
+    // Present: DISCARD swapchains do not guarantee post-Present contents.
+    // No private backend structs or desktop occlusion are involved.
+    ImGuiContextScope active(context);
+    require(window && window->Active && window->Viewport != context->Viewports[0] && window->Viewport->DrawData,
+        "Native platform capture has no submitted window UI.");
+    auto& platform = context->PlatformIO;
+    require(platform.Renderer_RenderWindow && platform.Renderer_SwapBuffers,
+        "Native platform capture has no platform render/present callbacks.");
+    platform.Renderer_RenderWindow(window->Viewport, nullptr);
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11RenderTargetView> target;
+    renderer.context()->OMGetRenderTargets(1, target.GetAddressOf(), nullptr);
+    require(target != nullptr, "Native platform capture has no DX11 render target.");
+    ComPtr<ID3D11Resource> resource;
+    target->GetResource(resource.GetAddressOf());
+    ComPtr<ID3D11Texture2D> texture;
+    require(SUCCEEDED(resource.As(&texture)), "Native platform target is not a 2D texture.");
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    require(desc.Width == static_cast<UINT>(window->Viewport->Size.x) &&
+        desc.Height == static_cast<UINT>(window->Viewport->Size.y) && desc.SampleDesc.Count == 1,
+        "Native platform target dimensions do not match its independent viewport.");
+    require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+        "Native platform capture has an unsupported pixel format.");
+    const auto format = desc.Format;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    require(SUCCEEDED(renderer.device()->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())),
+        "Could not allocate the native platform capture readback texture.");
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(desc.Width) * desc.Height * 4);
+    renderer.context()->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
+        "Could not map the native platform capture surface.");
+    for (UINT row = 0; row < desc.Height; ++row) {
+        const auto* source = static_cast<const unsigned char*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch;
+        auto* destination = pixels.data() + static_cast<std::size_t>(row) * desc.Width * 4;
+        std::memcpy(destination, source, static_cast<std::size_t>(desc.Width) * 4);
+        if (format == DXGI_FORMAT_R8G8B8A8_UNORM)
+            for (UINT column = 0; column < desc.Width; ++column)
+                std::swap(destination[column * 4], destination[column * 4 + 2]);
+    }
+    renderer.context()->Unmap(staging.Get(), 0);
+    BITMAPFILEHEADER file{};
+    BITMAPINFOHEADER bitmap{};
+    file.bfType = 0x4d42;
+    file.bfOffBits = sizeof(file) + sizeof(bitmap);
+    require(pixels.size() <= std::numeric_limits<DWORD>::max() - file.bfOffBits,
+        "Native platform capture exceeds the BMP file size limit.");
+    file.bfSize = static_cast<DWORD>(file.bfOffBits + pixels.size());
+    bitmap.biSize = sizeof(bitmap);
+    bitmap.biWidth = static_cast<LONG>(desc.Width);
+    bitmap.biHeight = -static_cast<LONG>(desc.Height);
+    bitmap.biPlanes = 1;
+    bitmap.biBitCount = 32;
+    bitmap.biCompression = BI_RGB;
+    bitmap.biSizeImage = static_cast<DWORD>(pixels.size());
+    std::ofstream image(path, std::ios::binary);
+    image.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    image.write(reinterpret_cast<const char*>(&bitmap), sizeof(bitmap));
+    image.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    image.flush();
+    require(static_cast<bool>(image), "Could not write the native platform GPU UI capture.");
+    platform.Renderer_SwapBuffers(window->Viewport, nullptr);
+}
 // Inject after the Win32 backend gathers input, immediately before ImGui consumes it.
 // This exercises normal widget behavior without moving the user's desktop cursor.
 struct SmokeInput {
@@ -2116,73 +2186,7 @@ Surface EvaluateMaterial(float3 worldPosition, float3 normal, Surface material)
     require(!IsIconic(materialHwnd), "Opening a material did not restore its minimized tool window.");
 
     const auto savePlatformCapture = [&](const ImGuiWindow* window, const char* filename) {
-        // Redraw this real platform viewport and read its swapchain before
-        // Present: DISCARD swapchains do not guarantee post-Present contents.
-        // No private backend structs or desktop occlusion are involved.
-        ImGuiContextScope active(context);
-        require(window && window->Active && window->Viewport != context->Viewports[0] && window->Viewport->DrawData,
-            "Native platform capture has no submitted window UI.");
-        auto& platform = context->PlatformIO;
-        require(platform.Renderer_RenderWindow && platform.Renderer_SwapBuffers,
-            "Native platform capture has no platform render/present callbacks.");
-        platform.Renderer_RenderWindow(window->Viewport, nullptr);
-        using Microsoft::WRL::ComPtr;
-        ComPtr<ID3D11RenderTargetView> target;
-        renderer.context()->OMGetRenderTargets(1, target.GetAddressOf(), nullptr);
-        require(target != nullptr, "Native platform capture has no DX11 render target.");
-        ComPtr<ID3D11Resource> resource;
-        target->GetResource(resource.GetAddressOf());
-        ComPtr<ID3D11Texture2D> texture;
-        require(SUCCEEDED(resource.As(&texture)), "Native platform target is not a 2D texture.");
-        D3D11_TEXTURE2D_DESC desc{};
-        texture->GetDesc(&desc);
-        require(desc.Width == static_cast<UINT>(window->Viewport->Size.x) &&
-            desc.Height == static_cast<UINT>(window->Viewport->Size.y) && desc.SampleDesc.Count == 1,
-            "Native platform target dimensions do not match its independent viewport.");
-        require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
-            "Native platform capture has an unsupported pixel format.");
-        const auto format = desc.Format;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = desc.MiscFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> staging;
-        require(SUCCEEDED(renderer.device()->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())),
-            "Could not allocate the native platform capture readback texture.");
-        std::vector<unsigned char> pixels(static_cast<std::size_t>(desc.Width) * desc.Height * 4);
-        renderer.context()->CopyResource(staging.Get(), texture.Get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
-            "Could not map the native platform capture surface.");
-        for (UINT row = 0; row < desc.Height; ++row) {
-            const auto* source = static_cast<const unsigned char*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch;
-            auto* destination = pixels.data() + static_cast<std::size_t>(row) * desc.Width * 4;
-            std::memcpy(destination, source, static_cast<std::size_t>(desc.Width) * 4);
-            if (format == DXGI_FORMAT_R8G8B8A8_UNORM)
-                for (UINT column = 0; column < desc.Width; ++column)
-                    std::swap(destination[column * 4], destination[column * 4 + 2]);
-        }
-        renderer.context()->Unmap(staging.Get(), 0);
-        BITMAPFILEHEADER file{};
-        BITMAPINFOHEADER bitmap{};
-        file.bfType = 0x4d42;
-        file.bfOffBits = sizeof(file) + sizeof(bitmap);
-        require(pixels.size() <= std::numeric_limits<DWORD>::max() - file.bfOffBits,
-            "Native platform capture exceeds the BMP file size limit.");
-        file.bfSize = static_cast<DWORD>(file.bfOffBits + pixels.size());
-        bitmap.biSize = sizeof(bitmap);
-        bitmap.biWidth = static_cast<LONG>(desc.Width);
-        bitmap.biHeight = -static_cast<LONG>(desc.Height);
-        bitmap.biPlanes = 1;
-        bitmap.biBitCount = 32;
-        bitmap.biCompression = BI_RGB;
-        bitmap.biSizeImage = static_cast<DWORD>(pixels.size());
-        std::ofstream image(output / filename, std::ios::binary);
-        image.write(reinterpret_cast<const char*>(&file), sizeof(file));
-        image.write(reinterpret_cast<const char*>(&bitmap), sizeof(bitmap));
-        image.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
-        image.flush();
-        require(static_cast<bool>(image), "Could not write the native platform GPU UI capture.");
-        platform.Renderer_SwapBuffers(window->Viewport, nullptr);
+        captureD3D11PlatformWindow(renderer, context, window, output / filename);
     };
 
     const auto saveMaterialCapture = [&](const char* filename) {
@@ -4782,3 +4786,173 @@ Surface EvaluateMaterial(float3 worldPosition, float3 normal, Surface material)
         << "; validation errors: " << renderer.validationErrorCount() << '\n';
 }
 
+
+void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImGuiLayer& ui,
+    rae::editor::SceneEditor& editor, const rae::project::ProjectPaths& project, const std::filesystem::path& output) {
+    using namespace rae;
+    std::string error;
+    const auto id = editor.assets().createMaterial("Graph UI test");
+    require(editor.saveMaterialAsset(id, error), error);
+    editor.selectMaterial(id);
+    const auto folder = project.contentRoot / "Textures";
+    std::filesystem::create_directories(folder);
+    const auto image = folder / "Graph UI sample.bmp";
+    std::filesystem::copy_file(project.contentRoot / "GraphSmoke/stripes.bmp", image,
+        std::filesystem::copy_options::skip_existing);
+    ui.beginFrame(.1f);
+    auto* ctx = ImGui::GetCurrentContext();
+    ui.endFrame(false);
+    ImGuiContextScope active(ctx);
+    SmokeInput input;
+    input.attach(ctx);
+    std::string widgetText;
+    const auto frame = [&] {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            require(message.message != WM_QUIT, "Material graph UI window unexpectedly closed.");
+            TranslateMessage(&message); DispatchMessageW(&message);
+        }
+        const float background[]{0, 0, 0, 1};
+        require(renderer.clear(background, error), error);
+        ui.beginFrame(.1f);
+        ImGui::LogToBuffer();
+        editor.drawMaterialWindow(renderer);
+        widgetText = ctx->LogBuffer.c_str();
+        ImGui::LogFinish();
+        ui.endFrame();
+        require(renderer.present(false, error), error);
+    };
+    frame(); frame();
+    auto* window = ImGui::FindWindowByName("Material Editor###MaterialWorkspace");
+    require(window && window->Active, "Material graph workspace was not opened.");
+    ImGui::SetWindowSize(window, {900, 850}, ImGuiCond_Always);
+    frame(); frame();
+    ImGuiTabBar* bar = nullptr;
+    for (int i = 0; i < ctx->TabBars.GetBufSize(); ++i) {
+        auto* b = ctx->TabBars.GetByIndex(i);
+        if (b && b->Window == window) { bar = b; break; }
+    }
+    require(bar, "Material workspace did not submit its tabs.");
+    ImGuiTabItem* page = nullptr;
+    for (auto& tab : bar->Tabs)
+        if (std::strcmp(ImGui::TabBarGetTabName(bar, &tab), "Surface graph") == 0) page = &tab;
+    require(page, "Missing Surface graph tab.");
+    const auto pageId = page->ID;
+    ImGui::TabBarQueueFocus(bar, page);
+    frame(); frame();
+    require(bar->SelectedTabId == pageId, "Surface graph tab did not open.");
+    const auto graphId = ImHashStr("SurfaceGraphControls", 0, pageId);
+    const auto activate = [&](ImGuiID widget) {
+        ImGui::ActivateItemByID(widget);
+        frame(); frame();
+    };
+    const auto popupId = [&] {
+        require(!ctx->OpenPopupStack.empty() && ctx->OpenPopupStack.back().Window,
+            "Material graph control did not open its choices.");
+        return ctx->OpenPopupStack.back().Window->ID;
+    };
+    const auto addNode = [&](const char* op) {
+        activate(ImHashStr("Add node", 0, graphId));
+        activate(ImHashStr(op, 0, popupId()));
+    };
+    addNode("Texture sample");
+    require(editor.materialPreview() && editor.materialPreview()->graph.nodes.size() == 1,
+        "Creating the texture sample did not update the material draft.");
+    const int zero = 0;
+    const auto inspector = ImHashData(&zero, sizeof(zero), ImHashStr("GraphNodes", 0, graphId));
+    activate(ImHashStr("Image", 0, inspector));
+    activate(ImHashStr("Textures/Graph UI sample.bmp", 0, popupId()));
+    require(editor.materialPreview()->graph.nodes[0].texture == "Textures/Graph UI sample.bmp",
+        "Choosing a project image did not bind its portable path.");
+    const auto connect = [&](const char* outputName, int node) {
+        activate(ImHashStr(outputName, 0, graphId));
+        const auto optionScope = ImHashData(&node, sizeof(node), popupId());
+        activate(ImHashStr("###source", 0, optionScope));
+    };
+    connect("Base color (RGB)", 0);
+    require(editor.materialPreview()->graph.baseColor == 0, "Base color did not connect to the sample.");
+    addNode("Multiply");
+    connect("Base color (RGB)", 1);
+    require(editor.materialPreview()->graph.baseColor == 1 && editor.materialPreview()->graph.nodes[1].a == 0 &&
+        editor.materialPreview()->graph.nodes[1].b == 0 && editor.assets().findMaterial(id)->graph.nodes.empty(),
+        "Graph wiring escaped the draft or did not retain its operands.");
+    activate(ImHashStr("Undo", 0, graphId));
+    require(editor.materialPreview()->graph.baseColor == 0, "Undo failed to restore the previous output connection.");
+    activate(ImHashStr("Redo", 0, graphId));
+    require(editor.materialPreview()->graph.baseColor == 1, "Redo failed to reconnect the graph output.");
+    addNode("Custom HLSL");
+    require(editor.materialPreview()->graph.nodes.size() == 3 &&
+        editor.materialPreview()->graph.nodes[2].code == "return A;", "Custom HLSL did not start with a compiled body.");
+    connect("Base color (RGB)", 2);
+    const int custom = 2;
+    const auto customScope = ImHashData(&custom, sizeof(custom), ImHashStr("GraphNodes", 0, graphId));
+    const auto writeBody = [&](const char* text) {
+        const auto widget = ImHashStr("##HLSL body", 0, customScope);
+        ImGuiWindow* sourceWindow = nullptr;
+        for (auto* child : ctx->Windows)
+            if (child->Active && std::strstr(child->Name, "##HLSL body")) sourceWindow = child;
+        require(sourceWindow, "HLSL source editor is missing.");
+        ImGui::ScrollToRectEx(window, sourceWindow->Rect(), ImGuiScrollFlags_KeepVisibleEdgeY);
+        frame();
+        input.mouse = {sourceWindow->Pos.x + 15.f, sourceWindow->Pos.y + 9.f};
+        frame();
+        input.events = [](ImGuiIO& io) { io.AddMouseButtonEvent(0, true); };
+        frame();
+        input.events = [](ImGuiIO& io) { io.AddMouseButtonEvent(0, false); };
+        frame();
+        require(ctx->ActiveId == widget, "HLSL source did not take keyboard input.");
+        input.events = [](ImGuiIO& io) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, true); io.AddKeyEvent(ImGuiKey_A, true);
+        };
+        frame();
+        input.events = [text](ImGuiIO& io) {
+            io.AddKeyEvent(ImGuiKey_A, false); io.AddKeyEvent(ImGuiMod_Ctrl, false);
+            io.AddInputCharactersUTF8(text);
+        };
+        frame();
+        require(ctx->InputTextState.TextA.Data && std::string_view(ctx->InputTextState.TextA.Data) == text,
+            "HLSL source replacement failed. Editor text: " +
+            std::string(ctx->InputTextState.TextA.Data ? ctx->InputTextState.TextA.Data : "<empty>"));
+        ImGui::ClearActiveID();
+        frame();
+    };
+    writeBody("return invalid_token;");
+    activate(ImHashStr("Compile & preview", 0, customScope));
+    require(editor.materialPreview()->graph.nodes[2].code == "return A;", "Failed compilation replaced the preview.");
+    activate(ImHashStr("Apply material", 0, pageId));
+    require(editor.assets().findMaterial(id)->graph.nodes.empty(), "Apply accepted pending uncompiled code.");
+    const char* body = "return float4(A.bgr, 1);";
+    writeBody(body);
+    activate(ImHashStr("Compile & preview", 0, customScope));
+    require(editor.materialPreview()->graph.nodes[2].code == body,
+        "Edited per-material source did not compile. Workspace: " + widgetText);
+    require(widgetText.find("Compile or discard the pending HLSL") == std::string::npos,
+        "Compiling valid material HLSL left a stale error in the workspace.");
+    if (renderer.device()) {
+        ImGui::SetWindowSize(window, {1100, 1010}, ImGuiCond_Always);
+        frame();
+        ImGui::SetScrollY(window, window->ScrollMax.y);
+        frame(); frame();
+        captureD3D11PlatformWindow(renderer, ctx, window, output / "material-graph-workspace.bmp");
+    }
+    const auto expected = editor.materialPreview()->graph;
+    activate(ImHashStr("Apply material", 0, pageId));
+    require(!editor.materialPreview() && editor.assets().findMaterial(id)->graph == expected,
+        "Apply failed to publish the graph to the material asset.");
+    addNode("Scalar");
+    activate(ImHashStr("Discard draft", 0, pageId));
+    require(!editor.materialPreview() && editor.assets().findMaterial(id)->graph == expected,
+        "Discard altered the applied graph.");
+    activate(ImHashStr("Save material asset", 0, pageId));
+    assets::AssetLibrary reloaded;
+    require(reloaded.loadMaterials(project.contentRoot / "Materials", error), error);
+    require(reloaded.findMaterial(id) && reloaded.findMaterial(id)->graph == expected,
+        "Saved graph did not survive reloading its project material.");
+    std::filesystem::create_directories(output);
+    std::ofstream(output / "material-graph-ui.json") << nlohmann::json{{"passed", true},
+        {"image", expected.nodes.front().texture}, {"baseColor", expected.baseColor},
+        {"checks", {"Native material workspace", "Create texture and math nodes", "Choose project image",
+            "Connect output", "Graph undo and redo", "Draft isolation", "HLSL edit, compile and failure recovery",
+            "Apply, discard, save and reload"}}}.dump(2);
+    std::cout << "PASS: material graph editor texture selection, wiring, per-material HLSL and persistence.\n";
+}

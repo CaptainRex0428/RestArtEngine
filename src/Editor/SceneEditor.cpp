@@ -21,6 +21,7 @@
 #include <cwchar>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -341,6 +342,7 @@ void SceneEditor::selectMaterial(assets::AssetId id) {
     if (const auto* material = assets_.findMaterial(id)) {
         selectedMaterial_ = id;
         materialDraft_ = *material;
+        resetGraphEditor();
         openMaterialTab_ = true;
     }
 }
@@ -355,6 +357,7 @@ const assets::MaterialAsset* SceneEditor::materialPreview() const {
 void SceneEditor::discardMaterial() {
     if (const auto* material = assets_.findMaterial(selectedMaterial_)) materialDraft_ = *material;
     materialDraftDirty_ = false;
+    resetGraphEditor();
     status_ = "Material draft discarded. Preview restored to the applied material.";
 }
 
@@ -362,12 +365,19 @@ bool SceneEditor::applyMaterial() {
     auto* target = assets_.findMaterial(selectedMaterial_);
     if (!target) { status_ = "Material no longer exists."; return false; }
     if (readOnlyMaterial(*target)) { status_ = "Engine materials are read-only. Copy to Project to edit."; return false; }
+    if (!graphCodeDrafts_.empty()) {
+        status_ = "Compile or discard the pending HLSL edits in Surface graph before applying the material.";
+        return false;
+    }
     if (materialDraft_.name.empty() || !validMaterialParameters(materialDraft_)) {
         status_ = "Material needs a name and finite Base color/Roughness/Metallic values between zero and one.";
         return false;
     }
+    if (!assets::validateMaterialGraph(materialDraft_.graph, status_)) return false;
     *target = materialDraft_;
+    assetDetailsMeshValid_ = false;
     materialDraftDirty_ = false;
+    resetGraphEditor();
     dirtyMaterials_.insert(target->id);
     status_ = "Material applied to every Actor referencing this asset. Save to persist.";
     return true;
@@ -1960,6 +1970,7 @@ bool SceneEditor::openScene(const std::filesystem::path& path, std::string& erro
     dirtyMaterials_.clear();
     materialDraftDirty_ = false;
     pendingMaterial_ = 0;
+    resetGraphEditor();
     undo_.clear();
     selectedActor_ = world_.actors.empty() ? 0 : world_.actors.front().id;
     sceneInspectorActor_ = selectedActor_;
@@ -2743,6 +2754,7 @@ bool SceneEditor::deleteContentAsset(std::string_view relativePath, std::string&
         materialDraft_ = assets_.findMaterial(selectedMaterial_) ? *assets_.findMaterial(selectedMaterial_) : assets::MaterialAsset{};
         materialDraftDirty_ = false;
         materialPreviewParamsValid_ = false;
+        resetGraphEditor();
     }
     if (pendingMaterial_ == id) pendingMaterial_ = 0;
     dirtyMaterials_.erase(id);
@@ -3266,7 +3278,58 @@ void SceneEditor::drawInstanceDetails() {
     }
 }
 
-void SceneEditor::drawMaterial() {
+#include "MaterialGraphEditor.inl"
+
+void SceneEditor::drawMaterialParameters() {
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
+    materialDraftDirty_ |= textInput("Name", materialDraft_.name);
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
+    materialDraftDirty_ |= ImGui::ColorEdit3("Base color", materialDraft_.baseColor);
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
+    materialDraftDirty_ |= ImGui::SliderFloat("Roughness", &materialDraft_.roughness, .05f, 1, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x >= 600.0f) ImGui::SameLine();
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 180.0f));
+    materialDraftDirty_ |= ImGui::SliderFloat("Metallic", &materialDraft_.metallic, 0, 1, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    materialDraftDirty_ |= ImGui::Checkbox("Grid", &materialDraft_.grid);
+    constexpr const char* cullLabels[]{"Off (two-sided)", "Front", "Back"};
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
+    if (ImGui::BeginCombo("Cull", cullLabels[static_cast<int>(materialDraft_.effectiveCullMode())])) {
+        for (int index = 0; index < static_cast<int>(std::size(cullLabels)); ++index) {
+            const auto mode = static_cast<assets::MaterialCullMode>(index);
+            const bool selected = materialDraft_.effectiveCullMode() == mode;
+            if (ImGui::Selectable(cullLabels[index], selected) && !selected) {
+                materialDraft_.setCullMode(mode);
+                materialDraftDirty_ = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose which faces to discard. Off renders both sides. Changes preview immediately.");
+    constexpr const char* depthLabels[]{"Never", "Less", "Equal", "Less equal", "Greater", "Not equal", "Greater equal", "Always", "Off"};
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
+    if (ImGui::BeginCombo("ZTest", depthLabels[static_cast<int>(materialDraft_.depthTest)])) {
+        for (int index = 0; index < static_cast<int>(std::size(depthLabels)); ++index) {
+            const auto test = static_cast<assets::MaterialDepthTest>(index);
+            const bool selected = materialDraft_.depthTest == test;
+            if (ImGui::Selectable(depthLabels[index], selected) && !selected) {
+                materialDraft_.depthTest = test;
+                materialDraftDirty_ = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Raster depth comparison. Off disables both depth testing and depth writes.");
+    ImGui::BeginDisabled(materialDraft_.depthTest == assets::MaterialDepthTest::Disabled);
+    materialDraftDirty_ |= ImGui::Checkbox("ZWrite", &materialDraft_.depthWrite);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Write this material's depth for later geometry. The preference is retained while ZTest is Off.");
+    if (!materialDraft_.hardwareDepthCompatible())
+        ImGui::TextWrapped("DXR scene effects require ZTest Less or Less equal with ZWrite enabled.");
+}
+
+void SceneEditor::drawMaterial(renderer::SceneRenderer& renderer, bool graphPage) {
     ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
     if (ImGui::BeginCombo("Asset", materialDraft_.name.c_str())) {
         for (const auto& material : assets_.materials) {
@@ -3325,7 +3388,9 @@ void SceneEditor::drawMaterial() {
             if (valid) {
                 assets_ = std::move(proposed);
                 selectedMaterial_ = assets_.materials.front().id;
+                assetDetailsMeshValid_ = false;
                 materialDraft_ = *assets_.findMaterial(selectedMaterial_);
+                resetGraphEditor();
                 dirtyMaterials_.clear();
                 status_ = "Reloaded material assets.";
             } else status_ = "Reload rejected: a material referenced by an Actor would be missing.";
@@ -3335,57 +3400,16 @@ void SceneEditor::drawMaterial() {
     const bool readOnly = readOnlyMaterial(materialDraft_);
     if (readOnly) ImGui::TextWrapped("Engine - read-only. Copy to Project to customize this material.");
     else ImGui::TextWrapped("Content. Parameters preview live. Apply confirms the draft; Save writes assets.");
-    if (materialDraftDirty_) ImGui::TextColored({1,.7f,.25f,1}, "Live preview: draft not applied or saved.");
+    if (!graphCodeDrafts_.empty())
+        ImGui::TextColored({1,.7f,.25f,1}, "Pending HLSL edits. Preview uses the last compiled code.");
+    else if (materialDraftDirty_) ImGui::TextColored({1,.7f,.25f,1}, "Live preview: draft not applied or saved.");
     else ImGui::TextDisabled("No unapplied material changes.");
     ImGui::BeginDisabled(readOnly);
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
-    materialDraftDirty_ |= textInput("Name", materialDraft_.name);
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
-    materialDraftDirty_ |= ImGui::ColorEdit3("Base color", materialDraft_.baseColor);
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
-    materialDraftDirty_ |= ImGui::SliderFloat("Roughness", &materialDraft_.roughness, .05f, 1, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-    if (ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x >= 600.0f) ImGui::SameLine();
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 180.0f));
-    materialDraftDirty_ |= ImGui::SliderFloat("Metallic", &materialDraft_.metallic, 0, 1, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-    materialDraftDirty_ |= ImGui::Checkbox("Grid", &materialDraft_.grid);
-    constexpr const char* cullLabels[]{"Off (two-sided)", "Front", "Back"};
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
-    if (ImGui::BeginCombo("Cull", cullLabels[static_cast<int>(materialDraft_.effectiveCullMode())])) {
-        for (int index = 0; index < static_cast<int>(std::size(cullLabels)); ++index) {
-            const auto mode = static_cast<assets::MaterialCullMode>(index);
-            const bool selected = materialDraft_.effectiveCullMode() == mode;
-            if (ImGui::Selectable(cullLabels[index], selected) && !selected) {
-                materialDraft_.setCullMode(mode);
-                materialDraftDirty_ = true;
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose which faces to discard. Off renders both sides. Changes preview immediately.");
-    constexpr const char* depthLabels[]{"Never", "Less", "Equal", "Less equal", "Greater", "Not equal", "Greater equal", "Always", "Off"};
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 105.0f, 40.0f, 240.0f));
-    if (ImGui::BeginCombo("ZTest", depthLabels[static_cast<int>(materialDraft_.depthTest)])) {
-        for (int index = 0; index < static_cast<int>(std::size(depthLabels)); ++index) {
-            const auto test = static_cast<assets::MaterialDepthTest>(index);
-            const bool selected = materialDraft_.depthTest == test;
-            if (ImGui::Selectable(depthLabels[index], selected) && !selected) {
-                materialDraft_.depthTest = test;
-                materialDraftDirty_ = true;
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Raster depth comparison. Off disables both depth testing and depth writes.");
-    ImGui::BeginDisabled(materialDraft_.depthTest == assets::MaterialDepthTest::Disabled);
-    materialDraftDirty_ |= ImGui::Checkbox("ZWrite", &materialDraft_.depthWrite);
+    if (graphPage) drawMaterialGraph(renderer);
+    else drawMaterialParameters();
     ImGui::EndDisabled();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Write this material's depth for later geometry. The preference is retained while ZTest is Off.");
-    if (!materialDraft_.hardwareDepthCompatible())
-        ImGui::TextWrapped("DXR scene effects require ZTest Less or Less equal with ZWrite enabled.");
-    ImGui::EndDisabled();
-    ImGui::TextDisabled("Project shared shader: %s", pathText(project_.shaderRoot / "Materials/Standard.hlsli").c_str());
+    if (!graphPage)
+        ImGui::TextDisabled("Project shared shader: %s", pathText(project_.shaderRoot / "Materials/Standard.hlsli").c_str());
     if (pendingMaterial_) {
         ImGui::OpenPopup("Unapplied material draft");
         if (ImGui::BeginPopupModal("Unapplied material draft", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -3543,6 +3567,7 @@ void SceneEditor::drawMaterialWindow(renderer::SceneRenderer& renderer) {
                 draft->baseColor[2] != materialPreviewParams_.baseColor[2] ||
                 draft->roughness != materialPreviewParams_.roughness ||
                 draft->metallic != materialPreviewParams_.metallic ||
+                draft->graph != materialPreviewParams_.graph ||
                 draft->grid != materialPreviewParams_.grid ||
                 draft->effectiveCullMode() != materialPreviewParams_.effectiveCullMode() ||
                 draft->depthTest != materialPreviewParams_.depthTest ||
@@ -3575,7 +3600,11 @@ void SceneEditor::drawMaterialWindow(renderer::SceneRenderer& renderer) {
         if (ImGui::BeginTabBar("Editors", ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_AutoSelectNewTabs)) {
             if (ImGui::BeginTabItem("Material Editor", nullptr, openMaterialTab_ ? ImGuiTabItemFlags_SetSelected : 0)) {
                 openMaterialTab_ = false;
-                drawMaterial();
+                drawMaterial(renderer);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Surface graph")) {
+                drawMaterial(renderer, true);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Shader Editor", nullptr, openShaderTab_ ? ImGuiTabItemFlags_SetSelected : 0)) {
@@ -3860,6 +3889,7 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
                     materialDraftDirty_ = sceneDirty_ = false;
                     pendingMaterial_ = 0;
                     materialDraft_ = {};
+                    resetGraphEditor();
                     selectedMesh_ = assets_.meshes.empty() ? 0 : assets_.meshes.front().id;
                     // Refresh session data without a user-open/focus request.
                     // Loading a scene preserves the tool's visibility and tab.

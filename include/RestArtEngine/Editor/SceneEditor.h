@@ -7,6 +7,7 @@
 #include <RestArtEngine/Editor/ViewportInteraction.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <RestArtEngine/Editor/EditorDockManager.h>
@@ -52,6 +53,7 @@ public:
     // Also submitted while the scene window is minimized or its UI is hidden.
     // The tool keeps the same material/shader drafts when its OS window closes.
     void drawMaterialWindow(renderer::SceneRenderer&);
+    void selectMaterial(assets::AssetId);
     void resetLayout() { dockManager_.resetLayout(); }
     void requestClose() { closeRequested_ = true; }
     bool drawCloseDialog(renderer::SceneRenderer&); // true only after explicit exit or a clean close
@@ -216,9 +218,12 @@ private:
     void drawAssetDetails(renderer::SceneRenderer& renderer);
     void requestSceneOpen(const std::filesystem::path& path);
     void refreshContent(const LoadProgress& progress = {});
-    void drawMaterial();
+    void drawMaterial(renderer::SceneRenderer&, bool graphPage = false);
+    void drawMaterialParameters();
+    void drawMaterialGraph(renderer::SceneRenderer&);
+    void resetGraphEditor();
+    void restoreDraftGraph(const assets::MaterialGraph&);
     void drawShader(renderer::SceneRenderer&);
-    void selectMaterial(assets::AssetId);
     void chooseImportFiles();
     void chooseReimportFile(const std::string& relativePath);
     void importFiles(const std::vector<std::filesystem::path>& sources, std::string_view destinationFolder);
@@ -302,6 +307,12 @@ private:
     scene::ActorId materialDropOutlineActor_ = 0;
     assets::AssetId selectedMesh_ = 1, selectedMaterial_ = 1, pendingMaterial_ = 0;
     assets::MaterialAsset materialDraft_;
+    UndoStack graphUndo_;
+    int graphSelectedNode_ = -1;
+    unsigned graphGesture_ = 0;
+    std::vector<std::string> graphImages_;
+    std::map<int, std::string> graphCodeDrafts_;
+    std::string graphDiagnostics_;
     std::string shaderDraft_, shaderSaved_, diagnostics_, status_;
     bool sceneDirty_ = false, materialDraftDirty_ = false;
     std::unordered_set<assets::AssetId> dirtyMaterials_;

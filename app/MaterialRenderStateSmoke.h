@@ -8,3 +8,6 @@ namespace rae::renderer { class SceneRenderer; }
 // camera submission culling. The caller owns serialized GPU test scheduling.
 void runMaterialRenderStateSmoke(rae::renderer::SceneRenderer& renderer,
     const std::filesystem::path& outputDirectory);
+
+void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
+    const std::filesystem::path& contentRoot, const std::filesystem::path& outputDirectory);

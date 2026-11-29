@@ -223,7 +223,25 @@ v2/v3 场景引用已加载的材质，v1 仍兼容场景内嵌快照。启动�
 
 多个 Actor 可以引用同一 Material，因此编辑草稿时会同步预览所有引用它的物体。要给某个 Actor 独立外观，先创建新材质，再通过 Details 将它分配给该 Actor。
 
-这是参数式材质编辑器，使用体验接近编辑材质实例的参数。模型已经支持多材质 Slot，按 Actor 实例独立绑定；当前没有 UE 式节点连线、节点到 HLSL 生成或独立的每材质 Shader 图。
+### 用贴图和节点定义材质
+
+在独立材质窗口打开 **Surface graph**。每个材质有自己的图。用 **Add node** 添加输入或运算，在节点属性的下拉框里选择输入来源。输出未连接时，继续使用材质原来的 Base color、Roughness 或 Metallic 值。
+
+要给模型加一层可调色的纹理：
+
+1. 添加 **Texture sample**。在 **Image** 里选工程中的图片，或用 **Browse image...** 导入 PNG、JPEG、BMP 或 TIFF。工程外的图片会复制到 `Content/Textures`。选择模型的 UV0–UV3，颜色贴图开启 **sRGB color**。
+2. 添加 **Color** 节点，将它命名为 `Tint`。再添加 **Multiply**，分别将 A 和 B 接到采样结果与 Tint。
+3. 在 **Surface outputs → Base color (RGB)** 选中 Multiply。调整 Tint 即可在球体和场景里预览，再用 **Apply material** 确认，**Save material asset** 写盘。
+
+粗糙度、金属度等数据图应关闭 **sRGB color**。如果一张图用 G、B 分别存放粗糙度和金属度，可添加两个 **Channel** 节点，取出对应分量并分别接到输出。**UV** 节点的坐标也可先经过运算，再接到采样节点的 **Coordinates**。每张材质图最多容纳 16 个节点，其中最多 4 个可以是纹理采样。
+
+要编写当前材质自己的算法，添加 **Custom HLSL** 节点。它的三个输入 A、B、C 都是 `float4`，可连接前面任一节点，断开时取零。在代码框中填写返回 `float4` 的函数体。例如，A 和 B 接两张颜色贴图，C 接一个名为 `Blend` 的 Scalar，即可编写：
+
+```hlsl
+return lerp(A, B, saturate(C.x));
+```
+
+点击 **Compile & preview** 编译当前图中待确认的代码。编译通过后，将 Base color 输出接到此节点，拖动 Blend 的数值即可预览混合。编译错误显示在节点区域，画面继续使用最近有效的源码。**Revert code** 可撤回当前节点尚未编译的文字。完成 **Apply material** 和 **Save material asset** 后，该材质的节点、连线及自定义函数体一起写入 `.rasset`。图内的 **Undo / Redo** 用于恢复尚未 Apply 的节点编辑。
 
 ## Shader 编辑与 Apply
 

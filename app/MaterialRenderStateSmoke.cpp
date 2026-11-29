@@ -498,3 +498,216 @@ void runMaterialRenderStateSmoke(rae::renderer::SceneRenderer& renderer,
         throw;
     }
 }
+
+// The app calls this with a throwaway project. A two-colour texture distinguishes
+// an actual UV lookup from a constant material, across both raster backends.
+void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
+    const std::filesystem::path& contentRoot, const std::filesystem::path& outputDirectory) {
+    using namespace rae;
+    using Op = assets::MaterialOp;
+    std::filesystem::create_directories(outputDirectory);
+    const auto directory = contentRoot / "GraphSmoke";
+    std::filesystem::create_directories(directory);
+    Pixels texture(width * height * 4, 0);
+    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+        const auto i = (y * width + x) * 4;
+        texture[i + (x < width / 2 ? 0 : 2)] = 255;
+        texture[i + 3] = 255;
+    }
+    savePixels(directory / "stripes.bmp", texture);
+    for (size_t i = 0; i < texture.size(); i += 4) {
+        texture[i] = 0;
+        texture[i + 1] = 128;
+        texture[i + 2] = 255;
+    }
+    savePixels(directory / "packed.bmp", texture);
+    assets::AssetLibrary library;
+    auto mesh = makeQuad();
+    mesh.uvChannels[0] = {{{0, 0}}, {{1, 0}}, {{1, 1}}, {{0, 1}}};
+    mesh.uvChannels[3].assign(4, {.75f, .5f});
+    library.meshes.push_back(std::move(mesh));
+    assets::MaterialAsset material;
+    material.id = 47001;
+    material.name = "Paint";
+    material.twoSided = true;
+    material.baseColor[0] = material.baseColor[2] = 0;
+    material.baseColor[1] = 1;
+    material.roughness = .35f;
+    library.materials.push_back(material);
+    scene::World world;
+    world.blackBackground = true;
+    const auto firstActor = world.createActor("Textured quad", library.meshes.front().id, material.id);
+
+    renderer::SceneSettings settings;
+    settings.editorViewport = true;
+    settings.viewportWidth = width; settings.viewportHeight = height;
+    settings.debugView = 2;
+    settings.cameraYaw = settings.cameraPitch = 0; settings.cameraDistance = 4;
+    std::fill_n(settings.cameraTarget, 3, 0.0f);
+    settings.shadowMethod = renderer::ShadowMethod::Disabled;
+    std::string error;
+    require(renderer.ensureSceneTargetSize(width, height, error), error);
+    const auto revision = renderer.shaderRevision();
+    const auto render = [&](const assets::MaterialAsset* draft) {
+        FrameScope frame;
+        require(renderer.render(settings, world, library, error, draft), error);
+        std::uint32_t w{}, h{};
+        Pixels pixels;
+        require(renderer.readScenePixels(pixels, w, h, error), error);
+        require(w == width && h == height, "Unexpected material graph readback dimensions.");
+        require(renderer.present(false, error), error);
+        return pixels;
+    };
+    auto& graph = material.graph;
+    graph.nodes.resize(5);
+    graph.nodes[0].op = Op::UV;
+    graph.nodes[1].op = Op::TextureSample; graph.nodes[1].a = 0;
+    graph.nodes[1].texture = "GraphSmoke/stripes.bmp";
+    graph.nodes[2].op = Op::Scalar; graph.nodes[2].name = "Gain"; graph.nodes[2].value[0] = .5f;
+    graph.nodes[3].op = Op::Multiply; graph.nodes[3].a = 1; graph.nodes[3].b = 2;
+    graph.nodes[4].op = Op::Saturate; graph.nodes[4].a = 3;
+    graph.baseColor = 4; graph.roughness = 2; graph.metallic = 2;
+    for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
+        settings.path = path;
+        settings.debugView = 2;
+        graph.nodes[0].uvSet = 0;
+        graph.nodes[2].value[0] = .5f;
+        const auto striped = render(&material);
+        unsigned redPixels = 0, bluePixels = 0;
+        for (size_t i = 0; i < striped.size(); i += 4) {
+            if (striped[i] > 160 && striped[i + 1] < 15 && striped[i + 2] < 15) ++redPixels;
+            if (striped[i + 2] > 160 && striped[i + 1] < 15 && striped[i] < 15) ++bluePixels;
+        }
+        require(redPixels > 200 && bluePixels > 200, "UV0 did not sample both halves of the texture.");
+        savePixels(outputDirectory / (path == renderer::RenderPath::Forward ?
+            "graph-forward.bmp" : "graph-deferred.bmp"), striped);
+        graph.nodes[0].uvSet = 3;
+        const auto blue = center(render(&material));
+        require(nearPixel(blue, {0,0,186}, 5), "UV3 / scalar multiplication returned unexpected albedo.");
+        graph.nodes[2].value[0] = .25f;
+        require(nearPixel(center(render(&material)), {0,0,136}, 5),
+            "A live gain edit did not change the sampled material.");
+        settings.debugView = 5;
+        require(nearPixel(center(render(&material)), {64,64,64}, 3), "Graph roughness output was lost.");
+        settings.debugView = 6;
+        require(nearPixel(center(render(&material)), {64,64,64}, 3), "Graph metallic output was lost.");
+        settings.debugView = 2;
+        require(nearPixel(center(render(nullptr)), {0,255,0}, 5), "Discard did not restore the committed surface.");
+    }
+    auto packed = material;
+    auto& packedGraph = packed.graph;
+    auto& packedSample = packedGraph.nodes.emplace_back();
+    packedSample.op = Op::TextureSample;
+    packedSample.texture = "GraphSmoke/packed.bmp";
+    packedSample.srgb = false;
+    auto& greenChannel = packedGraph.nodes.emplace_back();
+    greenChannel.op = Op::Channel;
+    greenChannel.a = 5;
+    greenChannel.channel = 1;
+    packedGraph.roughness = 6;
+    settings.debugView = 5;
+    require(nearPixel(center(render(&packed)), {128,128,128}, 3), "Packed texture green channel lost linear roughness.");
+    packedGraph.nodes[5].srgb = true;
+    require(nearPixel(center(render(&packed)), {55,55,55}, 3), "sRGB colour samples were not decoded to linear.");
+    const auto preview = [&](const assets::MaterialAsset& sample) {
+        FrameScope frame;
+        require(renderer.renderMaterialPreview(sample, 128, error), error);
+        std::uint32_t w{}, h{};
+        Pixels pixels;
+        require(renderer.readMaterialPreviewPixels(pixels, w, h, error), error);
+        require(renderer.present(false, error), error);
+        return pixels;
+    };
+    graph.nodes[0].uvSet = 0;
+    const auto authoredPreview = preview(material);
+    require(changed(authoredPreview, preview(library.materials.front())) > 128,
+        "The offscreen material ball ignored the graph.");
+    auto custom = material;
+    custom.graph.nodes[0].uvSet = 3;
+    custom.graph.nodes[2].value[0] = .5f;
+    auto& function = custom.graph.nodes.emplace_back();
+    function.op = Op::CustomHlsl;
+    function.a = 1; function.b = 2; function.c = 2;
+    function.code = "float gain = saturate(B.x);\nreturn float4(A.b * gain, 0, 0, 1);";
+    custom.graph.baseColor = 5;
+    require(renderer.prepareMaterialGraph(custom.graph, error), error);
+    settings.debugView = 2;
+    require(nearPixel(center(render(&custom)), {186,0,0}, 5), "Custom HLSL did not consume the texture and gain inputs.");
+    auto invalid = custom;
+    invalid.graph.nodes[5].code = "return unknown_material_function(A);";
+    require(!renderer.prepareMaterialGraph(invalid.graph, error) && error.find("unknown_material_function") != std::string::npos,
+        "Invalid custom HLSL produced no actionable compiler diagnostic.");
+    require(nearPixel(center(render(&custom)), {186,0,0}, 5), "A failed HLSL compile disturbed the previous material.");
+
+    settings.hardwareRayTracing = true;
+    (void)render(nullptr);
+    const bool supportsDxr = renderer.hardwareRayTracingSupported();
+    if (supportsDxr) require(renderer.hardwareRayTracingActive(), renderer.hardwareRayTracingStatus());
+    const auto dispatches = renderer.hardwareRayTracingDispatchCount();
+    require(nearPixel(center(render(&custom)), {186,0,0}, 5), "Requesting DXR lost the raster graph colour.");
+    const auto& hardwareFeature = renderer.renderFeatures().at(renderer::RenderFeature::HardwareRayTracing);
+    require(!renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() == dispatches &&
+        hardwareFeature.state != renderer::FeatureState::Off && !hardwareFeature.reason.empty(),
+        "The graph fallback dispatched DXR or discarded its request.");
+    if (supportsDxr) {
+        require(hardwareFeature.state == renderer::FeatureState::BlockedByDependency &&
+            hardwareFeature.reason.find("material graph") != std::string::npos,
+            "A DXR-capable device did not report the material graph dependency.");
+        (void)render(nullptr);
+        require(renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() > dispatches,
+            "Discarding the graph failed to restore DXR execution.");
+        std::cout << "PASS: active DXR switched to raster for a graph and resumed after discard.\n";
+    }
+    settings.hardwareRayTracing = false;
+
+    library.materials.front() = custom;
+    auto second = custom;
+    second.id += 1;
+    second.graph.nodes[5].code = "return float4(0, C.x, 0, 1);";
+    library.materials.push_back(second);
+    const auto secondActor = world.createActor("Independent HLSL", library.meshes.front().id, second.id);
+    for (const auto id : {firstActor, secondActor}) {
+        auto& transform = world.findActor(id)->transform;
+        std::fill_n(transform.scale, 3, .55f);
+        transform.position[0] = id == firstActor ? -.65f : .65f;
+    }
+    const auto checkPrograms = [&](renderer::RenderPath path, bool afterReload) {
+        settings.path = path;
+        settings.debugView = 2;
+        const auto sideBySide = render(nullptr);
+        int red = 0, green = 0;
+        for (size_t i = 0; i < sideBySide.size(); i += 4) {
+            red += sideBySide[i] > 160 && sideBySide[i + 1] < 20;
+            green += sideBySide[i + 1] > 160 && sideBySide[i] < 20;
+        }
+        require(red > 100 && green > 100, "Two HLSL materials did not keep independent pixel programs.");
+        if (afterReload) {
+            settings.debugView = 5;
+            const auto roughness = render(nullptr);
+            for (size_t i = 0; i < sideBySide.size(); i += 4) {
+                if (sideBySide[i] <= 160 && sideBySide[i + 1] <= 160) continue;
+                require(std::abs(int(roughness[i]) - 204) <= 3,
+                    "A material retained its previous shared surface shader after a hot compile.");
+            }
+        } else {
+            savePixels(outputDirectory / (path == renderer::RenderPath::Forward ?
+                "custom-forward.bmp" : "custom-deferred.bmp"), sideBySide);
+        }
+    };
+    for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
+        checkPrograms(path, false);
+    }
+    require(renderer.shaderRevision() == revision, "Editing graph inputs recompiled the project shader.");
+    for (auto& asset : library.materials) asset.graph.roughness = -1;
+    const auto sharedSource = renderer.shaderSource();
+    require(renderer.applyShaderSource(
+        "Surface EvaluateMaterial(float3 p, float3 n, Surface m) { m.roughness = 0.8; return m; }", error), error);
+    require(renderer.shaderRevision() == revision + 1, "Shared hot compile did not publish exactly one revision.");
+    for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
+        checkPrograms(path, true);
+    }
+    require(renderer.applyShaderSource(sharedSource, error), error);
+    require(renderer.validationErrorCount() == 0, "GPU validation errors while drawing material graphs.");
+    std::cout << "PASS: UV texture samples, packed channels, graph math, live inputs, surface outputs, discard, "
+        "material preview, independent HLSL programs, shared shader hot compile and failed compile recovery on Forward/Deferred.\n";
+}

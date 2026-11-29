@@ -775,6 +775,7 @@ int wmain(int argc, wchar_t** argv) {
     bool giSelfTest = false, rasterGiSelfTest = false, pathTracingOverride = false;
     bool softwareGiSelfTest = false, worldGiSelfTest = false;
     unsigned giCaptureWidth = 1281, giCaptureHeight = 721;
+    bool materialGraphSelfTest = false;
     bool renderScaleTest = false, materialRenderStateTest = false, lightingSelfTest = false, meshAttributesSelfTest = false, cameraSelfTest = false;
     std::optional<bool> hardwareRtOverride;
     std::optional<bool> vsyncOverride;
@@ -815,6 +816,7 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("--gi-test-resolution expects 1080p or 1440p.");
             }
             else if (arg == "--render-scale-test") renderScaleTest = true;
+            else if (arg == "--material-graph-self-test") materialGraphSelfTest = true;
             else if (arg == "--material-render-state-self-test") materialRenderStateTest = true;
             else if (arg == "--camera-self-test") cameraSelfTest = true;
             else if (arg == "--aa-self-test") aaSelfTest = true;
@@ -881,6 +883,7 @@ int wmain(int argc, wchar_t** argv) {
                     "--forward | --deferred   --rt (analytic)   --hardware-rt | --no-hardware-rt\n"
                     "--hardware-rt-self-test   --project-settings-self-test   --gi-self-test   --path-tracing   --no-ui   --frames N\n"
                     "--render-scale-test (10M triangles, 1080p hardware realtime GI benchmark)\n"
+                    "--material-graph-self-test (textured material graph GPU and editor validation)\n"
                     "--material-render-state-self-test (depth, face and frustum GPU validation)\n"
                     "--camera-self-test (projection, depth of field, previews and GI validation)\n"
                     "--raster-gi-self-test (SSGI / DDGI scene readback and quality budgets on the selected backend)\n"
@@ -914,9 +917,9 @@ int wmain(int argc, wchar_t** argv) {
             else if (projectPath.empty() && !arg.starts_with("--")) projectPath = argv[i];
             else throw std::runtime_error("Unsupported argument: " + arg + ". Use --help.");
         }
-        if (temporaryCaptures && (frameLimit <= 0 || explicitCaptureDir || selfTest || editorSelfTest || gcSelfTest || hardwareRtSelfTest || giSelfTest || renderScaleTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest))
+        if (temporaryCaptures && (frameLimit <= 0 || explicitCaptureDir || selfTest || editorSelfTest || gcSelfTest || hardwareRtSelfTest || giSelfTest || renderScaleTest || materialGraphSelfTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest))
             throw std::runtime_error("--capture-temp requires --frames and cannot be combined with --capture-dir or self-tests.");
-        if ((selfTest || editorSelfTest || gcSelfTest || hardwareRtSelfTest || giSelfTest || renderScaleTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest) && !explicitCaptureDir)
+        if ((selfTest || editorSelfTest || gcSelfTest || hardwareRtSelfTest || giSelfTest || renderScaleTest || materialGraphSelfTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest) && !explicitCaptureDir)
             captureDir = std::filesystem::temp_directory_path() / "RestArtEngine/Validation";
         rae::GarbageCollector gc;
         std::string gcError;
@@ -928,7 +931,7 @@ int wmain(int argc, wchar_t** argv) {
         if (disableGc) gcSettings.enabled = false;
         if (!gc.setSettings(gcSettings, gcError)) throw std::runtime_error(gcError);
         // Validation outputs are durable evidence; self-tests use isolated GC services.
-        if (!selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) {
+        if (!selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialGraphSelfTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) {
             std::error_code tempError;
             const auto root = std::filesystem::temp_directory_path(tempError) / "RestArtEngine/Captures";
             if (tempError || !gc.initializeTemporaryCaptures(root, gcError)) {
@@ -960,7 +963,7 @@ int wmain(int argc, wchar_t** argv) {
                 std::filesystem::remove_all(path, cleanupCode);
             }
         } tempProjectCleanup;
-        if (projectPath.empty() && !selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) {
+        if (projectPath.empty() && !selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialGraphSelfTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) {
             const auto engineRoot = enginePath.empty() ? findEngineRoot() : std::filesystem::weakly_canonical(enginePath);
             const MainBackendRequest launcherBackend{
                 backendOverride.value_or(MainRenderBackend::D3D11), backendFallbackOverride.value_or(true)};
@@ -975,7 +978,7 @@ int wmain(int argc, wchar_t** argv) {
             project = rae::editor::resolveProject(projectPath, engineHint);
             // The software GI readback only reads its project. Keep its original
             // engine root so a fixture can pin the baseline shader source tree.
-            if (editorSelfTest || hardwareRtSelfTest || (giSelfTest && !softwareGiSelfTest) || renderScaleTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest) {
+            if (editorSelfTest || hardwareRtSelfTest || (giSelfTest && !softwareGiSelfTest) || renderScaleTest || materialGraphSelfTest || materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest || cameraSelfTest || native12SelfTest || inspectorSelfTest || inspectorUiSelfTest || aaSelfTest) {
                 std::error_code copyCode;
                 isolatedProjectRoot = std::filesystem::temp_directory_path(copyCode) /
                     ("RAEngineSelfTest-" + std::to_string(GetCurrentProcessId()));
@@ -1011,12 +1014,13 @@ int wmain(int argc, wchar_t** argv) {
         wc.hIcon = loadEngineIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
         wc.hIconSm = loadEngineIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         if (!RegisterClassExW(&wc)) throw std::runtime_error("RegisterClassEx failed");
-        const bool interactive = !selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest;
+        const bool interactive = !selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialGraphSelfTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest;
         const auto title = windowTitle(project.name);
         const RECT monitor = primaryMonitorRect();
         RECT loadingBounds{};
         SceneRenderer renderer;
         renderer.setShaderRoot(project.engineRoot / "Shaders");
+        renderer.setMaterialTextureRoot(project.contentRoot);
         renderer.setMaterialShaderPath(project.shaderRoot / "Materials/Standard.hlsli");
         rae::imgui::ImGuiLayer ui;
         rae::editor::LoadingScreen loading;
@@ -1262,6 +1266,11 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (lightingSelfTest) {
             runLightingSmoke(renderer, captureDir);
+            return 0;
+        }
+        if (materialGraphSelfTest) {
+            runMaterialGraphSmoke(renderer, project.contentRoot, captureDir);
+            runMaterialGraphUiSmoke(renderer, ui, editor, project, captureDir);
             return 0;
         }
         if (materialRenderStateTest) {
@@ -1528,7 +1537,7 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "RestArtEngine error: " << e.what() << '\n';
-        if (!selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) MessageBoxA(nullptr, e.what(), "RestArtEngine initialization/rendering error", MB_OK | MB_ICONERROR);
+        if (!selfTest && !editorSelfTest && !gcSelfTest && !hardwareRtSelfTest && !giSelfTest && !renderScaleTest && !materialGraphSelfTest && !materialRenderStateTest && !lightingSelfTest && !meshAttributesSelfTest && !cameraSelfTest && !native12SelfTest && !inspectorSelfTest && !inspectorUiSelfTest && !aaSelfTest) MessageBoxA(nullptr, e.what(), "RestArtEngine initialization/rendering error", MB_OK | MB_ICONERROR);
         return 1;
     }
 }

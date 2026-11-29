@@ -28,7 +28,9 @@ Scene / Assets 不依赖 ImGui、ImGuizmo 或 DX11；Renderer 提供场景纹理
 
 ## 系统材质窗口
 
-材质参数与工程共享 Shader 两页位于按需打开的系统独立 `MaterialWorkspace`，Scene 与 Details 中当前 Actor 实例的材质引用复用同一入口；Content 面板保留完整资产浏览（材质、网格、场景），材质编辑仍在独立窗口。Mesh 资产保存几何、命名材质 Slot 与可选 UV 流；Details 的材质入口按当前实例的 Slot 覆盖、网格默认绑定和兼容回退解析，不汇总同 Mesh 的其他实例。
+系统独立窗口 `MaterialWorkspace` 包含材质参数、逐材质 Surface graph 和工程共享 Shader 三个页签。Surface graph 按依赖顺序列出节点，通过选择器连接输入和表面输出。宽窗口并排显示节点与属性，窄窗口改为上下排列。数值、贴图选择与连线实时预览，自定义 HLSL 通过显式编译后参与预览，编译错误保留在同一页。操作示例见[材质编辑器](EditorGuide.md#用贴图和节点定义材质)。
+
+Scene 与 Details 中的 Actor 材质引用复用同一入口。Content 面板保留资产浏览，Mesh 资产保存几何、命名材质 Slot 与可选 UV 流。Details 按当前实例的 Slot 覆盖、网格默认绑定和兼容回退解析材质。
 
 编辑器通过锁定版 Win32 平台与所选 DX11／DX12 图形后端接入系统 viewport，材质窗口不自动并回主窗口，也不加入工作区默认 Dock 树；关闭保留本次会话草稿和实时预览，应用退出统一确认。普通工作区面板与工具窗自动外移／回嵌，不逐帧绑定主 viewport；DockSpace 宿主和主工具栏继续位于主窗口。普通系统浮窗由主窗口拥有，随主窗口最小化隐藏、恢复后显示；独立材质窗口保留无父窗口的策略。最小化路径继续提交仍需处理的平台窗口并维持 Dock 树，隐藏的场景浮窗不持续渲染。普通面板保留既有无关闭按钮的语义，可关闭工具窗沿各自状态关闭。场景目标尺寸与主 swapchain 分开，图像桌面矩形与纹理局部矩形显式映射，不能按主窗口边界裁掉外部视口。完整跨屏字体 DPI、其他平台／后端不由此自动获得支持。操作说明见 [EditorGuide](EditorGuide.md)，架构契约见 [Architecture](Architecture.md)。
 
