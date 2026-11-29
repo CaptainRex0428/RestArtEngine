@@ -35,6 +35,89 @@ MaterialAsset readMaterial(const fs::path& path) {
     require(readMaterialAssetFile(file, material, error), "Read material payload: " + error);
     return material;
 }
+void graphPersistence(const fs::path& folder) {
+    AssetLibrary library;
+    const auto id = library.createMaterial("Paint");
+    MaterialGraph graph;
+    MaterialNode uv; uv.op = MaterialOp::UV; uv.uvSet = 3;
+    MaterialNode image; image.op = MaterialOp::TextureSample; image.a = 0;
+    image.texture = "Textures/涂层/paint.png"; image.srgb = false;
+    MaterialNode tint; tint.op = MaterialOp::Color; tint.name = "Paint tint"; tint.value = {.1f,.2f,.5f,1};
+    MaterialNode weight; weight.name = "Mix"; weight.value[0] = .35f;
+    MaterialNode multiply; multiply.op = MaterialOp::Multiply; multiply.a = 1; multiply.b = 2;
+    MaterialNode add; add.op = MaterialOp::Add; add.a = 3; add.b = 4;
+    MaterialNode lerp; lerp.op = MaterialOp::Lerp; lerp.a = 4; lerp.b = 5; lerp.c = 3;
+    MaterialNode saturate; saturate.op = MaterialOp::Saturate; saturate.a = 6;
+    MaterialNode green; green.op = MaterialOp::Channel; green.a = 1; green.channel = 1;
+    MaterialNode blue = green; blue.channel = 2;
+    MaterialNode constant; constant.op = MaterialOp::CustomHlsl; constant.code = "return float4(.25, .25, .25, .25);";
+    MaterialNode coat; coat.op = MaterialOp::CustomHlsl; coat.a = 7; coat.b = 10;
+    coat.code = "// 层混合\r\nfloat4 mixed = A * B;\nreturn mixed + C;";
+    graph.nodes = {uv, image, tint, weight, multiply, add, lerp, saturate, green, blue, constant, coat};
+    graph.baseColor = 11; graph.roughness = 8; graph.metallic = 9;
+    library.findMaterial(id)->graph = graph;
+    std::string error;
+    require(library.saveMaterial(id, folder, error), "Save authored material graph: " + error);
+    const auto path = folder / "Paint.rasset";
+    const auto saved = bytes(path);
+    require(readMaterial(path).graph == graph, "Every input, connection and output survives disk round-trip.");
+
+    const auto copyId = library.cloneMaterial(id, "Paint copy");
+    require(copyId != id && library.findMaterial(copyId)->graph == graph, "Material copies retain the complete graph.");
+    library.findMaterial(copyId)->graph.nodes[3].value[0] = 2;
+    library.findMaterial(copyId)->graph.nodes[11].code = "return A;";
+    require(library.findMaterial(id)->graph == graph, "Copies own their input values and HLSL source.");
+    library.findMaterial(id)->graph.nodes[0].a = 9;
+    require(!library.saveMaterial(id, folder, error) && bytes(path) == saved, "An invalid graph save preserves the previous file.");
+
+    auto legacy = readMaterial(path);
+    legacy.graph = {};
+    const auto oldFile = makeMaterialAssetFile(legacy);
+    auto decoded = readMaterial(path);
+    require(!oldFile.manifest.at("payload").contains("graph") && readMaterialAssetFile(oldFile, decoded, error) &&
+        decoded.graph == MaterialGraph{}, "Old materials load and save without graph metadata.");
+    decoded.graph = graph;
+    const auto goodFile = makeMaterialAssetFile(decoded);
+    const auto reject = [&](const auto& edit) {
+        auto bad = goodFile;
+        edit(bad.manifest["payload"]["graph"]);
+        require(!readMaterialAssetFile(bad, decoded, error) && !error.empty() && decoded.graph == graph,
+            "Invalid graph payload must fail without partially publishing nodes.");
+    };
+    using Json = nlohmann::json;
+    reject([](Json& g) { g["version"] = 2; });
+    reject([](Json& g) { g["nodes"][2]["op"] = "unknown"; });
+    reject([](Json& g) { g["nodes"][0]["uvSet"] = 4; });
+    reject([](Json& g) { g["nodes"][1]["texture"] = "../source.jpg"; });
+    reject([](Json& g) { g["nodes"][1]["texture"] = "D:/source.jpg"; });
+    reject([](Json& g) { g["nodes"][1]["texture"] = "Textures/.. /source.png"; });
+    reject([](Json& g) { g["nodes"][1]["a"] = 1; });
+    reject([](Json& g) { g["nodes"][4]["b"] = 8; });
+    reject([](Json& g) { g["nodes"][6]["c"] = -1; });
+    reject([](Json& g) { g["nodes"][8]["channel"] = 4; });
+    reject([](Json& g) { g["nodes"][9]["a"] = -1; });
+    reject([](Json& g) { g["nodes"][2]["value"] = {1, 2, 3}; });
+    reject([](Json& g) { g["nodes"][2]["value"][0] = 1e100; });
+    reject([](Json& g) { g["nodes"][10].erase("code"); });
+    reject([](Json& g) { g["nodes"][10]["code"] = " \r\n\t"; });
+    reject([](Json& g) { g["nodes"][10]["code"] = std::string("return\0 A;", 10); });
+    reject([](Json& g) { g["nodes"][11]["code"] = std::string(MaxMaterialHlslBytes + 1, 'x'); });
+    reject([](Json& g) { g["outputs"]["baseColor"] = 12; });
+    reject([](Json& g) { g["outputs"]["baseColor"] = 3.5; });
+    reject([](Json& g) { g["outputs"]["baseColor"] = std::numeric_limits<std::uint64_t>::max(); });
+    reject([](Json& g) {
+        const Json scalar = g["nodes"][3];
+        while (g["nodes"].size() <= MaxMaterialNodes) g["nodes"].push_back(scalar);
+    });
+    reject([](Json& g) {
+        const Json sample = g["nodes"][1];
+        for (std::size_t i = 0; i < MaxMaterialTextures; ++i) g["nodes"].push_back(sample);
+    });
+    MaterialGraph unbound;
+    image.texture.clear(); image.a = -1; image.uvSet = 1;
+    unbound.nodes = {image};
+    require(validateMaterialGraph(unbound, error), "Unbound samples and independent unconnected inputs are valid.");
+}
 void persistence(const fs::path& root) {
     AssetLibrary library;
     MaterialAsset a; a.id = 101; a.name = "First";
@@ -115,6 +198,7 @@ int main() {
     try {
         TemporaryTree files;
         persistence(files.root);
+        graphPersistence(files.root / "MaterialGraphs");
         std::cout << "Material persistence: " << checks << " checks passed.\n";
         return 0;
     } catch (const std::exception& error) {

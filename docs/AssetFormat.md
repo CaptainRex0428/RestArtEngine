@@ -147,7 +147,11 @@ section 以索引元素计数，必须按 `firstIndex` 排序、从 0 开始连�
 }
 ```
 
-材质是独立资产（如 `Content/Materials/Copper.rasset`），场景只引用 GUID。旧 `.ramat` 文件保留在磁盘上可继续读取；材质编辑器保存时写 `.rasset`，不删除旧文件。`textures` 尚未实现。
+材质是独立资产（如 `Content/Materials/Copper.rasset`），场景只引用 GUID。旧 `.ramat` 文件可继续读取，材质编辑器保存时写 `.rasset`。
+
+可选的 `payload.graph` 保存版本号、按求值顺序排列的 `nodes` 和 `outputs`。版本 1 的输出为 `baseColor`、`roughness`、`metallic`，值是从零起算的节点索引，`-1` 表示沿用原有材质参数。节点的输入只能引用排列在它之前的节点。贴图采样节点通过 `texture` 引用相对于工程 Content 的 UTF-8 图片路径，`uvSet` 选择 UV0–UV3，`srgb` 控制颜色解码。移动工程时应随材质一同保留图片及其相对路径。[材质编辑示例](EditorGuide.md#用贴图和节点定义材质)
+
+`customHlsl` 节点的 `code` 字段保存该材质自己的函数体，每段上限为 16 KiB。`a`、`b`、`c` 可引用前置节点，在代码中对应 `float4 A, B, C`，未连接时取零。函数返回一个 `float4`。例如将贴图样本接入 A、标量接入 B 后，`return float4(A.rgb * B.x, A.a);` 会按 B 调整亮度并保留 alpha。复制材质会一同复制源码，纹理继续引用原工程图片。
 
 `cullMode` 为 `off`／`front`／`back`，`twoSided` 作为兼容字段与 `off` 对应，同时提供且相互矛盾时拒绝加载。缺少 `cullMode` 时按原 `twoSided` 解析；现代容器缺少两字段时为 Back，旧 `.ramat`／场景快照为 Off。`depthTest` 使用 `never`、`less`、`equal`、`lessEqual`、`greater`、`notEqual`、`greaterEqual`、`always`、`disabled` 字符串，缺省为 `less`；`depthWrite` 缺省为 `true`。未知值或错误类型拒绝加载，保留原内存资产。这些字段为后端无关的材质状态，GPU 原生枚举与缓存不写入资产。
 

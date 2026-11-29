@@ -31,6 +31,8 @@ target_include_directories(DearImGui PRIVATE vendor/imgui/backends)
 # These are consumer link requirements; do not merge import libraries into the archive.
 target_link_libraries(DearImGui INTERFACE d3d11 d3d12 dxgi d3dcompiler dwmapi)
 
+set(ASSET_FILE_SOURCES src/Assets/AssetFile.cpp src/Assets/MaterialGraph.cpp)
+
 # The single engine executable: project manager, editor, and renderer.
 # It owns the project selection screen and editor entry point; users build and
 # run `RestArtEngine` directly. The project manager doubles as the version selector,
@@ -75,7 +77,7 @@ add_executable(RestArtEngine
     src/Assets/AssetOperations.cpp
     src/Assets/FbxImporter.cpp
     src/Assets/AssetRegistry.cpp
-    src/Assets/AssetFile.cpp
+    ${ASSET_FILE_SOURCES}
     src/Assets/AssetThumbnail.cpp
     src/Scene/World.cpp
     src/Project/Project.cpp
@@ -152,12 +154,12 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT RestArtEngine)
 include(CTest)
 # Developer-only asset regeneration; shipped containers require no generator at runtime.
 add_executable(GenerateEngineMeshes EXCLUDE_FROM_ALL tools/GenerateEngineMeshes.cpp
-    src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp)
+    src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp)
 target_include_directories(GenerateEngineMeshes PRIVATE include vendor/nlohmann/single_include)
 target_link_libraries(GenerateEngineMeshes PRIVATE ufbx)
 target_compile_definitions(GenerateEngineMeshes PRIVATE NOMINMAX)
 add_executable(GenerateCornellBox EXCLUDE_FROM_ALL tools/GenerateCornellBox.cpp
-    src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp src/Assets/AssetFile.cpp
+    src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp ${ASSET_FILE_SOURCES}
     src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
 target_include_directories(GenerateCornellBox PRIVATE include vendor/nlohmann/single_include)
 target_link_libraries(GenerateCornellBox PRIVATE ufbx)
@@ -199,7 +201,7 @@ if(BUILD_TESTING)
         add_executable(${MESH_ATTRIBUTE_TEST} tests/${MESH_ATTRIBUTE_TEST}.cpp
             src/Assets/AssetImport.cpp src/Assets/AssetOperations.cpp src/Assets/FbxImporter.cpp
             src/Assets/AssetLibrary.cpp src/Assets/AssetRegistry.cpp src/Assets/MeshQuery.cpp
-            src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
+            ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
         target_include_directories(${MESH_ATTRIBUTE_TEST} PRIVATE include vendor/nlohmann/single_include)
         target_link_libraries(${MESH_ATTRIBUTE_TEST} PRIVATE ufbx)
         target_compile_definitions(${MESH_ATTRIBUTE_TEST} PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -238,7 +240,7 @@ if(BUILD_TESTING)
     add_test(NAME EditorConsoleTests COMMAND EditorConsoleTests)
     add_executable(ScenePresentationTests tests/ScenePresentationTests.cpp
         src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
     target_include_directories(ScenePresentationTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(ScenePresentationTests PRIVATE ufbx)
     target_compile_definitions(ScenePresentationTests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -247,7 +249,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ScenePresentationTests COMMAND ScenePresentationTests)
     add_executable(MaterialRenderStateTests tests/MaterialRenderStateTests.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp
         src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp)
     target_include_directories(MaterialRenderStateTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(MaterialRenderStateTests PRIVATE ufbx)
@@ -257,7 +259,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME MaterialRenderStateTests COMMAND MaterialRenderStateTests)
     add_executable(MeshQueryTests tests/MeshQueryTests.cpp src/Assets/MeshQuery.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp)
     target_include_directories(MeshQueryTests PRIVATE include vendor/nlohmann/single_include)
     target_compile_definitions(MeshQueryTests PRIVATE NOMINMAX)
     if(MSVC)
@@ -300,7 +302,7 @@ if(BUILD_TESTING)
     endforeach()
     add_executable(EngineContentTests tests/EngineContentTests.cpp
         src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp src/Assets/AssetRegistry.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
     target_include_directories(EngineContentTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(EngineContentTests PRIVATE ufbx)
     target_compile_definitions(EngineContentTests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -310,7 +312,7 @@ if(BUILD_TESTING)
     add_test(NAME EngineContentTests COMMAND EngineContentTests "${CMAKE_CURRENT_SOURCE_DIR}/Content")
     add_executable(ContentBrowserTests tests/ContentBrowserTests.cpp
         src/Assets/AssetLibrary.cpp src/Assets/FbxImporter.cpp src/Assets/AssetRegistry.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp)
     target_include_directories(ContentBrowserTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(ContentBrowserTests PRIVATE ufbx)
     target_compile_definitions(ContentBrowserTests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -321,7 +323,7 @@ if(BUILD_TESTING)
     add_executable(AssetImportTests tests/AssetImportTests.cpp
         src/Assets/AssetImport.cpp src/Assets/FbxImporter.cpp
         src/Assets/AssetLibrary.cpp src/Assets/AssetRegistry.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp)
     target_include_directories(AssetImportTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(AssetImportTests PRIVATE ufbx)
     target_compile_definitions(AssetImportTests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -332,7 +334,7 @@ if(BUILD_TESTING)
     add_executable(AssetLifecycleTests tests/AssetLifecycleTests.cpp
         src/Assets/AssetImport.cpp src/Assets/AssetOperations.cpp src/Assets/FbxImporter.cpp
         src/Assets/AssetLibrary.cpp src/Assets/AssetRegistry.cpp
-        src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
+        ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
     target_include_directories(AssetLifecycleTests PRIVATE include vendor/nlohmann/single_include)
     target_link_libraries(AssetLifecycleTests PRIVATE ufbx)
     target_compile_definitions(AssetLifecycleTests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -344,7 +346,7 @@ if(BUILD_TESTING)
         add_executable(${PERSISTENCE_TEST} tests/${PERSISTENCE_TEST}.cpp
             src/Assets/AssetImport.cpp src/Assets/FbxImporter.cpp
             src/Assets/AssetLibrary.cpp src/Assets/AssetRegistry.cpp
-            src/Assets/AssetFile.cpp src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
+            ${ASSET_FILE_SOURCES} src/Assets/AssetThumbnail.cpp src/Scene/World.cpp)
         target_include_directories(${PERSISTENCE_TEST} PRIVATE include vendor/nlohmann/single_include)
         target_link_libraries(${PERSISTENCE_TEST} PRIVATE ufbx)
         target_compile_definitions(${PERSISTENCE_TEST} PRIVATE UNICODE _UNICODE NOMINMAX)

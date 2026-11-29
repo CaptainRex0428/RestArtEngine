@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RestArtEngine/Assets/AssetImportOptions.h"
+#include "RestArtEngine/Assets/MaterialGraph.h"
 #include "RestArtEngine/Core/LoadProgress.h"
 
 #include <cstddef>
@@ -161,6 +162,7 @@ struct MaterialAsset {
         return depthWrite && (depthTest == MaterialDepthTest::Less || depthTest == MaterialDepthTest::LessEqual);
     }
     AssetOrigin origin = AssetOrigin::Project;
+    MaterialGraph graph;
 };
 class AssetLibrary {
 public:

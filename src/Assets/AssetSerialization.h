@@ -16,6 +16,8 @@
 
 namespace rae::assets::detail {
 using Json = nlohmann::json;
+Json materialGraphJson(const MaterialGraph& graph);
+MaterialGraph readMaterialGraph(const Json& json);
 inline std::string pathUtf8(const std::filesystem::path& path) {
     const auto text = path.generic_u8string();
     return {reinterpret_cast<const char*>(text.data()), text.size()};
@@ -98,14 +100,18 @@ inline void validateMaterial(const MaterialAsset& material) {
         !std::isfinite(material.metallic) || material.metallic < 0 || material.metallic > 1)
         throw std::runtime_error("Roughness and metallic must be finite and between zero and one.");
     (void)materialDepthTestName(material.depthTest);
+    std::string graphError;
+    if (!validateMaterialGraph(material.graph, graphError)) throw std::runtime_error(graphError);
 }
 inline Json materialJson(const MaterialAsset& material) {
     validateMaterial(material);
-    return {{"id",material.id}, {"name",material.name},
+    Json json = {{"id",material.id}, {"name",material.name},
         {"baseColor",material.baseColor}, {"roughness",material.roughness}, {"metallic",material.metallic},
         {"grid",material.grid}, {"twoSided",material.twoSided},
         {"cullMode",materialCullModeName(material.effectiveCullMode())},
         {"depthTest",materialDepthTestName(material.depthTest)}, {"depthWrite",material.depthWrite}};
+    if (!material.graph.nodes.empty()) json["graph"] = materialGraphJson(material.graph);
+    return json;
 }
 inline MaterialAsset readMaterial(const Json& value) {
     MaterialAsset result;
@@ -118,6 +124,7 @@ inline MaterialAsset readMaterial(const Json& value) {
     // Before this option existed the renderer disabled back-face culling.
     // value<bool> also rejects non-boolean fields instead of coercing them.
     readMaterialRenderState(value, result, true);
+    if (value.contains("graph")) result.graph = readMaterialGraph(value.at("graph"));
     validateMaterial(result);
     return result;
 }

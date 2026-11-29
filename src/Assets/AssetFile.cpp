@@ -232,6 +232,7 @@ AssetFile makeMaterialAssetFile(const MaterialAsset& material) {
             {"depthWrite", material.depthWrite},
         }},
     };
+    if (material.graph != MaterialGraph{}) file.manifest["payload"]["graph"] = detail::materialGraphJson(material.graph);
     return file;
 }
 
@@ -249,6 +250,7 @@ bool readMaterialAssetFile(const AssetFile& file, MaterialAsset& material, std::
         loaded.metallic = payload.at("metallic").get<float>();
         loaded.grid = payload.value("grid", false);
         detail::readMaterialRenderState(payload, loaded, false);
+        if (payload.contains("graph")) loaded.graph = detail::readMaterialGraph(payload.at("graph"));
         detail::validateMaterial(loaded);
         material = std::move(loaded);
         return true;
