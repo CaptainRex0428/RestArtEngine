@@ -70,18 +70,21 @@ float3 ProbeIrradiance(float3 position, float3 normal)
     int3 dimensions = int3(probeGrid.xyz);
     float spacing = max(probeOrigin.w, 1e-4);
     bool hardware = probeParameters.w > 1.5 && probeParameters.w < 2.5;
+    bool worldVoxels = probeParameters.w > 4.5;
     float3 cellSize = max(probeCellSize.xyz, 0.01);
     float3 surfaceCell = (position - probeOrigin.xyz) / cellSize - 0.5;
     float coverage = ProbeGridCoverage(surfaceCell, float3(dimensions));
     if (coverage <= 0.0) return float3(0.0, 0.0, 0.0);
     // Use one point on the lit side for both the interpolation footprint and
     // its visibility rays. Coverage belongs to the actual receiver position.
-    float3 receiverBias = hardware ? normal * (0.08 / length(normal / cellSize)) : 0.0;
+    // The world grid can place a probe inside the receiving solid. Sample
+    // toward its exterior, scaling the offset in anisotropic grid units.
+    float biasInCells = worldVoxels ? 0.45 : (hardware ? 0.08 : 0.0);
+    float3 receiverBias = normal * (biasInCells / max(length(normal / cellSize), 1e-4));
     float3 local = surfaceCell + receiverBias / cellSize;
-    // A hardware probe carries directional visibility, so the footprint can
-    // cross more than one cell without blindly sharing light across walls.
-    // The quadratic B-spline is continuous in both value and first derivative.
-    // Screen traces lack those moments and retain the narrow trilinear footprint.
+    // World-space probes use a quadratic B-spline to avoid cusps at grid
+    // centers. DXR also supplies directional visibility. Screen probes keep
+    // their existing trilinear footprint.
     int3 base = (int3)floor(local);
     float3 fraction = frac(local);
     float3 taps[3];
@@ -89,7 +92,7 @@ float3 ProbeIrradiance(float3 position, float3 normal)
     taps[1] = fraction;
     taps[2] = 0.0;
     int tapCount = 2;
-    if (hardware)
+    if (hardware || worldVoxels)
     {
         int3 nearest = (int3)floor(local + 0.5);
         float3 delta = local - float3(nearest);
@@ -113,6 +116,14 @@ float3 ProbeIrradiance(float3 position, float3 normal)
         // Prefer probes on the receiver-facing side of the surface. Soften
         // the plane test near the receiver so the weights vary continuously.
         float normalWeight = 0.05 + 0.95 * smoothstep(-0.15, 0.35, facing);
+        if (worldVoxels)
+        {
+            // Reject samples behind the local tangent plane, including probes
+            // just inside the sphere. Fade by signed distance, which remains
+            // continuous when a probe coincides with the receiver.
+            float cellDistance = dot(normal, toProbe) * length(normal / cellSize);
+            normalWeight = smoothstep(0.0, 0.45, cellDistance);
+        }
         weight *= normalWeight;
         int2 probeCoordinate = int2(coordinate.x + coordinate.z * dimensions.x, coordinate.y);
         int atlasBase = probeCoordinate.x * coefficientCount;

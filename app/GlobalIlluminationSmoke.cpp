@@ -1774,6 +1774,77 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         checkTransport(false);
         report["dxrReference"] = testDxr;
         if (testDxr) checkTransport(true);
+        // The dense 30^3 probe grid intersects the curved receiver near the
+        // red wall. Recreate that configuration with its original room lighting.
+        fixture = world;
+        const auto left = find("Silver sphere");
+        auto* leftSphere = fixture.findActor(left.id);
+        leftSphere->mesh.materialId = floor.mesh.materialId;
+        leftSphere->mesh.materialOverrides.clear();
+        std::copy_n(left.transform.position, 3, settings.cameraTarget);
+        settings.cameraDistance = 1.75f;
+        settings.cameraLens.verticalFovDegrees = 50;
+        settings.cameraYaw = settings.cameraPitch = 0;
+        settings.exposure = .38f;
+        settings.hardwareRayTracing = false;
+        gi.method = GlobalIlluminationMethod::SoftwareWorld;
+        gi.probeQuality = GlobalIlluminationQuality::Custom;
+        gi.probeGridX = gi.probeGridY = gi.probeGridZ = 30;
+        gi.probeShOrder = 1;
+        gi.probeRayCount = 32;
+        gi.probeHysteresis = .89f;
+        gi.indirectDiffuseIntensity = 3.61f;
+        setBlue(false);
+        // Recover the receiver silhouette by changing only its visibility in
+        // the world-normal pass, then remove its grazing-angle outer edge.
+        settings.debugView = 3;
+        const auto closeNormals = capture(1);
+        leftSphere->visible = false;
+        const auto backgroundNormals = capture(1);
+        leftSphere->visible = true;
+        Mask closeMask(width * height);
+        for (std::size_t p = 0; p < closeMask.size(); ++p) {
+            const auto i = 4 * p;
+            closeMask[p] = closeNormals[i + 2] > 165 &&
+                !std::equal(closeNormals.begin() + i, closeNormals.begin() + i + 3, backgroundNormals.begin() + i);
+        }
+        closeMask = erodeMask(closeMask, width, height, 2);
+        const auto closePixels = maskCount(closeMask);
+        require(closePixels > 6000, "Near-wall sphere interior is missing from the close-up.");
+        settings.debugView = 11;
+        const auto indirect = capture(48);
+        savePixels(output / "near-wall-sphere-indirect.bmp", indirect, width, height);
+        savePixels(output / "near-wall-sphere-normals.bmp", closeNormals, width, height);
+        std::vector<double> localContrast;
+        // An enclosed dark spot has brighter pixels around it. Taking the
+        // median of eight neighbours avoids classifying a smooth gradient or
+        // a single bright neighbour as a hole. Work in display-byte units.
+        const auto brightness = [&](std::size_t p) {
+            const auto i = p * 4;
+            return (indirect[i] + indirect[i + 1] + indirect[i + 2]) / 3.0;
+        };
+        for (unsigned y = 12; y + 12 < height; ++y)
+            for (unsigned x = 12; x + 12 < width; ++x) {
+                const auto p = y * width + x;
+                if (!closeMask[p]) continue;
+                const std::array<unsigned, 8> ring = {p - 12, p + 12, p - 12 * width, p + 12 * width,
+                    p - 8 * width - 8, p - 8 * width + 8, p + 8 * width - 8, p + 8 * width + 8};
+                if (!std::all_of(ring.begin(), ring.end(), [&](auto q) { return closeMask[q] != 0; })) continue;
+                std::array<double, 8> samples;
+                std::transform(ring.begin(), ring.end(), samples.begin(), brightness);
+                std::sort(samples.begin(), samples.end());
+                localContrast.push_back((samples[3] + samples[4]) * .5 - brightness(p));
+            }
+        require(localContrast.size() > 2000, "Near-wall sphere lacks interior contrast samples.");
+        std::sort(localContrast.begin(), localContrast.end());
+        const auto average = meanColour(indirect, closeMask);
+        const auto contrast99 = localContrast[(localContrast.size() - 1) * 99 / 100];
+        report["nearWallSphere"] = {{"pixels", closePixels}, {"interiorRingPixels", localContrast.size()},
+            {"ringDeficitP99Bytes", contrast99}, {"meanRgb", average}};
+        require(average[0] > .14 && average[0] > average[2] + .05 &&
+            (average[0] + average[1] + average[2]) / 3 > .09,
+            "Near-wall sphere lost its indirect energy or red-wall contribution.");
+        require(contrast99 <= 2.5, "Near-wall sphere contains localized dark patches.");
         report["validationErrors"] = renderer.validationErrorCount() - initialErrors;
         require(report["validationErrors"] == 0, "World GI GPU validation error.");
         report["passed"] = true;
