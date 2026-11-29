@@ -2436,8 +2436,14 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     // atlas. Higher SH order needs more samples. Zero hysteresis explicitly
     // requests independent, rotating single-frame estimates.
     const unsigned worldSampleBudget = probeSettings.probeShOrder == 2 ? 1024u : 512u;
-    const unsigned worldUpdateLimit = (worldSampleBudget + probeSettings.probeRayCount - 1u) /
+    const unsigned angularUpdates = (worldSampleBudget + probeSettings.probeRayCount - 1u) /
         std::max(1u, probeSettings.probeRayCount);
+    // Match the settled history window in ProbeUpdateWindow. A fixed 16-frame
+    // cutoff freezes visible noise on broad, indirectly lit surfaces. A moving
+    // average with weight 1/w has the variance of roughly 2*w-1 equal samples.
+    const float movingWindow = 1.0f / std::max(1.0f - probeSettings.probeHysteresis, 1.0f / 1024.0f);
+    const float settledWindow = std::min(1024.0f, 1.0f + 16.0f * (movingWindow - 1.0f));
+    const unsigned worldUpdateLimit = std::max(angularUpdates, static_cast<unsigned>(std::ceil(2.0f * settledWindow - 1.0f)));
     pipelineInputs.worldProbeAtlasCached = worldProbeGi && state.probeAtlasValid && !worldProbeLightingDirty &&
         probeSettings.probeHysteresis > 0.0f && state.probeUpdateFrame >= worldUpdateLimit;
     if (pipelineInputs.worldProbeAtlasCached) state.giStatus.usesWorldSpaceProbes = true;

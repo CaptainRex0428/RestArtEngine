@@ -1955,7 +1955,12 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         require(closePixels > 6000, "Near-wall sphere interior is missing from the close-up.");
         settings.debugView = 11;
         renderer.setDiagnosticsEnabled(true);
-        const auto indirect = capture(48);
+        (void)capture(48);
+        const auto& refining = renderer.activePipeline().passes;
+        require(std::any_of(refining.begin(), refining.end(), [](const auto& pass) {
+            return pass.kind == RenderPassKind::ProbeUpdate;
+        }), "High-hysteresis world probes froze before the temporal sample window settled.");
+        const auto indirect = capture(230);
         std::vector<double> totals;
         std::map<std::string, std::vector<double>> passTimes;
         std::uint64_t lastGpuFrame = 0;
