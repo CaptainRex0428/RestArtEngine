@@ -9,6 +9,7 @@
 #include <dxgi1_3.h>
 #include <DirectXMath.h>
 #include "WorldVoxelCoverage.h"
+#include "../Platform/Windows/WicImage.h"
 #include <cfloat>
 #include <wrl/client.h>
 
@@ -101,6 +102,18 @@ struct alignas(16) SceneConstants {
     XMFLOAT4 cameraLensParams; // near, far, ortho height, tan(vertical FOV / 2)
 };
 static_assert(sizeof(SceneConstants) == 176);
+struct alignas(16) MaterialGraphConstants {
+    XMUINT4 program;
+    std::array<XMUINT4, assets::MaxMaterialNodes> instructions;
+    std::array<XMFLOAT4, assets::MaxMaterialNodes> values;
+};
+static_assert(assets::MaxMaterialNodes == 16 && assets::MaxMaterialTextures == 4);
+static_assert(sizeof(MaterialGraphConstants) == 528);
+
+bool hasGraphOutput(const assets::MaterialAsset& material) {
+    const auto& graph = material.graph;
+    return graph.baseColor >= 0 || graph.roughness >= 0 || graph.metallic >= 0;
+}
 struct alignas(16) ObjectConstants {
     XMFLOAT4X4 worldMatrix, normalMatrix, motionMatrix;
     XMFLOAT4 color, parameters;
@@ -248,6 +261,10 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
     const Binding bindings[] = {
         {"SceneConstants", D3D_SIT_CBUFFER, 0, sizeof(SceneConstants)},
         {"ObjectConstants", D3D_SIT_CBUFFER, 1, sizeof(ObjectConstants)},
+        {"MaterialGraphConstants", D3D_SIT_CBUFFER, 11, sizeof(MaterialGraphConstants)},
+        {"graphTexture0", D3D_SIT_TEXTURE, 24, 0}, {"graphTexture1", D3D_SIT_TEXTURE, 25, 0},
+        {"graphTexture2", D3D_SIT_TEXTURE, 26, 0}, {"graphTexture3", D3D_SIT_TEXTURE, 27, 0},
+        {"graphSampler", D3D_SIT_SAMPLER, 2, 0},
         {"RayConstants", D3D_SIT_CBUFFER, 2, sizeof(RayConstants)},
         {"ShadowConstants", D3D_SIT_CBUFFER, 3, sizeof(ShadowConstants)},
         {"OutlineConstants", D3D_SIT_CBUFFER, 4, sizeof(OutlineConstants)},
@@ -318,6 +335,9 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
     }
     struct Variable { const char* buffer; const char* name; UINT offset, size; };
     const Variable variables[] = {
+        {"MaterialGraphConstants","graphProgram",offsetof(MaterialGraphConstants, program),16},
+        {"MaterialGraphConstants","graphInstructions",offsetof(MaterialGraphConstants, instructions),16 * assets::MaxMaterialNodes},
+        {"MaterialGraphConstants","graphValues",offsetof(MaterialGraphConstants, values),16 * assets::MaxMaterialNodes},
         {"SceneConstants","viewProjection",0,64}, {"SceneConstants","cameraPosition",64,16},
         {"SceneConstants","baseColor",80,16}, {"SceneConstants","lightDirectionIntensity",96,16},
         {"SceneConstants","parameters",112,16}, {"SceneConstants","viewportDebug",128,16},
@@ -369,7 +389,14 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
         }
         auto* variableType = cb->GetVariableByName(variable.name)->GetType();
         D3D11_SHADER_TYPE_DESC type{}; variableType->GetDesc(&type);
-        if (std::strcmp(variable.name, "sceneLights") == 0) {
+        if (std::strcmp(variable.buffer, "MaterialGraphConstants") == 0) {
+            const bool header = std::strcmp(variable.name, "graphProgram") == 0;
+            const bool values = std::strcmp(variable.name, "graphValues") == 0;
+            if (type.Class != D3D_SVC_VECTOR || type.Type != (values ? D3D_SVT_FLOAT : D3D_SVT_UINT) ||
+                type.Rows != 1 || type.Columns != 4 || type.Elements != (header ? 0u : assets::MaxMaterialNodes)) {
+                error = std::string(entry) + ": incompatible material graph layout: " + variable.name; return false;
+            }
+        } else if (std::strcmp(variable.name, "sceneLights") == 0) {
             if (type.Class != D3D_SVC_STRUCT || type.Elements != maxSceneLights || type.Members != 6) {
                 error = std::string(entry) + ": sceneLights requires 32 six-vector light structures."; return false;
             }
@@ -587,7 +614,24 @@ struct SceneRenderer::Impl {
     bool worldLightValid = false, worldShadowsEnabled = false;
     LightingConstants worldLightInputs{};
     std::uint64_t worldLightRevision = 0;
-    std::map<std::tuple<unsigned, unsigned, unsigned, bool, bool>, rhi::GraphicsPipelineHandle> graphicsPipelines;
+    using PipelineCache = std::map<std::tuple<unsigned, unsigned, unsigned, bool, bool>, rhi::GraphicsPipelineHandle>;
+    PipelineCache graphicsPipelines;
+    struct GraphProgram {
+        std::array<rhi::ShaderHandle, 2> shaders;
+        PipelineCache pipelines;
+        std::string error;
+        std::chrono::steady_clock::time_point lastUsed;
+    };
+    using GraphCode = std::array<std::string, assets::MaxMaterialNodes>;
+    using GraphCodeView = std::array<std::string_view, assets::MaxMaterialNodes>;
+    struct GraphCodeLess {
+        using is_transparent = void;
+        bool operator()(const auto& a, const auto& b) const {
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+                [](std::string_view x, std::string_view y) { return x < y; });
+        }
+    };
+    std::map<GraphCode, GraphProgram, GraphCodeLess> graphPrograms;
     rhi::BufferHandle sceneBuffer, objectBuffer, rayBuffer, shadowBuffer, giBuffer, lightingBuffer, dofBuffer, aaBuffer, zeroUv, probeBuffer;
     ComPtr<IDXGISwapChain> swapChain;
     ComPtr<IDXGIFactory2> factory;
@@ -673,7 +717,27 @@ struct SceneRenderer::Impl {
     scene::World defaultWorld;
     ComPtr<ID3D11RasterizerState> rasterizer;
     ComPtr<ID3D11DepthStencilState> depthDisabled;
-    ComPtr<ID3D11SamplerState> sampler, shadowSampler;
+    ComPtr<ID3D11SamplerState> sampler, shadowSampler, materialSampler;
+    struct GraphBinding {
+        assets::MaterialGraph graph;
+        MaterialGraphConstants constants{};
+        rhi::BufferHandle buffer;
+        std::array<unsigned, assets::MaxMaterialTextures> sampleNodes{};
+        unsigned sampleCount = 0;
+        Clock::time_point lastUsed{};
+        std::uint64_t lastUsedEpoch = 0;
+    };
+    std::unordered_map<assets::AssetId, GraphBinding> graphBindings;
+    std::filesystem::path materialTextureRoot;
+    struct MaterialImage {
+        rhi::TextureHandle texture;
+        std::filesystem::file_time_type stamp{};
+        Clock::time_point nextCheck{}, lastUsed{};
+        std::uint64_t lastUsedEpoch = 0;
+    };
+    std::map<std::pair<std::string, bool>, MaterialImage> materialImages;
+    rhi::TextureHandle missingMaterialImage;
+    std::uint64_t materialImageRevision = 0;
     // Doubled from the original 2048 so a texel covers half the world distance;
     // combined with the 4x4 PCF option this removes the hard stair-step edges
     // that survived the old 2x2 kernel. Two cascades cost ~128 MiB of depth.
@@ -870,6 +934,9 @@ struct SceneRenderer::Impl {
         samplerDescription.AddressU = samplerDescription.AddressV = samplerDescription.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         samplerDescription.MaxLOD = D3D11_FLOAT32_MAX;
         if (failed(device->CreateSamplerState(&samplerDescription, &sampler), "Create G-buffer sampler", error)) return false;
+        samplerDescription.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        samplerDescription.AddressU = samplerDescription.AddressV = samplerDescription.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        if (failed(device->CreateSamplerState(&samplerDescription, &materialSampler), "Create material sampler", error)) return false;
         D3D11_SAMPLER_DESC shadowSamplerDescription{};
         shadowSamplerDescription.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         shadowSamplerDescription.AddressU = shadowSamplerDescription.AddressV = shadowSamplerDescription.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
@@ -1127,6 +1194,8 @@ struct SceneRenderer::Impl {
     }
 
 #include "RhiSceneExecution.inl"
+#include "MaterialGraphShaders.inl"
+#include "MaterialGraph.inl"
 
     bool drawGeometry(unsigned pixelShader, const scene::World& world,
                       const assets::AssetLibrary& assets, std::string& error,
@@ -1137,6 +1206,7 @@ struct SceneRenderer::Impl {
         // Shadow, raster and outline passes share the already prepared buffers.
         std::unordered_set<assets::AssetId> preparedMeshes;
         preparedMeshes.reserve(std::min(world.actors.size(), assets.meshes.size()));
+        bool graphBound = false;
         for (const auto& actor : world.actors) {
             if (actor.light || !actor.visible || !validTransform(actor)) continue;
             const auto* mesh = assets.findMesh(actor.mesh.meshId);
@@ -1163,6 +1233,19 @@ struct SceneRenderer::Impl {
                 data.color = XMFLOAT4(material->baseColor[0], material->baseColor[1], material->baseColor[2],
                     static_cast<float>(mesh->uvChannelMask()));
                 data.parameters = XMFLOAT4(material->roughness, material->metallic, 0, materialFlags(*material));
+                if (pixelShader <= 1 && hasGraphOutput(*material)) {
+                    bindMaterialGraph(material->id, material->graph);
+                    graphBound = true;
+                    data.parameters.z = 1;
+                    if ((mesh->uvChannelMask() & 1u) == 0) {
+                        if (mesh->primitive == assets::MeshPrimitive::Sphere) data.parameters.z = 2;
+                        if (mesh->primitive == assets::MeshPrimitive::Plane) data.parameters.z = 3;
+                        if (mesh->primitive == assets::MeshPrimitive::Cube) data.parameters.z = 4;
+                    }
+                } else if (graphBound) {
+                    unbindMaterialGraph();
+                    graphBound = false;
+                }
                 uploadConstants(objectBuffer, data);
                 sceneCommands().drawIndexed(count, first);
                 if (auto* event = recordDraw(actor.id, mesh->id, material->id, count,
@@ -1172,6 +1255,7 @@ struct SceneRenderer::Impl {
                 }
             });
         }
+        if (graphBound) unbindMaterialGraph();
         return true;
     }
 
@@ -1926,7 +2010,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     XMMATRIX projection = XMLoadFloat4x4(&projectionValues);
     const XMMATRIX unjitteredViewProjection = view * projection;
     const XMVECTOR eye = XMVectorSet(cameraView.position[0], cameraView.position[1], cameraView.position[2], 1);
-    const bool wantsRayScene = !state.native12 && (settings.rayTracing || settings.shadowMethod == ShadowMethod::AnalyticRay);
     const auto lighting = gatherLighting(world, settings.lightIntensity);
     const bool rasterGiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace ||
         isProbeGi(settings.globalIllumination.method);
@@ -1934,6 +2017,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     // visibility and GI inconsistent with the raster receiver. The request is
     // retained and the reason is reported; the raster path still renders.
     bool hardwareDepthCompatible = true;
+    const assets::MaterialAsset* graphMaterial = nullptr;
     const assets::MaterialAsset* incompatibleDepthMaterial = nullptr;
     for (const auto& actor : world.actors) {
         if (actor.light || !actor.visible || !validTransform(actor)) continue;
@@ -1941,20 +2025,25 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         if (!mesh || mesh->indices.empty()) continue;
         meshAttributes::sections(*mesh, [&](std::uint32_t, std::uint32_t count, std::uint32_t slot) {
             const auto* material = resolveMaterial(assets, actor.mesh.materialForSlot(*mesh, slot), materialOverride);
+            if (count && material && hasGraphOutput(*material)) graphMaterial = material;
             if (count && material && !material->hardwareDepthCompatible()) {
                 hardwareDepthCompatible = false; incompatibleDepthMaterial = material;
             }
         });
-        if (!hardwareDepthCompatible) break;
+        if (graphMaterial && !hardwareDepthCompatible) break;
     }
+    const bool wantsRayScene = !state.native12 &&
+        ((settings.rayTracing && !graphMaterial) || settings.shadowMethod == ShadowMethod::AnalyticRay);
     const bool hardwareBackendAllowed = state.native12
         ? (state.hardwareRayTracing && state.hardwareRayTracing->nativeMode())
         : state.backendSelection.allowD3D12Bridge;
+    const bool hardwareMaterialCompatible = hardwareDepthCompatible && !graphMaterial;
     if (diagnosticMainScene) {
-        if (hardwareDepthCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
-        state.hardwareDepthWasCompatible = hardwareDepthCompatible;
-        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareDepthCompatible) {
-            state.hardwareStatus = "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
+        if (hardwareMaterialCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
+        state.hardwareDepthWasCompatible = hardwareMaterialCompatible;
+        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareMaterialCompatible) {
+            state.hardwareStatus = graphMaterial ? "Hardware ray tracing inactive: '" + graphMaterial->name +
+                "' evaluates a raster material graph. Rendering the raster material." : "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
                 "' uses a raster-only depth state. Use ZTest Less/LessEqual and ZWrite On for DXR/GI.";
             if (settings.globalIllumination.method != GlobalIlluminationMethod::Disabled)
                 state.giStatus.reason = state.hardwareStatus;
@@ -1981,7 +2070,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool rasterSpecular = rasterGiMethod && rasterGiLightingView &&
         settings.globalIllumination.indirectSpecular;
     const bool probeGridGi = updateProbeGrid || (ddgiMethod && rasterSpecular);
-    const bool dxrAvailable = diagnosticMainScene && hardwareDepthCompatible && hardwareBackendAllowed &&
+    const bool dxrAvailable = diagnosticMainScene && hardwareMaterialCompatible && hardwareBackendAllowed &&
         settings.hardwareRayTracing && state.hardwarePipelineReady && state.hardwareRayTracing &&
         state.hardwareRayTracing->supported() && !state.hardwareRuntimeFailed;
     const bool hardwareReflection = dxrAvailable && rasterSpecular && settings.hardwareRayTracingReflections;
@@ -2026,7 +2115,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         : settings.exposure;
     data.parameters = XMFLOAT4(std::clamp(settings.roughness, 0.04f, 1.0f),
         std::clamp(settings.metallic, 0.0f, 1.0f), displayExposure,
-        (!state.native12 && settings.rayTracing && rayTracingSupported(world, assets)) ? 1.0f : 0.0f);
+        (!graphMaterial && !state.native12 && settings.rayTracing && rayTracingSupported(world, assets)) ? 1.0f : 0.0f);
     data.viewportDebug = XMFLOAT4(static_cast<float>(targetWidth), static_cast<float>(targetHeight),
         static_cast<float>(settings.debugView), static_cast<float>((settings.shadowMethod == ShadowMethod::Disabled ||
             (state.native12 && settings.shadowMethod == ShadowMethod::AnalyticRay)) ? 2 :
@@ -2104,7 +2193,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     // The exact mirror path is limited to small scenes fully represented by
     // the existing built-in primitive contract. Partial lists use the voxel path.
     constexpr unsigned maxMirrorPrimitives = 12;
-    bool exactWorldReflections = screenSpaceSpecular;
+    bool exactWorldReflections = screenSpaceSpecular && !graphMaterial;
     const bool collectPreviewRays = data.parameters.w > 0.5f || settings.shadowMethod == ShadowMethod::AnalyticRay;
     if (collectPreviewRays || exactWorldReflections) {
         for (const auto& actor : world.actors) {
@@ -2143,6 +2232,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     state.context->PSSetSamplers(0, 1, &sampler);
     ID3D11SamplerState* comparisonSampler = state.shadowSampler.Get();
     state.context->PSSetSamplers(1, 1, &comparisonSampler);
+    ID3D11SamplerState* materialSampler = state.materialSampler.Get();
+    state.context->PSSetSamplers(2, 1, &materialSampler);
     state.context->GSSetShader(nullptr, nullptr, 0);
     state.context->HSSetShader(nullptr, nullptr, 0);
     state.context->DSSetShader(nullptr, nullptr, 0);
@@ -2240,6 +2331,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     rasterProbeGi ? "DDGI with screen-space probe rays. Off-screen geometry is unavailable to probes." :
                     "Diffuse probe update is off.";
                 if (hardwareReflection) status.reason += " DXR reflections.";
+                if (graphMaterial && (worldProbeGi || screenSpaceSpecular))
+                    status.reason += " Screen hits use the material graph; voxel fallback uses fixed material parameters.";
                 if (primitiveReflections) status.reason += " Metals trace scene primitives in software.";
                 if (worldReflectionFallback) status.reason += " Metals use SSR with world voxel fallback.";
                 if (settings.hardwareRayTracing && !dxrAvailable &&
@@ -3305,6 +3398,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             state.hardwareRayTracing && state.hardwareRayTracing->supported();
         featureCapabilities.hardwarePipelineReady = state.hardwarePipelineReady;
         featureCapabilities.hardwareDepthCompatible = hardwareDepthCompatible;
+        featureCapabilities.hardwareMaterialGraph = graphMaterial != nullptr;
         featureCapabilities.hardwareFrameFailed = state.hardwareRuntimeFailed;
         featureCapabilities.rasterGiHardwareExecuted = state.giStatus.usesHardwareReflections || state.giStatus.usesHardwareProbeTrace;
         featureCapabilities.rasterGiHardwareReflectionsExecuted = state.giStatus.usesHardwareReflections;
@@ -3348,6 +3442,18 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
 }
 
 void SceneRenderer::setShaderRoot(std::filesystem::path root) { impl_->shaderRoot = std::filesystem::absolute(std::move(root)).lexically_normal(); }
+bool SceneRenderer::prepareMaterialGraph(const assets::MaterialGraph& graph, std::string& error) {
+    if (!assets::validateMaterialGraph(graph, error)) return false;
+    if (!impl_->rhiDevice) { error = "Initialize the renderer before compiling a material."; return false; }
+    if (const auto* program = impl_->findGraphProgram(graph)) error = program->error;
+    return error.empty();
+}
+
+void SceneRenderer::setMaterialTextureRoot(std::filesystem::path root) {
+    impl_->materialTextureRoot = root.empty() ? root : std::filesystem::absolute(root).lexically_normal();
+    impl_->materialImages.clear();
+    ++impl_->materialImageRevision;
+}
 void SceneRenderer::setMaterialShaderPath(std::filesystem::path path) {
     impl_->materialOverride = path.empty() ? std::filesystem::path{} : std::filesystem::absolute(std::move(path)).lexically_normal();
 }
@@ -3377,6 +3483,13 @@ bool SceneRenderer::applyShaderSource(const std::string& source, std::string& di
     candidate.materialSource = source;
     if (!readText(candidate.shaderRoot / "Private/Scene.hlsl", candidate.sceneSource, diagnostics) ||
         !candidate.createPipeline(diagnostics)) return false;
+    // A shared shader edit must also keep previously valid material programs usable.
+    for (const auto& [code, live] : impl_->graphPrograms) {
+        if (!live.error.empty()) continue;
+        auto program = candidate.buildGraphProgram(code);
+        if (!program.error.empty()) { diagnostics = program.error; return false; }
+        candidate.graphPrograms.emplace(code, std::move(program));
+    }
     // The DX12 pipeline is also a candidate. It publishes only after validation;
     // from this point the DX11 swaps below cannot fail, so both APIs advance once.
     std::string hardwareWarning;
@@ -3402,6 +3515,7 @@ bool SceneRenderer::applyShaderSource(const std::string& source, std::string& di
     impl_->probeDebugPS = std::move(candidate.probeDebugPS);
     impl_->pixelModules = std::move(candidate.pixelModules);
     impl_->graphicsPipelines = std::move(candidate.graphicsPipelines);
+    impl_->graphPrograms = std::move(candidate.graphPrograms);
     impl_->geometryVS = std::move(candidate.geometryVS);
     impl_->fullscreenVS = std::move(candidate.fullscreenVS);
     impl_->forwardPS = std::move(candidate.forwardPS);
@@ -3460,8 +3574,11 @@ std::string SceneRenderer::rayTracingStatus(const scene::World& world, const ass
         const auto* mesh = assets.findMesh(actor.mesh.meshId);
         if (!mesh) continue;
         bool hasMaterial = false;
-        for (std::size_t slot = 0; slot < mesh->materialSlotCount(); ++slot)
-            hasMaterial |= assets.findMaterial(actor.mesh.materialForSlot(*mesh, slot)) != nullptr;
+        for (std::size_t slot = 0; slot < mesh->materialSlotCount(); ++slot) {
+            const auto* material = assets.findMaterial(actor.mesh.materialForSlot(*mesh, slot));
+            if (material && hasGraphOutput(*material)) return "Ray effects unavailable: a material graph requires raster shading.";
+            hasMaterial |= material != nullptr;
+        }
         if (!hasMaterial) continue;
         ++actors;
         const bool builtin = meshAttributes::analytic(*mesh);
@@ -3578,6 +3695,26 @@ rae::GarbageCollectionMemoryStats SceneRenderer::collectGarbage(double maxIdleSe
     const auto expired = [&](const auto& lastUsed) {
         return std::chrono::duration<double>(now - lastUsed).count() >= maxIdleSeconds;
     };
+
+    result.objectsReleased += std::erase_if(state.graphPrograms,
+        [&](const auto& item) { return expired(item.second.lastUsed); });
+    for (auto it = state.materialImages.begin(); it != state.materialImages.end();) {
+        if (it->second.lastUsedEpoch != state.usageEpoch && expired(it->second.lastUsed)) {
+            if (it->second.texture && it->second.texture != state.missingMaterialImage) {
+                const auto& desc = it->second.texture->description();
+                result.gpuBytesReleasedEstimate += std::uint64_t(desc.width) * desc.height * 4;
+            }
+            it = state.materialImages.erase(it);
+            ++result.objectsReleased;
+        } else ++it;
+    }
+    for (auto it = state.graphBindings.begin(); it != state.graphBindings.end();) {
+        if (it->second.lastUsedEpoch != state.usageEpoch && expired(it->second.lastUsed)) {
+            it = state.graphBindings.erase(it);
+            ++result.objectsReleased;
+            result.gpuBytesReleasedEstimate += sizeof(MaterialGraphConstants);
+        } else ++it;
+    }
     if (state.native12) {
         state.native12->waitIdle();
         for (auto it = state.meshes.begin(); it != state.meshes.end();) {
@@ -3646,9 +3783,11 @@ void SceneRenderer::shutdown() {
     if (impl_) {
         const auto root = impl_->shaderRoot;
         const auto material = impl_->materialOverride;
+        const auto textureRoot = impl_->materialTextureRoot;
         *impl_ = Impl{};
         impl_->shaderRoot = root;
         impl_->materialOverride = material;
+        impl_->materialTextureRoot = textureRoot;
     }
 }
 

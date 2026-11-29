@@ -57,6 +57,7 @@ struct AnnotationScope {
 };
 DXGI_FORMAT colorFormat(Format format) {
     switch (format) {
+    case Format::RGBA8Srgb: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     case Format::RGBA8Unorm: return DXGI_FORMAT_R8G8B8A8_UNORM;
     case Format::RGBA16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case Format::Depth32Float: return DXGI_FORMAT_D32_FLOAT;
@@ -178,10 +179,10 @@ public:
         return result;
     }
     TextureHandle uploadRgba8(std::uint32_t width, std::uint32_t height,
-        std::span<const std::byte> bytes, std::string_view name) override {
+        std::span<const std::byte> bytes, std::string_view name, bool srgb) override {
         require(width && height && static_cast<std::uint64_t>(width) * height * 4 == bytes.size(),
             "RGBA8 upload byte count must match texture dimensions.");
-        auto texture = createTexture({width, height, 1, Format::RGBA8Unorm, true, std::string(name)});
+        auto texture = createTexture({width, height, 1, srgb ? Format::RGBA8Srgb : Format::RGBA8Unorm, true, std::string(name)});
         context_->UpdateSubresource(owned<D3D11Texture>(texture, identity_).object.Get(), 0, nullptr,
             bytes.data(), width * 4, 0);
         return texture;
@@ -371,8 +372,29 @@ public:
         annotationOpen_ = std::exchange(event.active, false);
         ++statistics_.renderPasses;
     }
+    void bindMaterialTextures(const MaterialTextures& textures) override {
+        require(activePass_, "Material textures require an active render pass.");
+        std::array<ID3D11ShaderResourceView*, std::tuple_size_v<MaterialTextures>> views{};
+        for (unsigned slot = 0; slot < textures.size(); ++slot) {
+            if (!textures[slot]) continue;
+            const auto& texture = owned<D3D11Texture>(textures[slot], identity_);
+            require(texture.sampled && texture.desc.arrayLayers == 1 && texture.desc.format != Format::Depth32Float,
+                "Material input requires a sampled color texture.");
+            for (const auto& attachment : pass_.colors)
+                require(cast<D3D11Texture>(attachment.texture).object != texture.object,
+                    "A material cannot sample the current color attachment.");
+            views[slot] = texture.sampled.Get();
+        }
+        context_->PSSetShaderResources(firstMaterialTextureSlot, static_cast<UINT>(views.size()), views.data());
+        materialTexturesBound_ = true;
+    }
     void endRenderPass() override {
         if (!activePass_) return;
+        if (materialTexturesBound_) {
+            std::array<ID3D11ShaderResourceView*, std::tuple_size_v<MaterialTextures>> empty{};
+            context_->PSSetShaderResources(firstMaterialTextureSlot, static_cast<UINT>(empty.size()), empty.data());
+            materialTexturesBound_ = false;
+        }
         for (const auto& read : pass_.reads) {
             ComPtr<ID3D11ShaderResourceView> current;
             context_->PSGetShaderResources(read.slot, 1, &current);
@@ -515,6 +537,7 @@ public:
         result->desc.name = std::move(name);
         switch (native.Format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM: result->desc.format = Format::RGBA8Unorm; break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: result->desc.format = Format::RGBA8Srgb; break;
         case DXGI_FORMAT_R16G16B16A16_FLOAT: result->desc.format = Format::RGBA16Float; break;
         case DXGI_FORMAT_R32_TYPELESS:
         case DXGI_FORMAT_D32_FLOAT: result->desc.format = Format::Depth32Float; break;
@@ -610,7 +633,7 @@ private:
     Identity identity_ = std::make_shared<DeviceIdentity>();
     Statistics statistics_;
     RenderPassDesc pass_;
-    bool activePass_ = false;
+    bool activePass_ = false, materialTexturesBound_ = false;
     GraphicsPipelineHandle pipeline_;
     std::array<VertexBufferBinding, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices_{};
     BufferHandle indices_;

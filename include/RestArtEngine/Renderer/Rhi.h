@@ -13,7 +13,7 @@
 namespace rae::renderer::rhi {
 
 enum class BufferUsage { Vertex, Index, Constant };
-enum class Format { RGBA8Unorm, RGBA16Float, Depth32Float };
+enum class Format { RGBA8Unorm, RGBA16Float, Depth32Float, RGBA8Srgb };
 enum class ShaderStage { Vertex, Pixel };
 enum class CompareOperation { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
 enum class CullMode { None, Front, Back };
@@ -49,6 +49,8 @@ public:
 };
 using BufferHandle = std::shared_ptr<Buffer>;
 using TextureHandle = std::shared_ptr<Texture>;
+inline constexpr std::uint32_t firstMaterialTextureSlot = 24;
+using MaterialTextures = std::array<TextureHandle, 4>;
 using ShaderHandle = std::shared_ptr<Shader>;
 
 struct VertexAttribute {
@@ -121,6 +123,8 @@ public:
     // Attachments and sampled reads are executable declarations: validate,
     // resolve read/write hazards, bind and clear. DontCare allows discard or
     // retention; it never promises contents are initialized or preserved.
+    // Per-draw immutable material inputs; null entries unbind their slots.
+    virtual void bindMaterialTextures(const MaterialTextures&) = 0;
     virtual void beginRenderPass(const RenderPassDesc&) = 0;
     // Idempotent. Releases pass resources and draw bindings; each subsequent
     // pass must explicitly bind its own pipeline and vertex/index streams.
@@ -142,7 +146,7 @@ public:
     [[nodiscard]] virtual BufferHandle createBuffer(const BufferDesc&, std::span<const std::byte> initial = {}) = 0;
     [[nodiscard]] virtual TextureHandle createTexture(const TextureDesc&) = 0;
     [[nodiscard]] virtual TextureHandle uploadRgba8(std::uint32_t width, std::uint32_t height,
-        std::span<const std::byte> bytes, std::string_view name = {}) = 0;
+        std::span<const std::byte> bytes, std::string_view name = {}, bool srgb = false) = 0;
     [[nodiscard]] virtual ShaderHandle createShader(ShaderStage, std::span<const std::byte>, std::string_view name = {}) = 0;
     [[nodiscard]] virtual GraphicsPipelineHandle createGraphicsPipeline(const GraphicsPipelineDesc&) = 0;
     [[nodiscard]] virtual CommandContext& commands() noexcept = 0;

@@ -20,7 +20,7 @@ public:
         enabled_ = enabled;
         bytes_ = uploadBytes_ = 0;
         uploads_.clear(); constants_ = {};
-        pass_ = {}; pipeline_.reset(); vertices_ = {}; index_.reset();
+        pass_ = {}; materialTextures_ = {}; pipeline_.reset(); vertices_ = {}; index_.reset();
         viewport_ = {}; indexOffset_ = 0; lastDraw_ = {}; haveDraw_ = false;
     }
     void writeBuffer(const rhi::BufferHandle& buffer, std::span<const std::byte> bytes) override {
@@ -50,13 +50,17 @@ public:
         if (enabled_) for (std::size_t index = 0; index < buffers.size() && first + index < 16; ++index)
             constants_[stage == rhi::ShaderStage::Vertex ? 0 : 1][first + index] = buffers[index];
     }
+    void bindMaterialTextures(const rhi::MaterialTextures& textures) override {
+        target_.bindMaterialTextures(textures);
+        if (enabled_) materialTextures_ = textures;
+    }
     void beginRenderPass(const rhi::RenderPassDesc& pass) override {
         target_.beginRenderPass(pass);
         if (enabled_) { pass_ = pass; lastDraw_ = {}; haveDraw_ = false; }
     }
     void endRenderPass() override {
         target_.endRenderPass();
-        pass_ = {}; pipeline_.reset(); vertices_ = {}; index_.reset();
+        pass_ = {}; materialTextures_ = {}; pipeline_.reset(); vertices_ = {}; index_.reset();
         lastDraw_ = {}; haveDraw_ = false;
         // Backends preserve constant slots across passes. Weak observer slots
         // preserve logical state without extending any buffer's lifetime.
@@ -152,6 +156,7 @@ private:
             binding.kind = std::move(kind); binding.slot = slot; binding.name = description.name;
             binding.width = description.width; binding.height = description.height; binding.layer = layer;
             binding.format = description.format == rhi::Format::RGBA8Unorm ? "RGBA8_UNORM"
+                : description.format == rhi::Format::RGBA8Srgb ? "RGBA8_SRGB"
                 : description.format == rhi::Format::RGBA16Float ? "RGBA16F" : "D32_FLOAT";
             binding.bytes = std::uint64_t(description.width) * description.height * description.arrayLayers *
                 (description.format == rhi::Format::RGBA16Float ? 8 : 4);
@@ -161,6 +166,8 @@ private:
             texture(pass_.colors[index].texture, "Color attachment", index, 0);
         if (pass_.depth) texture(pass_.depth->texture, "Depth attachment", 0, pass_.depth->layer);
         for (const auto& read : pass_.reads) texture(read.texture, "Sampled texture", read.slot, 0);
+        for (unsigned slot = 0; slot < materialTextures_.size(); ++slot)
+            texture(materialTextures_[slot], "Sampled texture", rhi::firstMaterialTextureSlot + slot, 0);
         const auto buffer = [&](const rhi::BufferHandle& handle, const char* kind,
             std::uint32_t slot, std::uint32_t stride, std::uint32_t offset) {
             if (!handle) return;
@@ -207,6 +214,7 @@ private:
     std::uint32_t indexOffset_ = 0;
     std::size_t bytes_ = 0, uploadBytes_ = 0;
     rhi::RenderPassDesc pass_;
+    rhi::MaterialTextures materialTextures_{};
     rhi::GraphicsPipelineHandle pipeline_;
     rhi::Viewport viewport_{};
     std::array<rhi::VertexBufferBinding, 32> vertices_{};

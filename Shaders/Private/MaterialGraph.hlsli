@@ -1,0 +1,82 @@
+#ifndef RAE_MATERIAL_GRAPH_HLSLI
+#define RAE_MATERIAL_GRAPH_HLSLI
+// Shared with assets::MaterialOp and MaterialGraphConstants. Register zero
+// represents a disconnected input; valid node results occupy slots 1..16.
+cbuffer MaterialGraphConstants : register(b11)
+{
+    uint4 graphProgram; // instruction count, base color, roughness, metallic
+    uint4 graphInstructions[16]; // opcode, a, b, c
+    float4 graphValues[16]; // constants, or UV set and texture binding
+};
+Texture2D<float4> graphTexture0 : register(t24);
+Texture2D<float4> graphTexture1 : register(t25);
+Texture2D<float4> graphTexture2 : register(t26);
+Texture2D<float4> graphTexture3 : register(t27);
+SamplerState graphSampler : register(s2);
+
+#ifndef RAE_GRAPH_CUSTOM_DEFINED
+float4 EvaluateGraphCustom(uint i, float4 a, float4 b, float4 c) { return a; }
+#endif
+
+float2 GraphUv(uint channel, GeometryOutput input)
+{
+    if (channel == 1) return input.uv01.zw;
+    if (channel == 2) return input.uv23.xy;
+    if (channel == 3) return input.uv23.zw;
+    // Built-in geometry predates explicit UV streams. Project in object
+    // space so preview rotation, instancing and camera motion never slide UVs.
+    const float3 p = input.localPosition;
+    if (objectParameters.z == 2) {
+        const float3 n = normalize(p);
+        return float2(atan2(n.z, n.x) / (2 * PI) + 0.5, acos(clamp(n.y, -1, 1)) / PI);
+    }
+    if (objectParameters.z == 3) return p.xz / 24.0 + 0.5;
+    if (objectParameters.z == 4) {
+        const float3 axis = abs(p);
+        const float2 uv = axis.x >= max(axis.y, axis.z) ? p.zy : (axis.y >= axis.z ? p.xz : p.xy);
+        return uv * 0.5 + 0.5;
+    }
+    return input.uv01.xy;
+}
+
+float4 GraphSample(uint slot, float2 uv)
+{
+    // The current texture uploader supplies one mip. Explicit LOD keeps
+    // sampling defined in the per-material instruction loop.
+    if (slot == 0) return graphTexture0.SampleLevel(graphSampler, uv, 0);
+    if (slot == 1) return graphTexture1.SampleLevel(graphSampler, uv, 0);
+    if (slot == 2) return graphTexture2.SampleLevel(graphSampler, uv, 0);
+    if (slot == 3) return graphTexture3.SampleLevel(graphSampler, uv, 0);
+    return 1;
+}
+
+void ApplyRasterMaterialGraph(GeometryOutput input, inout Surface surface)
+{
+    if (objectParameters.z == 0) return;
+    float4 values[17];
+    values[0] = 0;
+    [loop] for (uint i = 0; i < graphProgram.x; ++i) {
+        const uint4 op = graphInstructions[i];
+        const float4 param = graphValues[i];
+        const float4 a = values[op.y];
+        float4 result;
+        switch (op.x) {
+            case 0: result = param.xxxx; break;
+            case 1: result = param; break;
+            case 2: result = float4(GraphUv((uint)param.x, input), 0, 1); break;
+            case 3: result = GraphSample((uint)param.y, op.y ? a.xy : GraphUv((uint)param.x, input)); break;
+            case 4: result = a + values[op.z]; break;
+            case 5: result = a * values[op.z]; break;
+            case 6: result = lerp(a, values[op.z], values[op.w].x); break;
+            case 7: result = saturate(a); break;
+            case 8: result = a[(uint)param.x].xxxx; break;
+            case 9: result = EvaluateGraphCustom(i, a, values[op.z], values[op.w]); break;
+            default: result = 0; break;
+        }
+        values[i + 1] = result;
+    }
+    if (graphProgram.y) surface.albedo = max(0, values[graphProgram.y].rgb);
+    if (graphProgram.z) surface.roughness = clamp(values[graphProgram.z].x, 0.045, 1);
+    if (graphProgram.w) surface.metallic = saturate(values[graphProgram.w].x);
+}
+#endif

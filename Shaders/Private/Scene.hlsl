@@ -147,6 +147,7 @@ struct GeometryOutput
     float3 worldNormal : TEXCOORD1;
     float4 uv01 : TEXCOORD2;
     float4 uv23 : TEXCOORD3;
+    float3 localPosition : TEXCOORD4;
 };
 
 struct FullscreenOutput
@@ -171,6 +172,7 @@ struct Surface
 GeometryOutput VSMain(VertexInput input)
 {
     GeometryOutput output;
+    output.localPosition = input.position;
     output.worldPosition = mul(float4(input.position, 1.0), worldMatrix).xyz;
     output.position = mul(float4(output.worldPosition, 1.0), viewProjection);
     output.worldNormal = normalize(mul(float4(input.normal, 0.0), normalMatrix).xyz);
@@ -808,11 +810,18 @@ float3 SurfaceNormal(float3 normal, bool frontFace)
     return (IsTwoSided(objectParameters) || IsFrontCulled(objectParameters)) && !frontFace ? -normal : normal;
 }
 
+#if !defined(RAE_HARDWARE_RAYTRACING)
+#include "MaterialGraph.hlsli"
+#endif
+
 float4 PSForward(GeometryOutput input, bool frontFace : SV_IsFrontFace) : SV_TARGET
 {
     float3 normal = SurfaceNormal(input.worldNormal, frontFace);
     Surface material = MaterialAtUv(input.worldPosition, normal, objectColor, objectParameters,
         input.uv01, input.uv23, (uint)objectColor.w);
+#if !defined(RAE_HARDWARE_RAYTRACING)
+    ApplyRasterMaterialGraph(input, material);
+#endif
     return OutputSurface(input.worldPosition, normal, material,
         input.position.xy / max(viewportDebug.xy, 1.0), false);
 }
@@ -833,6 +842,9 @@ GBufferOutput PSGBuffer(GeometryOutput input, bool frontFace : SV_IsFrontFace)
     float3 normal = SurfaceNormal(input.worldNormal, frontFace);
     Surface material = MaterialAtUv(input.worldPosition, normal, objectColor, objectParameters,
         input.uv01, input.uv23, (uint)objectColor.w);
+#if !defined(RAE_HARDWARE_RAYTRACING)
+    ApplyRasterMaterialGraph(input, material);
+#endif
     output.albedo = float4(material.albedo, material.roughness);
     output.normal = float4(normal, material.metallic);
     output.position = float4(input.worldPosition, 1.0);

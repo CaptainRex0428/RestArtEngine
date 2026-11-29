@@ -41,6 +41,7 @@ struct ForwardingContext final : rhi::CommandContext {
     void endRenderPass() override { accept("end"); }
     void setViewport(const rhi::Viewport&) override { accept("viewport"); }
     void bindGraphicsPipeline(const rhi::GraphicsPipelineHandle&) override { accept("pipeline"); }
+    void bindMaterialTextures(const rhi::MaterialTextures&) override { accept("materialTextures"); }
     void bindVertexBuffers(std::uint32_t, std::span<const rhi::VertexBufferBinding>) override { accept("vertices"); }
     void bindIndexBuffer(const rhi::BufferHandle&, std::uint32_t) override { accept("index"); }
     void drawIndexed(std::uint32_t, std::uint32_t, std::int32_t) override { accept("indexed"); }

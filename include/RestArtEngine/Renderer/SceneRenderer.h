@@ -24,7 +24,7 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 
 namespace rae::scene { class World; }
-namespace rae::assets { class AssetLibrary; struct MaterialAsset; }
+namespace rae::assets { class AssetLibrary; struct MaterialAsset; struct MaterialGraph; }
 
 namespace rae::renderer {
 
@@ -209,6 +209,10 @@ public:
     bool clear(const float color[4], std::string& error);
     void setShaderRoot(std::filesystem::path root);
     // Engine pipeline source and project material source have separate ownership.
+    // Project Content mount for UTF-8 relative material texture paths.
+    void setMaterialTextureRoot(std::filesystem::path projectContentRoot);
+    // Validate and prepare both raster programs before publishing an edited graph.
+    bool prepareMaterialGraph(const assets::MaterialGraph& graph, std::string& error);
     void setMaterialShaderPath(std::filesystem::path path);
     std::filesystem::path materialShaderPath() const;
     bool applyShaderSource(const std::string& materialSource, std::string& diagnostics);

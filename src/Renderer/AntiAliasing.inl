@@ -50,7 +50,7 @@ std::uint64_t antiAliasingSceneKey(const SceneSettings& settings, const scene::W
         for (std::size_t i=0;i<size;++i) { hash ^= data[i]; hash *= 1099511628211ull; }
     };
     const auto value = [&](const auto& item) { bytes(&item,sizeof(item)); };
-    value(revision); value(settings.viewId); value(settings.path); value(settings.shadowMethod);
+    value(materialImageRevision); value(revision); value(settings.viewId); value(settings.path); value(settings.shadowMethod);
     value(settings.rayTracing); value(settings.frustumCulling);
     if (!linearGi) {
         value(settings.exposure); value(settings.debugView);
@@ -62,6 +62,7 @@ std::uint64_t antiAliasingSceneKey(const SceneSettings& settings, const scene::W
     value(lighting); value(camera.projection);
     const auto& dof = camera.lens.depthOfField;
     value(dof.enabled); value(dof.focusDistance); value(dof.fStop); value(dof.sensorHeightMm);
+    std::unordered_set<assets::AssetId> hashedGraphs;
     for (const auto& actor : world.actors) {
         value(actor.id); value(actor.visible);
         if (!linearGi || settings.globalIllumination.method != GlobalIlluminationMethod::ScreenSpace)
@@ -80,6 +81,16 @@ std::uint64_t antiAliasingSceneKey(const SceneSettings& settings, const scene::W
             value(material->id); value(material->baseColor); value(material->roughness); value(material->metallic);
             value(material->grid); value(material->twoSided); value(material->cullFront);
             value(material->depthTest); value(material->depthWrite);
+            if (hasGraphOutput(*material) && hashedGraphs.insert(material->id).second) {
+                const auto& graph = material->graph;
+                value(graph.baseColor); value(graph.roughness); value(graph.metallic);
+                for (const auto& node : graph.nodes) {
+                    value(node.op); value(node.a); value(node.b); value(node.c); value(node.value);
+                    value(node.uvSet); value(node.channel); value(node.srgb);
+                    bytes(node.texture.data(), node.texture.size());
+                    if (node.op == assets::MaterialOp::CustomHlsl) bytes(node.code.data(), node.code.size());
+                }
+            }
         }
     }
     return hash;

@@ -20,7 +20,8 @@ namespace rae::renderer::d3d12 {
 namespace {
 using Microsoft::WRL::ComPtr;
 using namespace rhi;
-constexpr UINT sampledSlots = 24, constantSlots = 11, vertexSlots = 32;
+constexpr UINT sampledSlots = firstMaterialTextureSlot, constantSlots = 12, vertexSlots = 32;
+constexpr UINT materialSlots = std::tuple_size_v<MaterialTextures>;
 
 bool initializeDebugRuntime(bool requested) {
     // Debug-layer selection is process-wide. Re-enabling it after another
@@ -64,6 +65,7 @@ void nameObject(ID3D12Object* object, std::string_view name) {
 }
 DXGI_FORMAT format(Format value) {
     switch (value) {
+    case Format::RGBA8Srgb: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     case Format::RGBA8Unorm: return DXGI_FORMAT_R8G8B8A8_UNORM;
     case Format::RGBA16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case Format::Depth32Float: return DXGI_FORMAT_D32_FLOAT;
@@ -213,6 +215,7 @@ public:
     GraphicsPipelineHandle createGraphicsPipeline(const GraphicsPipelineDesc&) override;
     void writeBuffer(const BufferHandle&, std::span<const std::byte>) override;
     void bindConstantBuffers(ShaderStage, std::uint32_t, std::span<const BufferHandle>) override;
+    void bindMaterialTextures(const MaterialTextures&) override;
     void beginRenderPass(const RenderPassDesc&) override;
     void endRenderPass() override;
     void setViewport(const Viewport&) override;
@@ -240,7 +243,7 @@ public:
     ID3D12DescriptorHeap* srvHeap() const noexcept override { return sampledPool_->heap.Get(); }
     std::pair<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE> allocateUiDescriptor() override;
     void freeUiDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE) override;
-    TextureHandle uploadRgba8(std::uint32_t, std::uint32_t, std::span<const std::byte>, std::string_view) override;
+    TextureHandle uploadRgba8(std::uint32_t, std::uint32_t, std::span<const std::byte>, std::string_view, bool) override;
     std::uint64_t uiTextureId(const TextureHandle&) override;
     void copyTextureRegion(const TextureHandle&, const TextureHandle&, std::uint32_t, std::uint32_t,
         std::uint32_t, std::uint32_t, std::uint32_t) override;
@@ -301,7 +304,8 @@ private:
     std::uint32_t width_ = 0, height_ = 0;
     std::string adapterName_;
     std::shared_ptr<DescriptorPool> sampledPool_, sourcePool_, colorPool_, depthPool_;
-    std::shared_ptr<DescriptorRange> nullSampled_, passTable_;
+    std::shared_ptr<DescriptorRange> nullSampled_, nullMaterial_, passTable_;
+    MaterialTextures materialTextures_{};
     std::vector<std::shared_ptr<Texture12>> backbuffers_;
     std::unordered_map<std::uint64_t, std::weak_ptr<Texture12>> uiTexturesById_;
     std::vector<std::shared_ptr<void>> pendingObjects_;
@@ -395,6 +399,8 @@ Device12::Device12(bool validation) {
         }
         device_->CreateShaderResourceView(nullptr, &view, nullSampled_->cpu(slot));
     }
+    nullMaterial_ = std::make_shared<DescriptorRange>(sampledPool_, 1);
+    device_->CopyDescriptorsSimple(1, nullMaterial_->cpu(), nullSampled_->cpu(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     // Last construction step: no raw event handle can leak on earlier failures.
     fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     require(fenceEvent_ != nullptr, "Cannot create completion event.");
@@ -405,7 +411,7 @@ Device12::~Device12() {
     if (fenceEvent_) CloseHandle(fenceEvent_);
 }
 void Device12::createRootSignature() {
-    std::array<D3D12_ROOT_PARAMETER, constantSlots + 1> parameters{};
+    std::array<D3D12_ROOT_PARAMETER, constantSlots + 1 + materialSlots> parameters{};
     for (UINT slot = 0; slot < constantSlots; ++slot) {
         parameters[slot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[slot].Descriptor.ShaderRegister = slot;
@@ -418,7 +424,17 @@ void Device12::createRootSignature() {
     parameters[constantSlots].DescriptorTable.NumDescriptorRanges = 1;
     parameters[constantSlots].DescriptorTable.pDescriptorRanges = &range;
     parameters[constantSlots].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    std::array<D3D12_STATIC_SAMPLER_DESC, 2> samplers{};
+    std::array<D3D12_DESCRIPTOR_RANGE, materialSlots> materialRanges{};
+    for (UINT i = 0; i < materialSlots; ++i) {
+        materialRanges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        materialRanges[i].NumDescriptors = 1;
+        materialRanges[i].BaseShaderRegister = firstMaterialTextureSlot + i;
+        auto& parameter = parameters[constantSlots + 1 + i];
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameter.DescriptorTable = {1, &materialRanges[i]};
+        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    std::array<D3D12_STATIC_SAMPLER_DESC, 3> samplers{};
     for (UINT slot = 0; slot < samplers.size(); ++slot) {
         auto& sampler = samplers[slot];
         sampler.Filter = slot ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -430,6 +446,10 @@ void Device12::createRootSignature() {
         sampler.ShaderRegister = slot;
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
+    samplers[2].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samplers[2].AddressU = samplers[2].AddressV = samplers[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samplers[2].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    samplers[2].MaxLOD = D3D12_FLOAT32_MAX;
     D3D12_ROOT_SIGNATURE_DESC description{};
     description.NumParameters = static_cast<UINT>(parameters.size()); description.pParameters = parameters.data();
     description.NumStaticSamplers = static_cast<UINT>(samplers.size()); description.pStaticSamplers = samplers.data();
@@ -779,6 +799,20 @@ void Device12::bindAttachments() {
     if (pass_.depth) depth = owned<Texture12>(pass_.depth->texture, identity_).depths->cpu(pass_.depth->layer);
     list_->OMSetRenderTargets(static_cast<UINT>(pass_.colors.size()), colors.data(), FALSE, pass_.depth ? &depth : nullptr);
 }
+void Device12::bindMaterialTextures(const MaterialTextures& textures) {
+    require(activePass_, "Material textures require an active render pass.");
+    for (const auto& handle : textures) {
+        if (!handle) continue;
+        auto& texture = owned<Texture12>(handle, identity_);
+        require(texture.sampled && texture.desc.arrayLayers == 1 && texture.desc.format != Format::Depth32Float,
+            "Material input requires a sampled color texture.");
+        for (const auto& attachment : pass_.colors)
+            require(owned<Texture12>(attachment.texture, identity_).allocation != texture.allocation,
+                "A material cannot sample the current color attachment.");
+        transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    materialTextures_ = textures;
+}
 void Device12::endRenderPass() {
     if (!activePass_) return;
     if (open_) {
@@ -787,7 +821,7 @@ void Device12::endRenderPass() {
         const std::array<D3D12_VERTEX_BUFFER_VIEW, vertexSlots> empty{};
         list_->IASetVertexBuffers(0, vertexSlots, empty.data());
     }
-    activePass_ = false; pass_ = {}; passTable_.reset(); pipeline_.reset();
+    activePass_ = false; pass_ = {}; materialTextures_ = {}; passTable_.reset(); pipeline_.reset();
     vertices_ = {}; index_.reset(); indexOffset_ = 0;
 }
 void Device12::setViewport(const Viewport& viewport) {
@@ -876,6 +910,14 @@ void Device12::bindDrawState() {
     list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D12DescriptorHeap* heaps[] = {sampledPool_->heap.Get()}; list_->SetDescriptorHeaps(1, heaps);
     list_->SetGraphicsRootDescriptorTable(constantSlots, passTable_->gpu());
+    for (UINT i = 0; i < materialSlots; ++i) {
+        auto descriptor = nullMaterial_->gpu();
+        if (const auto& handle = materialTextures_[i]) {
+            descriptor = owned<Texture12>(handle, identity_).sampled->gpu();
+            retain(handle);
+        }
+        list_->SetGraphicsRootDescriptorTable(constantSlots + 1 + i, descriptor);
+    }
     for (UINT slot = 0; slot < constantSlots; ++slot) {
         const auto& vertex = constants_[0][slot]; const auto& pixel = constants_[1][slot];
         require(!vertex || !pixel || vertex == pixel, "The scene root signature requires matching vertex/pixel constant buffers at shared slots.");
@@ -1161,9 +1203,9 @@ std::uint64_t Device12::uiTextureId(const TextureHandle& handle) {
     return id;
 }
 TextureHandle Device12::uploadRgba8(std::uint32_t width, std::uint32_t height,
-    std::span<const std::byte> bytes, std::string_view name) {
+    std::span<const std::byte> bytes, std::string_view name, bool srgb) {
     require(static_cast<UINT64>(width) * height * 4 == bytes.size(), "RGBA8 upload byte count does not match dimensions.");
-    auto handle = createTexture({width, height, 1, Format::RGBA8Unorm, true, std::string(name)});
+    auto handle = createTexture({width, height, 1, srgb ? Format::RGBA8Srgb : Format::RGBA8Unorm, true, std::string(name)});
     auto& texture = owned<Texture12>(handle, identity_);
     const auto desc = texture.allocation->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; UINT rows = 0; UINT64 rowSize = 0, total = 0;

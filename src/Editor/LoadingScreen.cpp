@@ -4,7 +4,7 @@
 #include <Windows.h>
 #include <d3d11.h>
 #include <objbase.h>
-#include <wincodec.h>
+#include "../Platform/Windows/WicImage.h"
 #include <wrl/client.h>
 
 #include <RestArtEngine/Editor/LoadingScreen.h>
@@ -28,75 +28,8 @@ namespace rae::editor {
 namespace {
 using Microsoft::WRL::ComPtr;
 
-std::string pathText(const std::filesystem::path& path) {
-    const auto utf8 = path.generic_u8string();
-    return {reinterpret_cast<const char*>(utf8.data()), utf8.size()};
-}
-
-struct DecodedImage {
-    std::uint32_t width = 0, height = 0;
-    std::vector<std::byte> pixels;
-};
-
-// WIC decoding is shared by the two uploads; it never creates a graphics device.
-bool decodeImage(const std::filesystem::path& image, DecodedImage& result, std::string& error) {
-    if (!std::filesystem::is_regular_file(image)) {
-        error = "Loading image not found: " + pathText(image);
-        return false;
-    }
-    const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
-        error = "Cannot initialize COM for the loading image decoder.";
-        return false;
-    }
-    struct ApartmentScope {
-        HRESULT status;
-        ~ApartmentScope() { if (SUCCEEDED(status)) ::CoUninitialize(); }
-    } apartment{com};
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
-        error = "Windows Imaging Component is unavailable.";
-        return false;
-    }
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromFilename(image.c_str(), nullptr, GENERIC_READ,
-        WICDecodeMetadataCacheOnDemand, &decoder))) {
-        error = "Cannot decode loading image: " + pathText(image);
-        return false;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) {
-        error = "Loading image has no decodable frame.";
-        return false;
-    }
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(factory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-            nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        error = "Cannot convert the loading image to RGBA.";
-        return false;
-    }
-    UINT width = 0, height = 0;
-    if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) {
-        error = "Loading image has invalid dimensions.";
-        return false;
-    }
-    if (width > std::numeric_limits<UINT>::max() / 4u ||
-        height > std::numeric_limits<UINT>::max() / (width * 4u)) {
-        error = "Loading image exceeds the decoder buffer limit.";
-        return false;
-    }
-    std::vector<std::byte> pixels(static_cast<std::size_t>(width) * height * 4u);
-    if (FAILED(converter->CopyPixels(nullptr, width * 4u, static_cast<UINT>(pixels.size()),
-        reinterpret_cast<BYTE*>(pixels.data())))) {
-        error = "Cannot read loading image pixels.";
-        return false;
-    }
-    result.width = width;
-    result.height = height;
-    result.pixels = std::move(pixels);
-    return true;
-}
+using platform::windows::DecodedImage;
+using platform::windows::decodeImage;
 
 bool uploadD3D11Image(ID3D11Device* device, const DecodedImage& image,
     ID3D11ShaderResourceView** result, std::string& error) {

@@ -118,6 +118,9 @@ RenderFeatureMatrix evaluateRenderFeatures(const FeatureRequests& requests,
         if (!capabilities.analyticRayTracingAvailable) {
             set(RenderFeature::AnalyticRayTracing, FeatureState::UnavailableInBuild,
                 "Analytic ray effects are not implemented by the active backend in this build; the request is retained.");
+        } else if (requests.rayTracing && capabilities.hardwareMaterialGraph && requests.shadowMethod != ShadowMethod::AnalyticRay) {
+            set(RenderFeature::AnalyticRayTracing, FeatureState::BlockedByDependency,
+                "A visible material graph requires raster shading.");
         } else {
             set(RenderFeature::AnalyticRayTracing, FeatureState::Active);
         }
@@ -149,6 +152,9 @@ RenderFeatureMatrix evaluateRenderFeatures(const FeatureRequests& requests,
         } else if (!capabilities.hardwarePipelineReady) {
             hardwareState = FeatureState::BlockedByDependency;
             hardwareReason = "The DXR compute pipeline is not ready for the active material source.";
+        } else if (capabilities.hardwareMaterialGraph) {
+            hardwareState = FeatureState::BlockedByDependency;
+            hardwareReason = "A visible material graph requires raster shading.";
         } else if (!capabilities.hardwareDepthCompatible) {
             hardwareState = FeatureState::BlockedByDependency;
             hardwareReason = "A visible material uses a raster-only depth state.";

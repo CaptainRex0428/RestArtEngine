@@ -221,6 +221,9 @@ void runGpuTests() {
         "A pipeline cannot contain a shader from another device.");
 
     commands.beginRenderPass(pass);
+    rejects([&] { commands.bindMaterialTextures({target}); }, "A material cannot sample the active attachment.");
+    rejects([&] { commands.bindMaterialTextures({foreignTarget}); }, "A material cannot sample a foreign texture.");
+    commands.bindMaterialTextures({});
     rejects([&] { commands.draw(3); }, "Draw without a bound pipeline must fail.");
     auto mismatchedDescription = pipelineDescription;
     mismatchedDescription.colorFormats = {rhi::Format::RGBA16Float};

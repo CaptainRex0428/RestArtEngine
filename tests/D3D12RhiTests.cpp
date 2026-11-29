@@ -175,8 +175,8 @@ void verifyIndependentConstants(backend::D3D12RhiDevice& device, backend::D3D12R
     const std::array wrongConstant{vertex};
     rejects([&] { commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 0, wrongConstant); }, "A vertex buffer cannot bind as a constant buffer.");
     const std::array<rhi::BufferHandle, 1> nullConstants{};
-    commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 10, nullConstants);
-    rejects([&] { commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 11, nullConstants); }, "A null buffer still needs an in-range root slot.");
+    commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 11, nullConstants);
+    rejects([&] { commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 12, nullConstants); }, "A null buffer still needs an in-range root slot.");
     const std::array invalidNullVertex{rhi::VertexBufferBinding{nullptr, 8, 0}};
     rejects([&] { commands.bindVertexBuffers(0, invalidNullVertex); }, "An unbound vertex stream must reject a nonzero stride.");
     rejects([&] { commands.bindIndexBuffer(nullptr, 4); }, "An unbound index stream must reject a nonzero offset.");
@@ -203,6 +203,9 @@ void verifyIndependentConstants(backend::D3D12RhiDevice& device, backend::D3D12R
     rejects([&] { commands.beginRenderPass(invalidPass); }, "A foreign sampled texture must fail before opening a pass.");
 
     commands.beginRenderPass(pass);
+    rejects([&] { commands.bindMaterialTextures({target}); }, "A material cannot sample the active attachment.");
+    rejects([&] { commands.bindMaterialTextures({foreignTarget}); }, "A material cannot sample a foreign texture.");
+    commands.bindMaterialTextures({});
     rejects([&] { commands.beginRenderPass(pass); }, "A nested pass must be rejected without ending its owner.");
     rejects([&] { commands.draw(3); }, "A new pass must reject draws without a pipeline.");
     auto mismatchedDescription = description; mismatchedDescription.colorFormats = {rhi::Format::RGBA16Float};
