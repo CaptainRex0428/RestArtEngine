@@ -252,12 +252,24 @@ foreach ($loadingCase in $loadingCases) {
                 throw 'The final scene preparation stage did not retain the original small loading surface.'
             }
             if ($loadingMaximumJump -gt 0.25) { throw "Loading still contains a large progress jump: $loadingMaximumJump" }
-            foreach ($loadingEntry in @('VSMain', 'VSFullscreen', 'PSForward', 'PSGBuffer', 'PSDeferred',
-                'PSBackground', 'PSOutlineMask', 'PSOutlineComposite', 'PSDepthOfField',
-                'PSFXAA', 'PSTAA', 'PSAntiAliasingPresent')) {
-                $loadingEntryPattern = '^' + [regex]::Escape($loadingEntry) + ' \((?:[1-9]|1[0-2])/12\)$'
-                if (@($loadingEvents | Where-Object { $_.detail -match $loadingEntryPattern }).Count -lt 2) {
-                    throw "Missing shader begin/completion feedback: $loadingEntry"
+            $shaderBegins = @($loadingEvents | Where-Object { $_.stage -match '^Compiling (geometry|fullscreen|scene) shader$' })
+            $shaderEnds = @($loadingEvents | Where-Object { $_.stage -match '^(Geometry|Fullscreen|Scene) shader ready$' })
+            if (!$shaderBegins.Count -or $shaderEnds.Count -ne $shaderBegins.Count) {
+                throw 'Shader compilation did not report matching start and completion events.'
+            }
+            $shaderEntries = foreach ($i in 0..($shaderBegins.Count - 1)) {
+                $begin = $shaderBegins[$i]
+                $end = $shaderEnds[$i]
+                if ($begin.detail -notmatch '^([A-Za-z0-9_]+) \((\d+)/(\d+)\)$' -or
+                    [int]$Matches[2] -ne ($i + 1) -or [int]$Matches[3] -ne $shaderBegins.Count -or
+                    $end.detail -ne $begin.detail -or [double]$end.progress -le [double]$begin.progress) {
+                    throw "Invalid shader progress at item $($i + 1): '$($begin.detail)' -> '$($end.detail)'."
+                }
+                $Matches[1]
+            }
+            if ($loadingHasBackendSelection) {
+                foreach ($entry in @('VSMain', 'PSAntiAliasingPresent', 'PSScreenSpaceGiSpecular', 'VSProbeDebug', 'PSProbeDebug')) {
+                    if ($shaderEntries -notcontains $entry) { throw "Missing shader progress for $entry." }
                 }
             }
             foreach ($loadingStage in @('Loading engine materials', 'Loading engine meshes', 'Loading project materials',
@@ -272,7 +284,7 @@ foreach ($loadingCase in $loadingCases) {
                 }
             }
             if ($loadingHasBackendSelection) {
-                if (@($loadingEvents | Where-Object { $_.detail -eq '227 graphics pipelines' }).Count -eq 0) {
+                if (@($loadingEvents | Where-Object { $_.stage -eq 'Raster pipelines ready' -and $_.detail -match '^[1-9]\d* graphics pipelines$' }).Count -eq 0) {
                     throw 'The graphics pipeline preparation did not report its completed work.'
                 }
             } else {

@@ -55,8 +55,8 @@ void bindRhiMesh(const GpuMesh& mesh) {
 
 void drawRhiFullscreen(unsigned shader, bool hasDepth) {
     diagnosticVS = "Private/Scene.hlsl::VSFullscreen";
-    static constexpr const char* entries[] = {"PSForward", "PSGBuffer", "PSDeferred", "PSBackground", "PSOutlineMask", "PSOutlineComposite", "PSDepthOfField", "Depth-only", "PSFXAA", "PSTAA", "PSAntiAliasingPresent", "PSProbeUpdate", "PSScreenSpaceGi", "PSScreenSpaceGiComposite", "PSProbeComposite", "PSProbeLinear", "PSScreenSpaceGiSpecular", "PSProbeRayTrace", "PSProbeSpatialFilter", "PSSsgiDiffuseFilter", "PSWorldProbeLighting"};
-    diagnosticPS = shader < std::size(entries) ? entries[shader] : "Unknown";
+    diagnosticPS = shader < pixelModules.size() && scenePixelEntries[shader] ?
+        scenePixelEntries[shader] : "Unknown";
     sceneCommands().bindGraphicsPipeline(graphicsPipeline(shader, 0, 16, true, hasDepth));
     sceneCommands().draw(3);
     recordDraw(0, 0, 0, 0, 3);

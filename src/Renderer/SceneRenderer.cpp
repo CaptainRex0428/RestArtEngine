@@ -568,7 +568,15 @@ struct SceneRenderer::Impl {
     std::unordered_map<std::uint64_t, XMMATRIX> previousActorMatrices;
     std::unordered_map<std::uint64_t, XMMATRIX> currentActorMatrices;
     // Index 7 remains the depth-only shadow pipeline without a pixel stage.
-    std::array<rhi::ShaderHandle, 21> pixelModules;
+    // Slot 7 belongs to the depth-only pipeline.
+    static constexpr const char* scenePixelEntries[] = {
+        "PSForward", "PSGBuffer", "PSDeferred", "PSBackground", "PSOutlineMask", "PSOutlineComposite",
+        "PSDepthOfField", nullptr, "PSFXAA", "PSTAA", "PSAntiAliasingPresent", "PSProbeUpdate",
+        "PSScreenSpaceGi", "PSScreenSpaceGiComposite", "PSProbeComposite", "PSProbeLinear",
+        "PSScreenSpaceGiSpecular", "PSProbeRayTrace", "PSProbeSpatialFilter", "PSSsgiDiffuseFilter",
+        "PSWorldProbeLighting"
+    };
+    std::array<rhi::ShaderHandle, std::size(scenePixelEntries)> pixelModules;
     rhi::TextureHandle worldProbeSurface, worldProbeRadiance;
     rhi::BufferHandle worldProbeVolumeBuffer;
     WorldVolumeConstants worldProbeVolume{};
@@ -751,78 +759,57 @@ struct SceneRenderer::Impl {
 
     bool createPipeline(std::string& error, const LoadProgress& progress = {}) {
         try {
-        ComPtr<ID3DBlob> shader;
-        progress.report(0.0f, "Compiling geometry shader", "VSMain (1/12)");
-        if (!compile(shaderRoot, materialPath(), sceneSource, materialSource, "VSMain", "vs_5_0", shader, error)) return false;
-        geometryModule = rhiDevice->createShader(rhi::ShaderStage::Vertex,
-            gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), "Scene geometry VS");
-        if (device) geometryVS = d3d11::nativeVertexShader(geometryModule);
-        const D3D11_INPUT_ELEMENT_DESC layout[] = {
-            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        using Stage = rhi::ShaderStage;
+        struct ShaderJob {
+            const char* entry;
+            Stage stage;
+            rhi::ShaderHandle& module;
+            const char* label;
         };
-        if (device && failed(device->CreateInputLayout(layout, static_cast<UINT>(std::size(layout)), shader->GetBufferPointer(), shader->GetBufferSize(), &inputLayout), "Create input layout", error)) return false;
-        progress.report(0.07f, "Geometry shader ready", "VSMain (1/12)");
-        shader.Reset();
-        progress.report(0.07f, "Compiling fullscreen shader", "VSFullscreen (2/12)");
-        if (!compile(shaderRoot, materialPath(), sceneSource, materialSource, "VSFullscreen", "vs_5_0", shader, error)) return false;
-        fullscreenModule = rhiDevice->createShader(rhi::ShaderStage::Vertex,
-            gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), "Scene fullscreen VS");
-        if (device) fullscreenVS = d3d11::nativeVertexShader(fullscreenModule);
-        progress.report(0.14f, "Fullscreen shader ready", "VSFullscreen (2/12)");
-        unsigned moduleIndex = 0;
-        unsigned compiledPixels = 0;
-        const auto pixelShader = [&](const char* entry, ComPtr<ID3D11PixelShader>& result) {
-            shader.Reset();
-            const auto detail = std::string(entry) + " (" + std::to_string(compiledPixels + 3) + "/12)";
-            progress.report(0.14f + 0.056f * static_cast<float>(compiledPixels), "Compiling scene shader", detail);
-            if (!compile(shaderRoot, materialPath(), sceneSource, materialSource, entry, "ps_5_0", shader, error)) return false;
-            auto module = rhiDevice->createShader(rhi::ShaderStage::Pixel,
-                gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), entry);
-            if (device) result = d3d11::nativePixelShader(module);
-            pixelModules[moduleIndex++] = std::move(module);
-            ++compiledPixels;
-            progress.report(0.14f + 0.056f * static_cast<float>(compiledPixels), "Scene shader ready", detail);
-            return true;
+        std::vector<ShaderJob> jobs{
+            {"VSMain", Stage::Vertex, geometryModule, "Scene geometry VS"},
+            {"VSFullscreen", Stage::Vertex, fullscreenModule, "Scene fullscreen VS"}
         };
-        if (!pixelShader("PSForward", forwardPS) || !pixelShader("PSGBuffer", gbufferPS) ||
-            !pixelShader("PSDeferred", deferredPS) || !pixelShader("PSBackground", backgroundPS) ||
-            !pixelShader("PSOutlineMask", outlineMaskPS) || !pixelShader("PSOutlineComposite", outlineCompositePS) ||
-            !pixelShader("PSDepthOfField", dofPS))
-            return false;
-        // Index 7 is reserved for the depth-only shadow PSO.
-        ++moduleIndex;
-        ComPtr<ID3D11PixelShader> aaPixel;
-        if (!pixelShader("PSFXAA",aaPixel) || !pixelShader("PSTAA",aaPixel) ||
-            !pixelShader("PSAntiAliasingPresent",aaPixel)) return false;
-        ComPtr<ID3D11PixelShader> probeUpdatePS;
-        if (!pixelShader("PSProbeUpdate", probeUpdatePS)) return false;
-        ComPtr<ID3D11PixelShader> ssgiTracePS, ssgiCompositePS;
-        if (!pixelShader("PSScreenSpaceGi", ssgiTracePS) ||
-            !pixelShader("PSScreenSpaceGiComposite", ssgiCompositePS)) return false;
-        ComPtr<ID3D11PixelShader> probeCompositePS;
-        if (!pixelShader("PSProbeComposite", probeCompositePS)) return false;
-        ComPtr<ID3D11PixelShader> probeLinearPS;
-        if (!pixelShader("PSProbeLinear", probeLinearPS)) return false;
-        ComPtr<ID3D11PixelShader> ssgiSpecularPS;
-        if (!pixelShader("PSScreenSpaceGiSpecular", ssgiSpecularPS)) return false;
-        ComPtr<ID3D11PixelShader> probeRayPS;
-        if (!pixelShader("PSProbeRayTrace", probeRayPS) ||
-            !pixelShader("PSProbeSpatialFilter", probeRayPS) ||
-            !pixelShader("PSSsgiDiffuseFilter", ssgiTracePS) ||
-            !pixelShader("PSWorldProbeLighting", probeRayPS)) return false;
-        shader.Reset();
-        if (!compile(shaderRoot, materialPath(), sceneSource, materialSource,
-                "VSProbeDebug", "vs_5_0", shader, error)) return false;
-        probeDebugVS = rhiDevice->createShader(rhi::ShaderStage::Vertex,
-            gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), "GI probe debug VS");
-        shader.Reset();
-        if (!compile(shaderRoot, materialPath(), sceneSource, materialSource,
-                "PSProbeDebug", "ps_5_0", shader, error)) return false;
-        probeDebugPS = rhiDevice->createShader(rhi::ShaderStage::Pixel,
-            gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), "GI probe debug PS");
+        for (std::size_t slot = 0; slot < pixelModules.size(); ++slot) {
+            if (const char* entry = scenePixelEntries[slot])
+                jobs.push_back({entry, Stage::Pixel, pixelModules[slot], entry});
+        }
+        jobs.push_back({"VSProbeDebug", Stage::Vertex, probeDebugVS, "GI probe debug VS"});
+        jobs.push_back({"PSProbeDebug", Stage::Pixel, probeDebugPS, "GI probe debug PS"});
+
+        const auto shaderProgress = progress.range(0.0f, 0.70f);
+        const float count = static_cast<float>(jobs.size());
+        ComPtr<ID3DBlob> geometryBytecode;
+        for (std::size_t index = 0; index < jobs.size(); ++index) {
+            const auto& job = jobs[index];
+            const auto detail = std::string(job.entry) + " (" + std::to_string(index + 1) + "/" +
+                std::to_string(jobs.size()) + ")";
+            shaderProgress.report(static_cast<float>(index) / count, "Compiling scene shader", detail);
+            ComPtr<ID3DBlob> shader;
+            const char* profile = job.stage == Stage::Vertex ? "vs_5_0" : "ps_5_0";
+            if (!compile(shaderRoot, materialPath(), sceneSource, materialSource, job.entry, profile, shader, error))
+                return false;
+            job.module = rhiDevice->createShader(job.stage,
+                gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), job.label);
+            if (device && &job.module == &geometryModule) geometryBytecode = shader;
+            shaderProgress.report(static_cast<float>(index + 1) / count, "Scene shader ready", detail);
+        }
+        if (device) {
+            geometryVS = d3d11::nativeVertexShader(geometryModule);
+            fullscreenVS = d3d11::nativeVertexShader(fullscreenModule);
+            ComPtr<ID3D11PixelShader>* nativePixels[] = {
+                &forwardPS, &gbufferPS, &deferredPS, &backgroundPS, &outlineMaskPS, &outlineCompositePS, &dofPS
+            };
+            for (std::size_t slot = 0; slot < std::size(nativePixels); ++slot)
+                *nativePixels[slot] = d3d11::nativePixelShader(pixelModules[slot]);
+            const D3D11_INPUT_ELEMENT_DESC layout[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            };
+            if (failed(device->CreateInputLayout(layout, static_cast<UINT>(std::size(layout)), geometryBytecode->GetBufferPointer(), geometryBytecode->GetBufferSize(), &inputLayout), "Create input layout", error)) return false;
+        }
         rhi::GraphicsPipelineDesc probeDebugDesc;
         probeDebugDesc.vertexShader = probeDebugVS;
         probeDebugDesc.pixelShader = probeDebugPS;
@@ -903,11 +890,13 @@ struct SceneRenderer::Impl {
             progress.report(0.80f + 0.03f * static_cast<float>(rasterVariant + 1), "Graphics pipeline group ready",
                 "Material and shadow variants " + std::to_string((rasterVariant + 1) * 37) + "/222");
         }
-        progress.report(0.98f, "Preparing fullscreen pipelines", "Lighting, background and anti-aliasing (0/5)");
+        progress.report(0.98f, "Preparing fullscreen pipelines", "Lighting, background and post-processing");
         (void)graphicsPipeline(2, 0, 16, true, false);
         (void)graphicsPipeline(3, 0, 16, true, true);
         for (unsigned index=8;index<pixelModules.size();++index) (void)graphicsPipeline(index,0,16,true,false);
-        progress.report(1.0f, "Raster pipelines ready", "227 graphics pipelines");
+        // The probe debug pipeline is created separately from the cached variants.
+        progress.report(1.0f, "Raster pipelines ready",
+            std::to_string(graphicsPipelines.size() + 1) + " graphics pipelines");
         return true;
         } catch (const std::exception& failure) { error = failure.what(); return false; }
     }
