@@ -119,8 +119,6 @@ void verifyUiRetirement(backend::D3D12RhiDevice& device) {
         auto image = device.createTexture({4, 4, 1, rhi::Format::RGBA8Unorm, true, "In-flight UI image"});
         observed = image;
         const std::array ids{device.uiTextureId(image)};
-        // Cached IDs may be drawn again without querying the renderer and
-        // the owner may drop its handle immediately after submitting the UI.
         device.prepareUi(ids, false);
         device.finishUiFrame();
         image.reset();
@@ -130,6 +128,17 @@ void verifyUiRetirement(backend::D3D12RhiDevice& device) {
     device.waitIdle();
     for (const auto& observed : submitted)
         require(observed.expired(), "Completed UI submissions must release their texture owners.");
+
+    auto cached = device.createTexture({4, 4, 1, rhi::Format::RGBA8Unorm, true, "Cached secondary UI image"});
+    const std::array cachedIds{device.uiTextureId(cached)};
+    const std::weak_ptr<rhi::Texture> cachedLifetime = cached;
+    device.finishUiFrame();
+    device.prepareUi(cachedIds, false);
+    cached.reset();
+    device.submitAndWait();
+    require(!cachedLifetime.expired(), "A cached platform SRV must survive the main-queue handoff.");
+    device.finishUiFrame();
+    require(cachedLifetime.expired(), "Platform completion must retire the last cached SRV borrow.");
 }
 
 void verifyIndependentConstants(backend::D3D12RhiDevice& device, backend::D3D12RhiDevice& foreign) {

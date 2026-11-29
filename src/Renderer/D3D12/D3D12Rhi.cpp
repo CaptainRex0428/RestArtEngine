@@ -263,7 +263,7 @@ private:
     std::shared_ptr<Texture12> wrapImportedTexture(const TextureDesc&, ComPtr<ID3D12Resource>, D3D12_RESOURCE_STATES);
     void transition(Texture12&, D3D12_RESOURCE_STATES, UINT layer = UINT_MAX);
     void waitFence(UINT64);
-    UINT64 signalCompletion();
+    void signalCompletion();
     void submit();
     void retireCompleted();
     void retain(const std::shared_ptr<void>& object) { pendingObjects_.push_back(object); }
@@ -652,7 +652,15 @@ void Device12::beginFrame() {
     list_ = submission.list;
     checked(list_->Reset(submission.allocator.Get(), nullptr), "Open graphics command list");
     open_ = true;
-    if (activePass_) bindAttachments();
+    if (activePass_) {
+        // A direct submit can split an active pass between lists. The new
+        // list also needs independent ownership of its attachments and SRVs.
+        for (const auto& color : pass_.colors) retain(color.texture);
+        if (pass_.depth) retain(pass_.depth->texture);
+        for (const auto& read : pass_.reads) retain(read.texture);
+        retain(passTable_);
+        bindAttachments();
+    }
 }
 void Device12::transition(Texture12& texture, D3D12_RESOURCE_STATES after, UINT layer) {
     beginFrame();
@@ -936,7 +944,7 @@ void Device12::waitFence(UINT64 value) {
         require(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT, "Cannot wait for GPU completion event.");
     }
 }
-UINT64 Device12::signalCompletion() {
+void Device12::signalCompletion() {
     const UINT64 value = ++nextFence_;
     checked(queue_->Signal(fence_.Get(), value), "Signal queue completion");
     // Only frames whose ResolveQueryData has been recorded in the submitted
@@ -944,7 +952,6 @@ UINT64 Device12::signalCompletion() {
     // frame must not mark that still-incomplete sample as GPU-complete.
     for (auto& slot : diagnosticTimings_)
         if (slot.inUse && slot.resolved && !slot.submissionFence) slot.submissionFence = value;
-    return value;
 }
 void Device12::releaseUiDescriptors() {
     for (const UINT index : retiredUiDescriptors_) sampledPool_->release(index, 1);
@@ -1077,6 +1084,10 @@ void Device12::prepareUi(std::span<const std::uint64_t> textureIds, bool renderM
         if (found == uiTexturesById_.end()) continue; // Backend-managed font SRV.
         auto texture = found->second.lock();
         if (!texture) continue;
+        // Cached IDs in a detached draw list can outlive the intermediate
+        // main-queue flush even if uiTextureId was not called this frame.
+        if (std::find(uiBorrowedTextures_.begin(), uiBorrowedTextures_.end(), texture) == uiBorrowedTextures_.end())
+            uiBorrowedTextures_.push_back(texture);
         retain(texture);
         transition(*texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
