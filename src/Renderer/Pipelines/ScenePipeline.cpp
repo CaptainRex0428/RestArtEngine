@@ -118,6 +118,11 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
     if (inputs.rayTriangleScene) directLightingReads |= PipelineResource::RayTriangleScene;
     if (inputs.rasterShadowMap) directLightingReads |= PipelineResource::ShadowMap;
     if (inputs.realtimeIndirect) directLightingReads |= PipelineResource::IndirectLighting;
+    PipelineResource worldReflectionReads = PipelineResource::None;
+    if (inputs.worldReflectionFallback) {
+        worldReflectionReads = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
+        if (inputs.rasterShadowMap) worldReflectionReads |= PipelineResource::ShadowMap;
+    }
 
     if (inputs.rasterShadowMap)
         add(RenderPassKind::ShadowMap, "Shadow map",
@@ -148,7 +153,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ProbeLinearRadiance | PipelineResource::ScreenSpaceDirectCurrent);
         else
             add(RenderPassKind::DeferredLighting, "Deferred lighting / debug", shadingInputs, rasterColor);
-        if (inputs.worldProbeGi && inputs.worldProbeLightingDirty)
+        if ((inputs.worldProbeGi || inputs.worldReflectionFallback) && inputs.worldProbeLightingDirty)
             add(RenderPassKind::WorldProbeLighting, "World probe surface lighting",
                 PipelineResource::WorldProbeScene, PipelineResource::WorldProbeRadiance);
         if (inputs.probeFallbackGi || (inputs.probeGridGi && inputs.updateProbeGrid && !inputs.hardwareProbeGi && !cachedWorldProbes)) {
@@ -186,7 +191,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ProbeLinearRadiance;
             add(RenderPassKind::ScreenSpaceGiSpecular, "Screen-space reflections",
                 PipelineResource::GBufferNormal | PipelineResource::GBufferPosition |
-                    PipelineResource::GBufferAlbedo | source |
+                    PipelineResource::GBufferAlbedo | source | worldReflectionReads |
                     (inputs.probeFallbackGi ? PipelineResource::ProbeAtlas : PipelineResource::None),
                 PipelineResource::ScreenSpaceRawSpecular);
         }
@@ -211,6 +216,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::GBufferPosition;
             if (inputs.updateProbeGrid) compositeReads |= diffuseAtlas;
             if (inputs.hardwareProbeGi) compositeReads |= PipelineResource::ProbeDepthMoments;
+            compositeReads |= worldReflectionReads;
             if (inputs.screenSpaceSpecular || inputs.hardwareReflection)
                 compositeReads |= PipelineResource::ScreenSpaceRawSpecular;
             add(RenderPassKind::ProbeComposite, "DDGI composite", compositeReads, rasterColor);

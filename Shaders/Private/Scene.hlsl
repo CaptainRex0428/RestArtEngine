@@ -270,7 +270,7 @@ float3 Environment(float3 direction, float roughness)
 #include "HardwareTrace.hlsli"
 #else
 // Keep local ray directions unnormalized to preserve world-distance t under scale.
-bool TraceScene(float3 origin, float3 direction, out float distance, out float3 hitNormal, out int hitObject,
+bool TraceScenePrimitives(float3 origin, float3 direction, out float distance, out float3 hitNormal, out int hitObject,
                 bool shadowRay)
 {
     distance = 1e20;
@@ -377,6 +377,13 @@ bool TraceScene(float3 origin, float3 direction, out float distance, out float3 
             hitObject = i;
         }
     }
+    return hitObject != -1;
+}
+
+bool TraceScene(float3 origin, float3 direction, out float distance, out float3 hitNormal, out int hitObject,
+                bool shadowRay)
+{
+    TraceScenePrimitives(origin, direction, distance, hitNormal, hitObject, shadowRay);
     // Imported and future mesh assets use the same world-space triangle path.
     // Keep the closest hit encoded as -(triangleIndex + 2): -1 remains the
     // miss sentinel, while the first triangle is represented by -2.
@@ -623,7 +630,7 @@ float SceneLightVisibility(uint index, SceneLight source, SceneLightSample light
         hitDistance, hitNormal, hitObject, true) || hitDistance >= lightSample.distance - RAY_EPSILON ? 1.0 : 0.0;
 }
 
-float3 ShadeSurfaceContributions(float3 position, float3 normal, float3 view, Surface material, float2 uv,
+void DirectSurfaceLight(float3 position, float3 normal, float3 view, Surface material, float2 uv,
     bool deferred, out float3 directDiffuse, out float3 directSpecular)
 {
     float nv = max(dot(normal, view), 0.001);
@@ -659,7 +666,15 @@ float3 ShadeSurfaceContributions(float3 position, float3 normal, float3 view, Su
             directSpecular += specular * irradiance;
         }
     }
+}
+
+float3 ShadeSurfaceContributions(float3 position, float3 normal, float3 view, Surface material, float2 uv,
+    bool deferred, out float3 directDiffuse, out float3 directSpecular)
+{
+    DirectSurfaceLight(position, normal, view, material, uv, deferred, directDiffuse, directSpecular);
     float3 direct = directDiffuse + directSpecular;
+    float nv = max(dot(normal, view), 0.001);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), material.albedo, material.metallic);
 
 #if !defined(RAE_HARDWARE_RAYTRACING)
     if (giViewport.x > 0.5)

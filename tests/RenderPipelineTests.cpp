@@ -255,6 +255,18 @@ void probeGridReflections() {
     require(hasKind(pipeline, RenderPassKind::ScreenSpaceGiSpecular) &&
         !hasKind(pipeline, RenderPassKind::ProbeRayTrace) && !hasKind(pipeline, RenderPassKind::ProbeUpdate) &&
         validatePipeline(pipeline).valid, "SSR must also work without a probe update.");
+    build.worldReflectionFallback = true;
+    build.rasterShadowMap = true;
+    const auto worldInputs = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance | PipelineResource::ShadowMap;
+    for (const bool dirty : {true, false}) {
+        build.worldProbeLightingDirty = dirty;
+        pipeline = buildScenePipeline(build);
+        require(hasKind(pipeline, RenderPassKind::WorldProbeLighting) == dirty &&
+            !hasKind(pipeline, RenderPassKind::ProbeRayTrace) && !hasKind(pipeline, RenderPassKind::ProbeUpdate) &&
+            contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ScreenSpaceGiSpecular)).reads, worldInputs) &&
+            contains(passAt(pipeline, indexOf(pipeline, RenderPassKind::ProbeComposite)).reads, worldInputs) &&
+            validatePipeline(pipeline).valid, "World reflection-only frames must reuse surface lighting independently of diffuse probes.");
+    }
 }
 
 void hardwareTransport() {

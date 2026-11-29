@@ -280,12 +280,11 @@ float4 PSScreenSpaceGi(FullscreenOutput input) : SV_TARGET
     return float4(clamp(estimate, 0.0, 65504.0), saturate(error));
 }
 
-bool SsrTrace(float3 position, float3 normal, float3 direction, out int3 hitPixel,
-    out float coverage)
+bool SsrTrace(float3 position, float3 normal, float3 direction, uint steps,
+    out int3 hitPixel, out float coverage)
 {
     hitPixel = 0;
     coverage = 0.0;
-    uint steps = max(1u, (uint)giViewport.w);
     float radius = max(giScreenSpace.y, 0.05);
     float thickness = max(giScreenSpace.z, RAY_EPSILON);
     float bias = max(RAY_EPSILON, 0.2 * CameraPixelFootprint(position, giViewport.z));
@@ -353,20 +352,114 @@ bool SsrTrace(float3 position, float3 normal, float3 direction, out int3 hitPixe
     return false;
 }
 
+// Reconstruct radiance across the face of a voxelized wall. Only accept
+// neighbouring records for the same material and nearly coplanar surface.
+float3 SsrVoxelRadiance(int2 hit, float3 hitCellPosition)
+{
+    int2 record = int2(hit.x & ~1, hit.y);
+    float4 plane = worldProbeSurface.Load(int3(record + int2(1, 0), 0)) * 2.0 - 1.0;
+    float3 normal = normalize(plane.xyz);
+    float3 material = worldProbeSurface.Load(int3(record, 0)).rgb;
+    int column = record.x >> 1;
+    int3 cell = int3(column % (int)worldVoxelDimensions.x, record.y, column / (int)worldVoxelDimensions.x);
+    float3 delta = hitCellPosition - (float3(cell) + 0.5);
+    float3 axis = abs(normal);
+    int3 u = axis.x >= max(axis.y, axis.z) ? int3(0, 1, 0) : int3(1, 0, 0);
+    int3 v = axis.z > max(axis.x, axis.y) ? int3(0, 1, 0) : int3(0, 0, 1);
+    float2 footprint = float2(dot(delta, u), dot(delta, v));
+    u *= footprint.x >= 0 ? 1 : -1;
+    v *= footprint.y >= 0 ? 1 : -1;
+    float2 blend = saturate(abs(footprint));
+    float3 center = worldProbeRadiance.Load(int3(hit, 0)).rgb;
+    float3 radiance = center;
+    [unroll] for (int tap = 1; tap < 4; ++tap)
+    {
+        int dx = tap & 1, dy = tap >> 1;
+        int3 neighbour = cell + dx * u + dy * v;
+        if (any(neighbour < 0) || any(neighbour >= (int3)worldVoxelDimensions.xyz)) continue;
+        int2 other = WorldVoxelTexel(neighbour);
+        float4 surface = worldProbeSurface.Load(int3(other, 0));
+        if (surface.a == 0 || any(abs(surface.rgb - material) > 0.01)) continue;
+        float4 otherPlane = worldProbeSurface.Load(int3(other + int2(1, 0), 0)) * 2.0 - 1.0;
+        if (dot(normal, otherPlane.xyz) < 0.98 ||
+            abs(dot(normal, (float3)(neighbour - cell)) + otherPlane.w - plane.w) > 0.12) continue;
+        float weight = (dx != 0 ? blend.x : 1.0 - blend.x) * (dy != 0 ? blend.y : 1.0 - blend.y);
+        radiance += weight * (worldProbeRadiance.Load(int3(other + int2(hit.x & 1, 0), 0)).rgb - center);
+    }
+    return radiance;
+}
+
+float4 SsrCompleteWorldMiss(float3 position, float3 normal, float3 direction, float coverage)
+{
+    float4 result = 0.0;
+    if (coverage < 1.0)
+    {
+        int2 voxel;
+        float3 hitPosition;
+        float3 start = position + normal * (0.15 * worldVoxelOriginPitch.w);
+        if (TraceWorldVoxels(start, direction, 1e20, voxel, hitPosition))
+            result = float4(SsrVoxelRadiance(voxel, hitPosition), 1.0) * (1.0 - coverage);
+    }
+    return result;
+}
+
+// Use the reflected view for GGX highlights. A camera-space lighting lookup
+// gives a different half vector, even when the same surface is visible.
+float3 SsrPrimitiveLight(float3 position, float3 normal, float3 view, Surface material)
+{
+    float3 diffuse, specular;
+    DirectSurfaceLight(position, normal, view, material, 0, false, diffuse, specular);
+    return diffuse + specular + Environment(normal, 1.0) * material.albedo * (1.0 - material.metallic) * 0.58;
+}
+
+float4 SsrPrimitiveReflection(float3 position, float3 normal, float3 direction)
+{
+    float3 start = position + normal * RAY_EPSILON;
+    float distance; float3 hitNormal; int object;
+    if (!TraceScenePrimitives(start, direction, distance, hitNormal, object, false)) return 0;
+    float3 hitPoint = start + direction * distance;
+    Surface material = MaterialAt(hitPoint, hitNormal, rayObjects[object].color, rayObjects[object].properties);
+    float3 radiance = SsrPrimitiveLight(hitPoint, hitNormal, -direction, material);
+    if (material.metallic >= 0.5)
+    {
+        // One bounded secondary reflection lets metals reflect the room
+        // when viewed inside another mirror, including occluded surfaces.
+        float3 secondary = reflect(direction, hitNormal);
+        float3 reflected = Environment(secondary, material.roughness);
+        float3 secondaryStart = hitPoint + hitNormal * RAY_EPSILON;
+        float secondaryDistance; float3 secondaryNormal; int secondaryObject;
+        if (TraceScenePrimitives(secondaryStart, secondary, secondaryDistance, secondaryNormal, secondaryObject, false))
+        {
+            float3 p = secondaryStart + secondary * secondaryDistance;
+            Surface m = MaterialAt(p, secondaryNormal, rayObjects[secondaryObject].color, rayObjects[secondaryObject].properties);
+            reflected = SsrPrimitiveLight(p, secondaryNormal, -secondary, m);
+        }
+        radiance += reflected * Fresnel(saturate(dot(-direction, hitNormal)), lerp(0.04, material.albedo, material.metallic))
+            * (1.0 - 0.45 * material.roughness);
+    }
+    return float4(radiance, 1);
+}
+
 float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
 {
     int2 tracePixel = int2(input.position.xy);
     int3 pixel = SsgiTraceReceiver(tracePixel);
     float4 position = positionBuffer.Load(pixel);
     if (position.w < 0.5) return 0.0;
-    float3 normal = normalize(normalBuffer.Load(pixel).xyz);
+    float4 normalMetal = normalBuffer.Load(pixel);
+    float3 normal = normalize(normalMetal.xyz);
     float roughness = albedoBuffer.Load(pixel).a;
+    // Polished world-space metals trace at the actual receiver during
+    // composition. Reserve the half-resolution buffer for broad lobes.
+    if (probeParameters.w > 4.5 && normalMetal.a >= 0.5 && roughness <= 0.16) return 0.0;
     float3 reflection = reflect(-CameraViewDirection(position.xyz), normal);
     // A single glossy ray produces high-contrast hit/miss speckle on
     // rough walls. Integrate a small stratified disk within this frame.
     uint2 cell = uint2(tracePixel);
     uint stratum = (cell.x & 1u) + 2u * (cell.y & 1u);
     float2 phase = SsgiSequence(cell >> 1u) + float(stratum) * 0.25;
+    bool primitiveLobe = probeParameters.w > 4.5 && normalMetal.a >= 0.5 && rayInfo.z > 0.5;
+    if (primitiveLobe) { stratum = 0; phase = float2(0.125, 0.5); }
     float3 tangent = SsgiTangent(reflection);
     float3 bitangent = cross(reflection, tangent);
     uint samples = roughness >= 0.45 ? 4u : (roughness >= 0.25 ? 2u : 1u);
@@ -383,12 +476,25 @@ float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
             float3 perturbed = normalize(reflection + spread * roughness * roughness * 0.45);
             if (dot(normal, perturbed) > 0.0) direction = perturbed;
         }
+        if (primitiveLobe)
+        {
+            float4 hit = SsrPrimitiveReflection(position.xyz, normal, direction);
+            bounced += hit.rgb;
+            coverage += hit.a;
+            continue;
+        }
         int3 hitPixel;
         float hitCoverage;
-        if (SsrTrace(position.xyz, normal, direction, hitPixel, hitCoverage))
+        if (SsrTrace(position.xyz, normal, direction, max(1u, (uint)giViewport.w), hitPixel, hitCoverage))
         {
             bounced += probeColorSource.Load(hitPixel).rgb * hitCoverage;
             coverage += hitCoverage;
+        }
+        if (probeParameters.w > 4.5 && normalMetal.a >= 0.5 && hitCoverage < 1.0)
+        {
+            float4 world = SsrCompleteWorldMiss(position.xyz, normal, direction, hitCoverage);
+            bounced += world.rgb;
+            coverage += world.a;
         }
     }
     bounced /= float(samples);
@@ -398,6 +504,16 @@ float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
     if (coverage < 1.0 && roughness > 0.25 && probeParameters.w > 3.5 && probeParameters.w < 4.5)
         bounced += ProbeIrradiance(position.xyz, reflection) * roughness * roughness * (1.0 - coverage);
     return float4(bounced, coverage);
+}
+
+float4 SsrMirror(float3 position, float3 normal, float3 direction)
+{
+    if (rayInfo.z > 0.5) return SsrPrimitiveReflection(position, normal, direction);
+    int3 hit; float coverage;
+    float3 radiance = 0;
+    if (SsrTrace(position, normal, direction, max(1u, (uint)giViewport.w), hit, coverage))
+        radiance = ssgiDirectCurrent.Load(hit).rgb * coverage;
+    return float4(radiance, coverage) + SsrCompleteWorldMiss(position, normal, direction, coverage);
 }
 
 struct SsgiSpatialResolve
@@ -415,6 +531,16 @@ SsgiSpatialResolve SsgiResolveSpatial(int2 pixel, float3 position, float3 normal
     SsgiSpatialResolve result = (SsgiSpatialResolve)0;
     bool diffuseEnabled = giScreenSpace.x > 0.5 && metallic < 1.0;
     bool specularEnabled = giHistory.w > 0.5 && giHistory.w < 1.5;
+    if (specularEnabled && probeParameters.w > 4.5 && metallic >= 0.5 && albedo.a <= 0.16)
+    {
+        // Near-mirror silhouettes change direction rapidly on curved receivers.
+        // Trace their exact G-buffer pixel instead of interpolating four hit IDs.
+        float3 direction = reflect(-CameraViewDirection(position), normal);
+        float4 reflected = SsrMirror(position, normal, direction);
+        result.specular = reflected.rgb;
+        result.specularMiss = 1.0 - reflected.a;
+        specularEnabled = false;
+    }
     if (!diffuseEnabled && !specularEnabled) return result;
 
     int2 traceSize = SsgiTraceSize();

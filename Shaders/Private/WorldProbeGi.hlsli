@@ -15,9 +15,10 @@ int2 WorldVoxelTexel(int3 cell)
 
 // Amanatides-Woo traversal in voxel units. Test the triangle plane in each
 // occupied voxel to avoid treating thin surfaces as whole opaque cubes.
-bool TraceWorldVoxels(float3 origin, float3 direction, float maxDistance, out int2 hit)
+bool TraceWorldVoxels(float3 origin, float3 direction, float maxDistance, out int2 hit, out float3 hitCellPosition)
 {
     hit = 0;
+    hitCellPosition = 0;
     int3 dimensions = (int3)worldVoxelDimensions.xyz;
     float3 p = (origin - worldVoxelOriginPitch.xyz) / worldVoxelOriginPitch.w;
     bool3 parallelAxis = abs(direction) < 1e-7;
@@ -51,6 +52,8 @@ bool TraceWorldVoxels(float3 origin, float3 direction, float maxDistance, out in
             if (min(distanceToPlane, exitDistance) <= 0.012 && max(distanceToPlane, exitDistance) >= -0.012)
             {
                 hit = texel + int2(facing > 0 ? 1 : 0, 0);
+                float planeTravel = abs(facing) > 1e-6 ? distanceToPlane / facing : 0.0;
+                hitCellPosition = p + direction * (t + clamp(planeTravel, 0.0, max(0.0, exitTime - t)));
                 found = true;
                 break;
             }
@@ -64,6 +67,12 @@ bool TraceWorldVoxels(float3 origin, float3 direction, float maxDistance, out in
         t = exitTime;
     }
     return found;
+}
+
+bool TraceWorldVoxels(float3 origin, float3 direction, float maxDistance, out int2 hit)
+{
+    float3 unusedPosition;
+    return TraceWorldVoxels(origin, direction, maxDistance, hit, unusedPosition);
 }
 
 float3 WorldProbeRay(float3 origin, float3 direction)

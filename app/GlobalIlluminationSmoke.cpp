@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
+#include <RestArtEngine/Assets/AssetFile.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Scene/World.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
@@ -1774,6 +1775,147 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         checkTransport(false);
         report["dxrReference"] = testDxr;
         if (testDxr) checkTransport(true);
+        // Trace the right-hand mirror with the ordinary project SSR budget.
+        // The wall lies beyond that budget and extends out of the viewport.
+        fixture = world;
+        const auto mirror = find("Mirror sphere");
+        const auto rightWall = find("Green wall");
+        const auto mirrorDonor = donor;
+        donor.id = rightWall.mesh.materialId;
+        std::copy_n(mirror.transform.position, 3, settings.cameraTarget);
+        settings.cameraDistance = 1.75f;
+        settings.cameraLens.verticalFovDegrees = 50;
+        settings.cameraYaw = settings.cameraPitch = 0;
+        settings.exposure = .38f;
+        settings.hardwareRayTracing = false;
+        gi.method = GlobalIlluminationMethod::SoftwareWorld;
+        gi.screenSpaceRadius = 2;
+        gi.screenSpaceSteps = 8;
+        gi.indirectDiffuse = false;
+        gi.indirectSpecular = true;
+        settings.debugView = 3;
+        const auto mirrorNormals = capture(1);
+        fixture.findActor(mirror.id)->visible = false;
+        const auto mirrorBackground = capture(1);
+        fixture.findActor(mirror.id)->visible = true;
+        settings.debugView = 11;
+        setBlue(false);
+        const auto mirrorRed = capture(2);
+        setBlue(true);
+        const auto mirrorBlue = capture(2);
+        const auto mirrorStatus = renderer.globalIlluminationStatus();
+        require(mirrorStatus.usesScreenSpaceReflections && !mirrorStatus.usesWorldSpaceProbes &&
+            !mirrorStatus.usesHardwareReflections, "Mirror fixture must render with only software reflections.");
+        savePixels(output / "near-mirror-red.bmp", mirrorRed, width, height);
+        savePixels(output / "near-mirror-blue.bmp", mirrorBlue, width, height);
+        const auto neighbour = find("Satin sphere");
+        donor.id = neighbour.mesh.materialId;
+        const auto originalEnvironment = fixture.environment;
+        // A neutral sky keeps the diagnostic donor distinguishable in shade.
+        fixture.environment.overrideLighting = true;
+        fixture.environment.environmentIntensity = 1;
+        setBlue(false);
+        const auto neighbourRed = capture(2);
+        setBlue(true);
+        const auto neighbourBlue = capture(2);
+        savePixels(output / "near-mirror-neighbour-red.bmp", neighbourRed, width, height);
+        savePixels(output / "near-mirror-neighbour-blue.bmp", neighbourBlue, width, height);
+        fixture.environment = originalEnvironment;
+        donor.id = {};
+        settings.debugView = 0;
+        savePixels(output / "near-mirror-lit.bmp", capture(2), width, height);
+        const float wallX = rightWall.transform.position[0];
+        const float backZ = find("Back wall").transform.position[2];
+        const float lowerY = floor.transform.position[1], upperY = find("Ceiling").transform.position[1];
+        unsigned expectedHits = 0, matches = 0, expectedMisses = 0, wrong = 0;
+        unsigned neighbourHits = 0, neighbourMatches = 0, neighbourMisses = 0, neighbourFalseHits = 0;
+        for (unsigned p = 0; p < width * height; ++p) {
+            const auto i = 4 * p;
+            if (mirrorNormals[i + 2] < 150 ||
+                std::equal(mirrorNormals.begin() + i, mirrorNormals.begin() + i + 3, mirrorBackground.begin() + i)) continue;
+            std::array<double, 3> normal, point, incident;
+            double normalLength = 0, cosine = 0;
+            for (unsigned k = 0; k < 3; ++k) {
+                normal[k] = mirrorNormals[i + k] / 127.5 - 1;
+                normalLength += normal[k] * normal[k];
+            }
+            for (unsigned k = 0; k < 3; ++k) {
+                normal[k] /= std::sqrt(normalLength);
+                point[k] = mirror.transform.position[k] + mirror.transform.scale[k] * normal[k];
+                incident[k] = point[k] - settings.cameraTarget[k] - (k == 2 ? settings.cameraDistance : 0);
+                cosine += incident[k] * normal[k];
+            }
+            const double dx = incident[0] - 2 * cosine * normal[0];
+            double margin = -1;
+            if (dx > .01) {
+                const double t = (wallX - point[0]) / dx;
+                const double y = point[1] + t * (incident[1] - 2 * cosine * normal[1]);
+                const double z = point[2] + t * (incident[2] - 2 * cosine * normal[2]);
+                margin = std::min({y - lowerY, upperY - y, z - backZ, -backZ - z});
+            }
+            // Exclude rays at the wall silhouette, where the geometric-normal
+            // readback and the voxel surface each have finite precision.
+            const bool tinted = int(mirrorRed[i]) > int(mirrorBlue[i]) + 3 &&
+                int(mirrorBlue[i + 2]) > int(mirrorRed[i + 2]) + 3;
+            if (margin > .16) { ++expectedHits; matches += tinted; }
+            if (margin < -.16) { ++expectedMisses; wrong += tinted; }
+            double along = 0, offsetSquared = 0, directionSquared = 0;
+            for (unsigned k = 0; k < 3; ++k) {
+                const double offset = neighbour.transform.position[k] - point[k];
+                const double direction = incident[k] - 2 * cosine * normal[k];
+                along += offset * direction;
+                offsetSquared += offset * offset;
+                directionSquared += direction * direction;
+            }
+            const double separation = std::sqrt(std::max(0.0, offsetSquared -
+                (along > 0 ? along * along / directionSquared : 0.0))) - neighbour.transform.scale[0];
+            const bool neighbourTinted = int(neighbourRed[i]) > int(neighbourBlue[i]) + 3 &&
+                int(neighbourBlue[i + 2]) > int(neighbourRed[i + 2]) + 3;
+            // Exclude the subpixel edge band of the quantized normal readback.
+            if (separation < -.025) { ++neighbourHits; neighbourMatches += neighbourTinted; }
+            if (separation > .025) { ++neighbourMisses; neighbourFalseHits += neighbourTinted; }
+        }
+        require(expectedHits > 1000 && expectedMisses > 1000, "Mirror oracle lacks positive or negative coverage.");
+        report["nearMirror"] = {{"expectedHits", expectedHits}, {"matchedHits", matches},
+            {"expectedMisses", expectedMisses}, {"falseHits", wrong}};
+        report["reflectedNeighbour"] = {{"expectedHits", neighbourHits}, {"matchedHits", neighbourMatches},
+            {"expectedMisses", neighbourMisses}, {"falseHits", neighbourFalseHits}};
+        require(neighbourHits > 100 && neighbourMisses > 1000 && neighbourMatches >= .99 * neighbourHits &&
+            neighbourFalseHits < .0005 * neighbourMisses, "Nearby sphere lacks a distinct reflected silhouette.");
+        require(matches > expectedHits * .75 && wrong < expectedMisses * .05,
+            "The tinted wall did not match the analytic mirror reflection silhouette.");
+        // Replace the wall with the same transformed geometry split into two
+        // imported material sections. Only the second slot changes colour.
+        auto sectionWall = *assets.findMesh(rightWall.mesh.meshId);
+        require(sectionWall.indices.size() == 6, "Expected a two-triangle Cornell wall.");
+        sectionWall.id = rae::assets::generateAssetId();
+        sectionWall.primitive = rae::assets::MeshPrimitive::Imported;
+        sectionWall.materialSlots = {{"Unchanged", "0", rightWall.mesh.materialId}, {"Tinted", "1", greyId}};
+        sectionWall.sections = {{0, 3, 0}, {3, 3, 1}};
+        fixture.findActor(rightWall.id)->mesh.meshId = sectionWall.id;
+        fixture.findActor(rightWall.id)->mesh.materialOverrides.clear();
+        fixtureAssets.meshes.push_back(std::move(sectionWall));
+        donor.id = greyId;
+        settings.debugView = 11;
+        setBlue(false);
+        const auto sectionRed = capture(2);
+        setBlue(true);
+        const auto sectionBlue = capture(2);
+        unsigned sectionChanged = 0, sectionUnchanged = 0;
+        for (unsigned i = 0; i < 4 * width * height; i += 4) {
+            // Restrict to mirror pixels that reflected this wall in the all-primitive fixture.
+            if (std::equal(mirrorNormals.begin() + i, mirrorNormals.begin() + i + 3, mirrorBackground.begin() + i) ||
+                int(mirrorRed[i]) <= int(mirrorBlue[i]) + 3 || int(mirrorBlue[i + 2]) <= int(mirrorRed[i + 2]) + 3) continue;
+            if (int(sectionRed[i]) > int(sectionBlue[i]) + 3 && int(sectionBlue[i + 2]) > int(sectionRed[i + 2]) + 3)
+                ++sectionChanged;
+            else if (std::equal(sectionRed.begin() + i, sectionRed.begin() + i + 3, sectionBlue.begin() + i))
+                ++sectionUnchanged;
+        }
+        report["importedWall"] = {{"changedReflectionPixels", sectionChanged}, {"unchangedReflectionPixels", sectionUnchanged}};
+        require(sectionChanged > 150 && sectionUnchanged > 150, "Imported wall reflection did not preserve both material slots.");
+        donor = mirrorDonor;
+        gi.indirectDiffuse = true;
+        gi.indirectSpecular = false;
         // The dense 30^3 probe grid intersects the curved receiver near the
         // red wall. Recreate that configuration with its original room lighting.
         fixture = world;

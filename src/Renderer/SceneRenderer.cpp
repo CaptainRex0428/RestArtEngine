@@ -1845,7 +1845,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     }
     if (diagnosticMainScene && state.worldProbeSurface &&
         (settings.globalIllumination.method != GlobalIlluminationMethod::SoftwareWorld ||
-         !settings.globalIllumination.indirectDiffuse || settings.path != RenderPath::Deferred)) {
+         (!settings.globalIllumination.indirectDiffuse && !settings.globalIllumination.indirectSpecular) ||
+         settings.path != RenderPath::Deferred)) {
         state.releaseWorldProbeScene();
     }
     // Runtime/fullscreen rendering targets the main swap chain. The editor's
@@ -2067,16 +2068,25 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     }
     state.uploadConstants(state.shadowBuffer, shadowData);
     RayConstants rays{};
-    if (data.parameters.w > 0.5f || settings.shadowMethod == ShadowMethod::AnalyticRay) {
+    // The exact mirror path is limited to small scenes fully represented by
+    // the existing built-in primitive contract. Partial lists use the voxel path.
+    constexpr unsigned maxMirrorPrimitives = 12;
+    bool exactWorldReflections = settings.globalIllumination.method == GlobalIlluminationMethod::SoftwareWorld &&
+        settings.globalIllumination.indirectSpecular && settings.path == RenderPath::Deferred;
+    const bool collectPreviewRays = data.parameters.w > 0.5f || settings.shadowMethod == ShadowMethod::AnalyticRay;
+    if (collectPreviewRays || exactWorldReflections) {
         for (const auto& actor : world.actors) {
-            if (actor.light || !actor.visible || !validTransform(actor)) continue;
+            if (!collectPreviewRays && !exactWorldReflections) break;
+            if (actor.light || actor.camera || !actor.visible || !validTransform(actor)) continue;
             const auto* mesh = assets.findMesh(actor.mesh.meshId);
             const auto* material = mesh ? resolveMaterial(assets, actor.mesh.materialForSlot(*mesh, 0), materialOverride) : nullptr;
-            if (!mesh || !material) continue;
+            if (!mesh || !material) { exactWorldReflections = false; continue; }
             // Analytic tracing has exact intersections for built-in spheres,
             // planes, and cubes. Other actors are represented by rayTriangles.
-            if (!meshAttributes::analytic(*mesh)) continue;
-            if (rays.info.x >= 32.0f) break;
+            if (mesh->materialSlotCount() != 1 || !material->hardwareDepthCompatible() ||
+                rays.info.x >= maxMirrorPrimitives) exactWorldReflections = false;
+            if (!meshAttributes::analytic(*mesh)) { exactWorldReflections = false; continue; }
+            if (rays.info.x >= 32.0f) { exactWorldReflections = false; break; }
             auto& object = rays.objects[static_cast<int>(rays.info.x++)];
             const auto inverse = XMMatrixInverse(nullptr, actorMatrix(actor));
             XMStoreFloat4x4(&object.inverseWorld, inverse);
@@ -2088,6 +2098,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         }
     }
     rays.info.y = wantsRayScene ? static_cast<float>(state.rayTriangleCount) : 0.0f;
+    rays.info.z = exactWorldReflections && rays.info.x > 0 ? 1.0f : 0.0f;
     state.uploadConstants(state.rayBuffer, rays);
     const rhi::BufferHandle constants[] = {state.sceneBuffer, state.objectBuffer, state.rayBuffer, state.shadowBuffer};
     auto& commands = state.sceneCommands();
@@ -2169,6 +2180,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool hardwareReflection = dxrAvailable && rasterSpecular && settings.hardwareRayTracingReflections;
     const bool screenSpaceSpecular = rasterSpecular && !hardwareReflection;
     const bool worldProbeGi = updateProbeGrid && settings.globalIllumination.method == GlobalIlluminationMethod::SoftwareWorld;
+    const bool worldReflections = screenSpaceSpecular && settings.globalIllumination.method == GlobalIlluminationMethod::SoftwareWorld;
     const bool hardwareProbeGi = dxrAvailable && updateProbeGrid && !worldProbeGi;
     const bool hardwareTransport = hardwareReflection || hardwareProbeGi ||
         (dxrAvailable && !rasterGiMethod);
@@ -2179,7 +2191,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool giDebugProbes = debugGiProbes && updateProbeGrid;
     const bool probeAtlasActive = updateProbeGrid || probeFallbackGi;
     bool worldProbeLightingDirty = false;
-    if (worldProbeGi) {
+    if (worldProbeGi || worldReflections) {
         const auto& gi = settings.globalIllumination;
         const unsigned resolution = std::clamp(2u * std::max({gi.probeGridX, gi.probeGridY, gi.probeGridZ}), 16u, 64u);
         if (!state.prepareWorldProbeScene(world, assets, materialOverride, resolution, error)) return false;
@@ -2255,7 +2267,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     rasterProbeGi ? "DDGI with screen-space probe rays. Off-screen geometry is unavailable to probes." :
                     "Diffuse probe update is off.";
                 if (hardwareReflection) status.reason += " DXR reflections.";
-                if (screenSpaceSpecular) status.reason += " Screen-space reflections.";
+                if (worldReflections) {
+                    status.reason += rays.info.z > 0.5f
+                        ? " Metals use software primitive intersections; other receivers use screen-space reflections."
+                        : " Screen-space reflections with world voxel fallback for metals.";
+                } else if (screenSpaceSpecular) status.reason += " Screen-space reflections.";
                 if (settings.hardwareRayTracing && !dxrAvailable &&
                     ((updateProbeGrid && !worldProbeGi) || (rasterSpecular && settings.hardwareRayTracingReflections)))
                     status.reason += " " + state.hardwareStatus;
@@ -2272,6 +2288,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.hardwareTransport = hardwareTransport;
     pipelineInputs.hardwareProbeGi = hardwareProbeGi;
     pipelineInputs.worldProbeGi = worldProbeGi;
+    pipelineInputs.worldReflectionFallback = worldReflections;
     pipelineInputs.worldProbeLightingDirty = worldProbeLightingDirty;
     pipelineInputs.realtimeIndirect = realtimeIndirect;
     pipelineInputs.screenSpaceGi = screenSpaceGi;
@@ -2444,7 +2461,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     probeData.parameters = XMFLOAT4(probeAtlasActive ? 1.0f : 0.0f,
         probeAtlasActive && (hardwareProbeGi || state.probeAtlasValid) ? 1.0f : 0.0f,
         probeFallbackGi ? 1.0f : (probeSettings.indirectDiffuse ? probeSettings.indirectDiffuseIntensity : 0.0f),
-        worldProbeGi ? 5.0f : hardwareProbeGi ? 2.0f : (rasterProbeGi ? 3.0f : (probeFallbackGi ? 4.0f : 0.0f)));
+        (worldProbeGi || worldReflections) ? 5.0f : hardwareProbeGi ? 2.0f : (rasterProbeGi ? 3.0f : (probeFallbackGi ? 4.0f : 0.0f)));
     probeData.layout = XMFLOAT4(static_cast<float>(std::clamp(
         probeSettings.probeShOrder, 1u, 2u)), static_cast<float>(probeSettings.probeRayCount),
         static_cast<float>(probeSettings.probeScreenSpaceSteps), static_cast<float>(state.probeUpdateFrame));
@@ -2559,7 +2576,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     }
     state.uploadConstants(state.probeBuffer, probeData);
     commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 9, std::span(&state.probeBuffer, 1));
-    if (worldProbeGi) {
+    if (worldProbeGi || worldReflections) {
         state.uploadConstants(state.worldProbeVolumeBuffer, state.worldProbeVolume);
         commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 10, std::span(&state.worldProbeVolumeBuffer, 1));
     }
@@ -2923,6 +2940,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             if (probeFallbackGi) {
                 rasterPass.reads.push_back({state.filteredProbeAtlas, 14});
             }
+            if (worldReflections) {
+                if (contains(pass.reads, PipelineResource::ShadowMap)) rasterPass.reads.push_back({state.shadowImage, 3});
+                rasterPass.reads.push_back({state.worldProbeSurface, 22});
+                rasterPass.reads.push_back({state.worldProbeRadiance, 23});
+            }
             commands.beginRenderPass(rasterPass);
             commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.Width * 0.5f),
                 std::ceil(sceneViewport.Height * 0.5f), 0.0f, 1.0f});
@@ -3103,6 +3125,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 rasterPass.reads.push_back({(hardwareProbeGi || worldProbeGi) ? state.probeAtlasA : state.filteredProbeAtlas, 14});
             if (state.giStatus.usesHardwareProbeTrace)
                 rasterPass.reads.push_back({state.probeDepthAtlasImage, 20});
+            if (worldReflections) {
+                if (contains(pass.reads, PipelineResource::ShadowMap)) rasterPass.reads.push_back({state.shadowImage, 3});
+                rasterPass.reads.push_back({state.worldProbeSurface, 22});
+                rasterPass.reads.push_back({state.worldProbeRadiance, 23});
+            }
             bindRasterSpecular(rasterPass);
             commands.beginRenderPass(rasterPass);
             state.drawRhiFullscreen(14, false);
