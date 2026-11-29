@@ -13,10 +13,17 @@ namespace rae {
 class LoadProgress {
 public:
     using Callback = std::function<void(float, std::string_view, std::string_view)>;
+    using CpuTask = std::function<bool()>;
+    using CpuTaskRunner = std::function<bool(const CpuTask&)>;
 
     LoadProgress() = default;
-    explicit LoadProgress(Callback callback) : callback_(std::move(callback)) {}
+    explicit LoadProgress(Callback callback, CpuTaskRunner runner = {})
+        : callback_(std::move(callback)), runner_(std::move(runner)) {}
     explicit operator bool() const noexcept { return static_cast<bool>(callback_); }
+
+    // The runner may present the UI while isolated CPU work executes. It must
+    // finish/join the task before returning, including when unwinding.
+    bool runCpuTask(const CpuTask& task) const { return runner_ ? runner_(task) : task(); }
 
     void report(float fraction, std::string_view stage, std::string_view detail = {}) const {
         if (callback_) callback_(normalized(fraction), stage, detail);
@@ -30,7 +37,7 @@ public:
         return LoadProgress([parent = *this, begin, end](float fraction,
             std::string_view stage, std::string_view detail) {
             parent.report(begin + (end - begin) * fraction, stage, detail);
-        });
+        }, runner_);
     }
 
 private:
@@ -38,6 +45,7 @@ private:
         return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
     }
     Callback callback_;
+    CpuTaskRunner runner_;
 };
 
 } // namespace rae

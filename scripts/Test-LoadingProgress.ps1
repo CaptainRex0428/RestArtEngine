@@ -271,6 +271,15 @@ foreach ($loadingCase in $loadingCases) {
                 foreach ($entry in @('VSMain', 'PSAntiAliasingPresent', 'PSScreenSpaceGiSpecular', 'VSProbeDebug', 'PSProbeDebug')) {
                     if ($shaderEntries -notcontains $entry) { throw "Missing shader progress for $entry." }
                 }
+                # Fast compiles can finish before the first refresh is due.
+                # A slow visible startup should still submit frames between work events.
+                $longCompiles = @(for ($i = 0; $i -lt $shaderBegins.Count; ++$i) {
+                    if ($shaderBegins[$i].presented -and $shaderEnds[$i].presented -and
+                        $shaderEnds[$i].elapsedMs - $shaderBegins[$i].elapsedMs -ge 1000) { $shaderEnds[$i] }
+                })
+                if ($longCompiles.Count -and !@($longCompiles | Where-Object {
+                    $_.activityFramesSinceLastEvent -gt 0
+                }).Count) { throw 'No loading frames were presented during long shader compiles.' }
             }
             foreach ($loadingStage in @('Loading engine materials', 'Loading engine meshes', 'Loading project materials',
                 'Loading project meshes', 'Loading scene', 'Indexing project Content', 'Indexing engine Content',

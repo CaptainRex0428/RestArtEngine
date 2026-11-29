@@ -787,8 +787,10 @@ struct SceneRenderer::Impl {
             shaderProgress.report(static_cast<float>(index) / count, "Compiling scene shader", detail);
             ComPtr<ID3DBlob> shader;
             const char* profile = job.stage == Stage::Vertex ? "vs_5_0" : "ps_5_0";
-            if (!compile(shaderRoot, materialPath(), sceneSource, materialSource, job.entry, profile, shader, error))
-                return false;
+            const bool compiled = shaderProgress.runCpuTask([&] {
+                return compile(shaderRoot, materialPath(), sceneSource, materialSource, job.entry, profile, shader, error);
+            });
+            if (!compiled) return false;
             job.module = rhiDevice->createShader(job.stage,
                 gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), job.label);
             if (device && &job.module == &geometryModule) geometryBytecode = shader;

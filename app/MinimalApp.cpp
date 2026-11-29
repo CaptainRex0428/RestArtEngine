@@ -33,10 +33,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
+#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -106,6 +108,24 @@ public:
         }
     }
     void surface(HWND window, WindowState* state) { window_ = window; state_ = state; }
+    bool runCpuTask(const rae::LoadProgress::CpuTask& task) {
+        if (!window_) return task();
+        const auto start = std::chrono::steady_clock::now();
+        auto result = std::async(std::launch::async, task);
+        while (result.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout) {
+            pumpMessages();
+            if (state_->minimized) continue;
+            const auto now = std::chrono::steady_clock::now();
+            const double seconds = std::chrono::duration<double>(now - start).count();
+            char elapsed[32];
+            std::snprintf(elapsed, sizeof(elapsed), "   %.1f s", seconds);
+            const auto detail = detail_ + elapsed;
+            presentLoading(renderer_, ui_, screen_, progress_, stage_.c_str(), detail.c_str());
+            ++activityFrames_;
+            lastPresent_ = now;
+        }
+        return result.get();
+    }
     void update(float fraction, std::string_view stage, std::string_view detail) {
         fraction = std::max(progress_, fraction);
         const auto now = std::chrono::steady_clock::now();
@@ -117,13 +137,7 @@ public:
         detail_ = detail;
         bool submitted = false;
         if (window_) {
-            MSG message{};
-            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                if (message.message == WM_QUIT) throw LoadingCancelled{};
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            if (state_->closeRequested) throw LoadingCancelled{};
+            pumpMessages();
             // WM_SIZE is recorded by WindowState. Load callbacks must not resize
             // targets while their owning renderer operation is still in progress.
             if (present && !state_->minimized) {
@@ -137,19 +151,30 @@ public:
             if (window_) GetClientRect(window_, &surface);
             const double elapsed = std::chrono::duration<double, std::milli>(now - started_).count();
             report_ << nlohmann::json{{"progress", progress_}, {"stage", stage_}, {"detail", detail_},
-                {"elapsedMs", elapsed}, {"presented", submitted},
+                {"elapsedMs", elapsed}, {"presented", submitted}, {"activityFramesSinceLastEvent", activityFrames_},
                 {"surfaceWidth", surface.right}, {"surfaceHeight", surface.bottom},
                 {"borderless", window_ && (GetWindowLongPtrW(window_, GWL_STYLE) & WS_POPUP) != 0}}.dump() << '\n';
             report_.flush();
         }
+        activityFrames_ = 0;
     }
 private:
+    void pumpMessages() const {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) throw LoadingCancelled{};
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (state_->closeRequested) throw LoadingCancelled{};
+    }
     SceneRenderer& renderer_;
     rae::imgui::ImGuiLayer& ui_;
     rae::editor::LoadingScreen& screen_;
     HWND window_ = nullptr;
     WindowState* state_ = nullptr;
     float progress_ = 0;
+    unsigned activityFrames_ = 0;
     std::string stage_, detail_;
     std::ofstream report_;
     std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
@@ -999,7 +1024,7 @@ int wmain(int argc, wchar_t** argv) {
         StartupLoading startup(renderer, ui, loading, loadingReport);
         const rae::LoadProgress loadProgress([&](float fraction, std::string_view stage, std::string_view detail) {
             startup.update(fraction, stage, detail);
-        });
+        }, [&](const rae::LoadProgress::CpuTask& task) { return startup.runCpuTask(task); });
         loadProgress.report(0, "Creating render device", mainRenderBackendKey(backendRequest.preference));
         if (interactive) {
             // Phase 1: borderless loading window, 28% of the monitor width at the
