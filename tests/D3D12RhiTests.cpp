@@ -103,6 +103,33 @@ void verifyUiRetirement(backend::D3D12RhiDevice& device) {
     device.freeUiDescriptor(second.first);
     device.freeUiDescriptor(third.first);
     device.finishUiFrame();
+
+    // Hold the GPU behind a fence while CPU submits both frame slots. A
+    // synchronous UI submission would time out before the CPU opens the gate.
+    ComPtr<ID3D12Fence> gate;
+    require(SUCCEEDED(device.device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+        "Cannot create the UI retirement test fence.");
+    struct ReleaseGate {
+        ID3D12Fence* gate;
+        ~ReleaseGate() { gate->Signal(1); }
+    } release{gate.Get()};
+    require(SUCCEEDED(device.queue()->Wait(gate.Get(), 1)), "Cannot block the test GPU queue.");
+    std::array<std::weak_ptr<rhi::Texture>, backend::D3D12RhiDevice::maxFramesInFlight> submitted;
+    for (auto& observed : submitted) {
+        auto image = device.createTexture({4, 4, 1, rhi::Format::RGBA8Unorm, true, "In-flight UI image"});
+        observed = image;
+        const std::array ids{device.uiTextureId(image)};
+        // Cached IDs may be drawn again without querying the renderer and
+        // the owner may drop its handle immediately after submitting the UI.
+        device.prepareUi(ids, false);
+        device.finishUiFrame();
+        image.reset();
+        require(!observed.expired(), "An in-flight UI texture was reclaimed before its queue fence.");
+    }
+    require(SUCCEEDED(gate->Signal(1)), "Cannot release the test GPU queue.");
+    device.waitIdle();
+    for (const auto& observed : submitted)
+        require(observed.expired(), "Completed UI submissions must release their texture owners.");
 }
 
 void verifyIndependentConstants(backend::D3D12RhiDevice& device, backend::D3D12RhiDevice& foreign) {
@@ -192,6 +219,10 @@ void verifyIndependentConstants(backend::D3D12RhiDevice& device, backend::D3D12R
     const Constants left{{-0.5f, 0, 0, 0}, {1, 0, 0, 1}};
     commands.writeBuffer(constants, bytes(left));
     commands.drawIndexed(3, 0, 0);
+    // Force a page rollover while the first draw still references its slice.
+    const std::array<std::byte, 65536> fullPage{};
+    const auto large = device.createBuffer({sizeof(fullPage), rhi::BufferUsage::Constant, false, "Maximum-size constants"});
+    commands.writeBuffer(large, fullPage);
     const Constants right{{0.5f, 0, 0, 0}, {0, 1, 0, 1}};
     commands.writeBuffer(constants, bytes(right));
     commands.draw(3, 0);

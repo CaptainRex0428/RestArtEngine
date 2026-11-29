@@ -44,12 +44,13 @@ public:
     virtual void waitIdle() = 0;
     // Completes the current command list and opens a fresh one on demand.
     virtual void submitAndWait() = 0;
-    virtual void prepareUi() = 0;
+    static constexpr unsigned maxFramesInFlight = 2;
+    virtual void prepareUi(std::span<const std::uint64_t> textureIds, bool renderMain) = 0;
     // Call after all main/platform UI rendering AND platform SwapBuffers have
     // completed, including minimized main-window frames without present().
     // The vendored DX12 platform backend waits for each secondary queue there;
-    // this method completes the main queue and releases borrowed UI resources.
-    virtual void finishUiFrame() = 0;
+    // Main draw data, uploads and descriptors retire under the submission fence.
+    virtual void finishUiFrame(bool renderedMain = false) = 0;
     // Droppable borrows kept for UI descriptors; a resize may release them once
     // the GPU is idle instead of failing on borrowed swapchain images.
     virtual void releaseBorrowedUiTextures() = 0;

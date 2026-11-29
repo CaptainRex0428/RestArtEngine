@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace rae::renderer::d3d12 {
 namespace {
@@ -165,6 +166,7 @@ struct Buffer12 final : Buffer {
     BufferDesc desc;
     Identity owner;
     ComPtr<ID3D12Resource> allocation;
+    UINT64 constantOffset = 0;
     const BufferDesc& description() const noexcept override { return desc; }
 };
 struct Texture12 final : Texture {
@@ -229,8 +231,8 @@ public:
     void present(bool) override;
     void waitIdle() override;
     void submitAndWait() override;
-    void prepareUi() override;
-    void finishUiFrame() override;
+    void prepareUi(std::span<const std::uint64_t>, bool) override;
+    void finishUiFrame(bool) override;
     void releaseBorrowedUiTextures() override;
     ID3D12Device* device() const noexcept override { return device_.Get(); }
     ID3D12CommandQueue* queue() const noexcept override { return queue_.Get(); }
@@ -261,7 +263,9 @@ private:
     std::shared_ptr<Texture12> wrapImportedTexture(const TextureDesc&, ComPtr<ID3D12Resource>, D3D12_RESOURCE_STATES);
     void transition(Texture12&, D3D12_RESOURCE_STATES, UINT layer = UINT_MAX);
     void waitFence(UINT64);
-    void signalAndWait();
+    UINT64 signalCompletion();
+    void submit();
+    void retireCompleted();
     void retain(const std::shared_ptr<void>& object) { pendingObjects_.push_back(object); }
     void validatePipeline(const Pipeline12&) const;
     void validateVertices(std::uint32_t, std::uint32_t) const;
@@ -274,11 +278,23 @@ private:
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12InfoQueue> infoQueue_;
     ComPtr<ID3D12CommandQueue> queue_;
-    ComPtr<ID3D12CommandAllocator> allocator_;
+    struct Submission {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        UINT64 fence = 0;
+        std::vector<std::shared_ptr<void>> objects;
+        std::vector<ComPtr<ID3D12Resource>> allocations;
+        std::vector<UINT> uiDescriptors;
+    };
+    std::array<Submission, maxFramesInFlight> submissions_;
+    unsigned submissionIndex_ = 0;
     ComPtr<ID3D12GraphicsCommandList> list_;
     ComPtr<ID3D12Fence> fence_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12Resource> zeroConstants_;
+    ComPtr<ID3D12Resource> constantUploadPage_;
+    std::byte* constantUploadData_ = nullptr;
+    UINT64 constantUploadUsed_ = 0;
     HANDLE fenceEvent_ = nullptr;
     UINT64 nextFence_ = 0;
     bool open_ = false, activePass_ = false;
@@ -287,7 +303,7 @@ private:
     std::shared_ptr<DescriptorPool> sampledPool_, sourcePool_, colorPool_, depthPool_;
     std::shared_ptr<DescriptorRange> nullSampled_, passTable_;
     std::vector<std::shared_ptr<Texture12>> backbuffers_;
-    std::vector<std::weak_ptr<Texture12>> sampledTextures_;
+    std::unordered_map<std::uint64_t, std::weak_ptr<Texture12>> uiTexturesById_;
     std::vector<std::shared_ptr<void>> pendingObjects_;
     // UI draw lists can borrow IDs before an intermediate readback flush. Their
     // owners survive until all UI queues complete, including no-present frames.
@@ -345,10 +361,12 @@ Device12::Device12(bool validation) {
     if (debugEnabled) (void)device_.As(&infoQueue_);
     D3D12_COMMAND_QUEUE_DESC queueDesc{}; queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     checked(device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_)), "Create direct queue");
-    checked(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator_)), "Create command allocator");
-    checked(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), nullptr,
-        IID_PPV_ARGS(&list_)), "Create graphics command list");
-    checked(list_->Close(), "Close initial command list");
+    for (auto& submission : submissions_) {
+        checked(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&submission.allocator)), "Create command allocator");
+        checked(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, submission.allocator.Get(), nullptr,
+            IID_PPV_ARGS(&submission.list)), "Create graphics command list");
+        checked(submission.list->Close(), "Close initial command list");
+    }
     checked(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "Create completion fence");
     sampledPool_ = std::make_shared<DescriptorPool>(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536, true);
     sourcePool_ = std::make_shared<DescriptorPool>(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536, false);
@@ -383,6 +401,7 @@ Device12::Device12(bool validation) {
 }
 Device12::~Device12() {
     try { endRenderPass(); waitIdle(); } catch (...) {}
+    if (constantUploadPage_) constantUploadPage_->Unmap(0, nullptr);
     if (fenceEvent_) CloseHandle(fenceEvent_);
 }
 void Device12::createRootSignature() {
@@ -444,14 +463,32 @@ void Device12::writeBuffer(const BufferHandle& handle, std::span<const std::byte
     auto& buffer = owned<Buffer12>(handle, identity_);
     require(!buffer.desc.immutable, "An immutable buffer cannot be updated.");
     require(bytes.size() == buffer.desc.byteSize, "Buffer writes must cover the complete buffer.");
-    const UINT64 allocated = buffer.desc.usage == BufferUsage::Constant ?
-        (static_cast<UINT64>(buffer.desc.byteSize) + 255) & ~UINT64{255} : buffer.desc.byteSize;
-    auto version = makeBuffer(device_.Get(), allocated, D3D12_HEAP_TYPE_UPLOAD);
-    fillUpload(version.Get(), bytes, allocated); nameObject(version.Get(), buffer.desc.name);
-    // Both recorded earlier draws and future draws keep their own immutable
-    // upload versions. The completion fence, never CPU scope, retires them.
-    pendingAllocations_.push_back(buffer.allocation);
-    buffer.allocation = std::move(version);
+    if (buffer.desc.usage == BufferUsage::Constant) {
+        constexpr UINT64 pageSize = 64 * 1024;
+        constexpr UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        const UINT64 sliceSize = (bytes.size() + alignment - 1) & ~(alignment - 1);
+        if (!constantUploadPage_ || constantUploadUsed_ + sliceSize > pageSize) {
+            auto page = makeBuffer(device_.Get(), pageSize, D3D12_HEAP_TYPE_UPLOAD);
+            const D3D12_RANGE noRead{0, 0};
+            void* mapped = nullptr;
+            checked(page->Map(0, &noRead, &mapped), "Map constant upload page");
+            if (constantUploadPage_) constantUploadPage_->Unmap(0, nullptr);
+            constantUploadPage_ = std::move(page);
+            constantUploadData_ = static_cast<std::byte*>(mapped);
+            constantUploadUsed_ = 0;
+        }
+        // Published slices are never overwritten. Each recorded draw retains
+        // the underlying page until its submission fence completes.
+        std::memcpy(constantUploadData_ + constantUploadUsed_, bytes.data(), bytes.size());
+        buffer.allocation = constantUploadPage_;
+        buffer.constantOffset = constantUploadUsed_;
+        constantUploadUsed_ += sliceSize;
+    } else {
+        auto version = makeBuffer(device_.Get(), buffer.desc.byteSize, D3D12_HEAP_TYPE_UPLOAD);
+        fillUpload(version.Get(), bytes, buffer.desc.byteSize);
+        nameObject(version.Get(), buffer.desc.name);
+        buffer.allocation = std::move(version);
+    }
     ++statistics_.bufferUploads;
 }
 
@@ -483,7 +520,6 @@ std::shared_ptr<Texture12> Device12::wrapTexture(const TextureDesc& desc,
         else view.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(result->allocation.Get(), &view, result->sampledSource->cpu());
         device_->CopyDescriptorsSimple(1, result->sampled->cpu(), result->sampledSource->cpu(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        sampledTextures_.push_back(result);
     }
     return result;
 }
@@ -505,7 +541,6 @@ std::shared_ptr<Texture12> Device12::wrapImportedTexture(const TextureDesc& desc
         device_->CreateShaderResourceView(result->allocation.Get(), &view, result->sampledSource->cpu());
         device_->CopyDescriptorsSimple(1, result->sampled->cpu(), result->sampledSource->cpu(),
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        sampledTextures_.push_back(result);
     }
     return result;
 }
@@ -610,9 +645,12 @@ void Device12::beginFrame() {
     if (open_) return;
     // A previous submit may have reported a timeout. Never reset its allocator
     // merely because the failed wait unwound back to the application.
-    if (nextFence_) waitFence(nextFence_);
-    checked(allocator_->Reset(), "Reset completed command allocator");
-    checked(list_->Reset(allocator_.Get(), nullptr), "Open graphics command list");
+    auto& submission = submissions_[submissionIndex_];
+    if (submission.fence) waitFence(submission.fence);
+    retireCompleted();
+    checked(submission.allocator->Reset(), "Reset completed command allocator");
+    list_ = submission.list;
+    checked(list_->Reset(submission.allocator.Get(), nullptr), "Open graphics command list");
     open_ = true;
     if (activePass_) bindAttachments();
 }
@@ -834,12 +872,13 @@ void Device12::bindDrawState() {
         const auto& vertex = constants_[0][slot]; const auto& pixel = constants_[1][slot];
         require(!vertex || !pixel || vertex == pixel, "The scene root signature requires matching vertex/pixel constant buffers at shared slots.");
         const auto& handle = pixel ? pixel : vertex;
-        auto* allocation = zeroConstants_.Get();
+        auto address = zeroConstants_->GetGPUVirtualAddress();
         if (handle) {
             const auto& buffer = owned<Buffer12>(handle, identity_);
-            allocation = buffer.allocation.Get(); retain(handle); pendingAllocations_.push_back(buffer.allocation);
+            address = buffer.allocation->GetGPUVirtualAddress() + buffer.constantOffset;
+            retain(handle); pendingAllocations_.push_back(buffer.allocation);
         }
-        list_->SetGraphicsRootConstantBufferView(slot, allocation->GetGPUVirtualAddress());
+        list_->SetGraphicsRootConstantBufferView(slot, address);
     }
     // Never assume native UI or a preceding list kept our IA state intact.
     std::array<D3D12_VERTEX_BUFFER_VIEW, vertexSlots> views{};
@@ -897,7 +936,7 @@ void Device12::waitFence(UINT64 value) {
         require(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT, "Cannot wait for GPU completion event.");
     }
 }
-void Device12::signalAndWait() {
+UINT64 Device12::signalCompletion() {
     const UINT64 value = ++nextFence_;
     checked(queue_->Signal(fence_.Get(), value), "Signal queue completion");
     // Only frames whose ResolveQueryData has been recorded in the submitted
@@ -905,25 +944,51 @@ void Device12::signalAndWait() {
     // frame must not mark that still-incomplete sample as GPU-complete.
     for (auto& slot : diagnosticTimings_)
         if (slot.inUse && slot.resolved && !slot.submissionFence) slot.submissionFence = value;
-    waitFence(value);
+    return value;
 }
 void Device12::releaseUiDescriptors() {
     for (const UINT index : retiredUiDescriptors_) sampledPool_->release(index, 1);
     retiredUiDescriptors_.clear();
 }
 void Device12::submitAndWait() {
-    if (open_) {
-        checked(list_->Close(), "Close graphics command list");
-        open_ = false;
-        ID3D12CommandList* lists[] = {list_.Get()}; queue_->ExecuteCommandLists(1, lists);
+    waitIdle();
+}
+void Device12::submit() {
+    if (!open_) return;
+    auto& submission = submissions_[submissionIndex_];
+    checked(list_->Close(), "Close graphics command list");
+    open_ = false;
+    ID3D12CommandList* lists[] = {list_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+    // Preserve the owners even if signalling fails. A failed signal must
+    // never let beginFrame reset an allocator still in use on the GPU.
+    submission.fence = nextFence_ + 1;
+    submission.objects.swap(pendingObjects_);
+    submission.allocations.swap(pendingAllocations_);
+    signalCompletion();
+    submissionIndex_ = (submissionIndex_ + 1) % submissions_.size();
+}
+void Device12::retireCompleted() {
+    const auto completed = fence_->GetCompletedValue();
+    require(completed != UINT64_MAX, "Device removed while retiring submitted work.");
+    for (auto& submission : submissions_) {
+        if (!submission.fence || submission.fence > completed) continue;
+        submission.objects.clear();
+        submission.allocations.clear();
+        for (const UINT index : submission.uiDescriptors) sampledPool_->release(index, 1);
+        submission.uiDescriptors.clear();
+        submission.fence = 0;
     }
-    // Only this main queue is completed here. The vendored platform-window UI
-    // queues complete at their SwapBuffers; finishUiFrame owns that boundary.
-    // One allocator and synchronous retirement favor correctness over overlap.
-    signalAndWait();
+}
+void Device12::waitIdle() {
+    // The queue is also used by DXGI Present, DXR and font uploads. A drain
+    // without a recorded RHI list must cover those external submissions.
+    if (open_) submit();
+    else signalCompletion();
+    waitFence(nextFence_);
+    retireCompleted();
     pendingObjects_.clear(); pendingAllocations_.clear();
 }
-void Device12::waitIdle() { submitAndWait(); }
 
 void Device12::acquireBackbuffers() {
     DXGI_SWAP_CHAIN_DESC1 swapDesc{}; checked(swapchain_->GetDesc1(&swapDesc), "Read swapchain dimensions");
@@ -996,35 +1061,49 @@ TextureHandle Device12::importTexture(ID3D12Resource* resource, const TextureDes
 void Device12::present(bool vsync) {
     require(swapchain_ != nullptr, "Present requires an attached window.");
     endRenderPass();
-    auto target = backbuffer(); transition(owned<Texture12>(target, identity_), D3D12_RESOURCE_STATE_PRESENT);
-    retain(target); submitAndWait();
+    auto target = backbuffer();
+    auto& image = owned<Texture12>(target, identity_);
+    if (image.states.front() != D3D12_RESOURCE_STATE_PRESENT) {
+        transition(image, D3D12_RESOURCE_STATE_PRESENT);
+        retain(target);
+    }
+    submit();
     checked(swapchain_->Present(vsync ? 1 : 0, 0), "Present native D3D12 swapchain");
-    // Complete presentation before the next frame reuses its allocator. UI
-    // borrowing retires independently in finishUiFrame, after all UI queues.
-    signalAndWait();
 }
-void Device12::prepareUi() {
-    endRenderPass(); beginFrame();
-    for (auto it = sampledTextures_.begin(); it != sampledTextures_.end();) {
-        auto texture = it->lock();
-        if (!texture) { it = sampledTextures_.erase(it); continue; }
+void Device12::prepareUi(std::span<const std::uint64_t> textureIds, bool renderMain) {
+    endRenderPass();
+    for (auto id : textureIds) {
+        const auto found = uiTexturesById_.find(id);
+        if (found == uiTexturesById_.end()) continue; // Backend-managed font SRV.
+        auto texture = found->second.lock();
+        if (!texture) continue;
         retain(texture);
         transition(*texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ++it;
     }
+    if (!renderMain) return;
     auto target = backbuffer(); retain(target);
     auto& texture = owned<Texture12>(target, identity_); transition(texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const auto rtv = texture.colors->cpu(); list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     ID3D12DescriptorHeap* heaps[] = {sampledPool_->heap.Get()}; list_->SetDescriptorHeaps(1, heaps);
 }
-void Device12::finishUiFrame() {
+void Device12::finishUiFrame(bool renderedMain) {
     require(!activePass_, "Finish UI frame requires the graphics pass to have ended.");
     // The caller has returned from RenderPlatformWindowsDefault, including the
-    // vendored secondary queues' fence waits in Renderer_SwapBuffers. Finish
-    // any main work even when the main HWND was minimized and never presented.
-    submitAndWait();
+    // vendored secondary queues' fence waits in Renderer_SwapBuffers.
+    if (renderedMain) {
+        auto target = backbuffer();
+        transition(owned<Texture12>(target, identity_), D3D12_RESOURCE_STATE_PRESENT);
+        retain(target);
+    }
+    if (open_) {
+        submissions_[submissionIndex_].uiDescriptors.swap(retiredUiDescriptors_);
+        submit();
+    } else if (!retiredUiDescriptors_.empty()) {
+        // A late free can still be referenced by an earlier main UI frame.
+        waitFence(nextFence_);
+        releaseUiDescriptors();
+    }
     uiBorrowedTextures_.clear();
-    releaseUiDescriptors();
 }
 void Device12::releaseBorrowedUiTextures() {
     // Platform UI may still hold descriptors from the previous surface; the
@@ -1066,7 +1145,9 @@ std::uint64_t Device12::uiTextureId(const TextureHandle& handle) {
     // Retain the texture immediately, even if its owner replaces it meanwhile.
     if (std::find(uiBorrowedTextures_.begin(), uiBorrowedTextures_.end(), handle) == uiBorrowedTextures_.end())
         uiBorrowedTextures_.push_back(handle);
-    return texture.sampled->gpu().ptr;
+    const auto id = texture.sampled->gpu().ptr;
+    uiTexturesById_[id] = std::static_pointer_cast<Texture12>(handle);
+    return id;
 }
 TextureHandle Device12::uploadRgba8(std::uint32_t width, std::uint32_t height,
     std::span<const std::byte> bytes, std::string_view name) {

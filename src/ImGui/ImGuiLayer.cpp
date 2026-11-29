@@ -17,6 +17,7 @@
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -283,7 +284,7 @@ bool ImGuiLayer::initializeBackends(void* window, ID3D11Device* device,
             ImGui_ImplDX12_InitInfo info;
             info.Device = d3d12_->device->device();
             info.CommandQueue = d3d12_->device->queue();
-            info.NumFramesInFlight = 2;
+            info.NumFramesInFlight = renderer::d3d12::D3D12RhiDevice::maxFramesInFlight;
             info.RTVFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
             info.DSVFormat = DXGI_FORMAT_UNKNOWN;
             info.UserData = d3d12_.get();
@@ -423,25 +424,37 @@ void ImGuiLayer::endFrame(bool renderMain) {
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(context_));
     ImGui::Render();
     frameActive_ = false;
+    const bool platformWindows = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
     if (d3d12_) {
-        // Secondary viewport queues also sample freshly rendered previews when
-        // the main window is minimized and its draw submission is skipped.
-        d3d12_->device->prepareUi();
-        if (renderMain) {
-            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), d3d12_->device->commandList());
+        if (platformWindows) ImGui::UpdatePlatformWindows();
+        std::vector<std::uint64_t> textureIds;
+        const auto collectTextures = [&](const ImDrawData* data) {
+            if (!data) return;
+            for (const auto* drawList : data->CmdLists)
+                for (const auto& command : drawList->CmdBuffer)
+                    if (command.ElemCount) textureIds.push_back(command.GetTexID());
+        };
+        if (renderMain) collectTextures(ImGui::GetDrawData());
+        bool hasSecondaryQueue = false;
+        const auto& viewports = ImGui::GetPlatformIO().Viewports;
+        for (int index = 1; platformWindows && index < viewports.Size; ++index) {
+            if (viewports[index]->Flags & ImGuiViewportFlags_IsMinimized) continue;
+            hasSecondaryQueue = true;
+            collectTextures(viewports[index]->DrawData);
         }
-        // This vendored backend creates separate queues for secondary HWNDs.
-        // Complete scene/preview writes before those queues sample their SRVs.
-        // Main swap-chain present remains the SceneRenderer's responsibility.
-        d3d12_->device->submitAndWait();
-    } else if (renderMain) {
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        std::sort(textureIds.begin(), textureIds.end());
+        textureIds.erase(std::unique(textureIds.begin(), textureIds.end()), textureIds.end());
+        d3d12_->device->prepareUi(textureIds, renderMain);
+        if (renderMain)
+            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), d3d12_->device->commandList());
+        // Only detached renderer queues need completed main-queue writes.
+        if (hasSecondaryQueue) d3d12_->device->submitAndWait();
+    } else {
+        if (renderMain) ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (platformWindows) ImGui::UpdatePlatformWindows();
     }
-    if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
-        ImGui::UpdatePlatformWindows();
-        ImGui::RenderPlatformWindowsDefault();
-    }
-    if (d3d12_) d3d12_->device->finishUiFrame();
+    if (platformWindows) ImGui::RenderPlatformWindowsDefault();
+    if (d3d12_) d3d12_->device->finishUiFrame(renderMain);
     const auto now = std::chrono::steady_clock::now();
     const auto& owned = *static_cast<ImGuiContext*>(context_);
     for (const auto* window : owned.Windows) {
