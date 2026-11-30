@@ -1,6 +1,7 @@
 #include "EditorSmoke.h"
 #include "DiagnosticsSmoke.h"
 #include "ImportSmoke.h"
+#include "../src/Editor/HlslHints.h"
 #include <RestArtEngine/Core/TraceProfiler.h>
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -4790,6 +4791,24 @@ Surface EvaluateMaterial(float3 worldPosition, float3 normal, Surface material)
 void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImGuiLayer& ui,
     rae::editor::SceneEditor& editor, const rae::project::ProjectPaths& project, const std::filesystem::path& output) {
     using namespace rae;
+    const auto hasHint = [](std::string_view source, bool custom, std::string_view name) {
+        const auto hints = rae::editor::hlslHints(source, source.size(), custom);
+        return std::any_of(hints.begin(), hints.end(),
+            [&](const auto& item) { return item.name == name; });
+    };
+    require(hasHint("return A.r", true, "rgb") && !hasHint("return A.r", false, "rgb"),
+        "Material-node input hints leaked into the shared shader.");
+    require(hasHint("float fn(Surface s) { return s.rou", false, "roughness"),
+        "The shared shader did not use the declared Surface parameter.");
+    require(hasHint("float2 uv; return uv.", true, "xy") && !hasHint("float2 uv; return uv.", true, "rgb"),
+        "Hinted swizzles did not respect the local vector width.");
+    require(!hasHint("// satu", true, "saturate") && !hasHint("/* satu", true, "saturate") &&
+        !hasHint("{ float tempValue; } return tempV", true, "tempValue"),
+        "Comments or out-of-scope locals were treated as active code.");
+    const rae::editor::HlslHintInputs inputs{{{"Tint", "float3"}, {"Strength", "float"}, {}}};
+    const auto named = rae::editor::hlslHints("return Str", 10, true, false, inputs);
+    require(named.size() == 1 && named.front().name == "Strength" && named.front().detail == "float",
+        "The hint did not expose the user's declared name and type.");
     std::string error;
     const auto id = editor.assets().createMaterial("Graph UI test");
     require(editor.saveMaterialAsset(id, error), error);
@@ -4815,7 +4834,7 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
         const float background[]{0, 0, 0, 1};
         require(renderer.clear(background, error), error);
         ui.beginFrame(.1f);
-        ImGui::LogToBuffer();
+        ImGui::LogToBuffer(0); // Observe the declaration tree in its actual open or closed state.
         editor.drawMaterialWindow(renderer);
         widgetText = ctx->LogBuffer.c_str();
         ImGui::LogFinish();
@@ -4913,9 +4932,45 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
     activate(ImHashStr("Constant blue", 0, popupId()));
     require(editor.materialPreview()->graph.nodes[2].code == "return A;", "A code example bypassed the draft.");
     activate(ImHashStr("Compile & preview", 0, customScope));
-    const auto exampleBody = editor.materialPreview()->graph.nodes[2].code;
-    require(exampleBody == "return float4(0.05, 0.25, 0.8, 1.0);", "The zero-input blue example did not compile.");
-    const auto writeBody = [&](const char* text) {
+    require(editor.materialPreview()->graph.nodes[2].code == "return float4(0.05, 0.25, 0.8, 1.0);",
+        "The zero-input blue example did not compile.");
+    activate(ImHashStr("Examples...", 0, customScope));
+    activate(ImHashStr("Named Tint and Strength", 0, popupId()));
+    require(editor.materialPreview()->graph.nodes[2].inputs[1].name.empty(), "A declaration bypassed compilation.");
+    activate(ImHashStr("Compile & preview", 0, customScope));
+    const auto& compiledNode = editor.materialPreview()->graph.nodes[2];
+    const auto exampleBody = compiledNode.code;
+    require(compiledNode.inputs[0].name == "Tint" && compiledNode.inputs[0].type == assets::MaterialInputType::Float3 &&
+        compiledNode.inputs[1].name == "Strength" && compiledNode.inputs[1].type == assets::MaterialInputType::Float &&
+        exampleBody.find("Strength") != std::string::npos && compiledNode.a == 1, "Named input example failed to publish its bindings.");
+    const auto declarationsId = ImHashStr("Input names and defaults", 0, customScope);
+    activate(declarationsId);
+    require(widgetText.find("HLSL name") != std::string::npos, "Input declaration fields did not open.");
+    const auto spareSlot = ImHashStr("C", 0, declarationsId);
+    const auto nameField = ImHashStr("HLSL name", 0, spareSlot);
+    ImGui::SetScrollY(window, window->ScrollMax.y);
+    frame();
+    ImGui::ActivateItemByID(nameField);
+    ctx->NavNextActivateFlags = ImGuiActivateFlags_PreferInput;
+    frame(); frame();
+    require(ctx->ActiveId == nameField, "Input name field did not take keyboard focus.");
+    input.events = [](ImGuiIO& io) { io.AddInputCharactersUTF8("Coat"); };
+    frame();
+    ImGui::ClearActiveID();
+    frame();
+    require(editor.materialPreview()->graph.nodes[2].inputs[2].name.empty(), "Editing a declaration published it early.");
+    activate(ImHashStr("Type", 0, spareSlot));
+    // Combo's built-in string-array picker assigns the index as an inner ID.
+    const int scalar = 0;
+    activate(ImHashStr("float", 0, ImHashData(&scalar, sizeof(scalar), popupId())));
+    if (renderer.device())
+        captureD3D11PlatformWindow(renderer, ctx, window, output / "custom-hlsl-declarations.bmp");
+    activate(declarationsId);
+    activate(ImHashStr("Compile & preview", 0, customScope));
+    require(editor.materialPreview()->graph.nodes[2].inputs[2].name == "Coat" &&
+        editor.materialPreview()->graph.nodes[2].inputs[2].type == assets::MaterialInputType::Float,
+        "Typing a named scalar in the declaration inspector did not publish it.");
+    const auto writeBody = [&](const char* text, bool checkHints = false) {
         const auto widget = ImHashStr("##HLSL body", 0, customScope);
         auto* sourceWindow = codeWindow("##HLSL body");
         ImGui::ScrollToRectEx(window, sourceWindow->Rect(), ImGuiScrollFlags_KeepVisibleEdgeY);
@@ -4939,15 +4994,46 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
         require(ctx->InputTextState.TextA.Data && std::string_view(ctx->InputTextState.TextA.Data) == text,
             "HLSL source replacement failed. Editor text: " +
             std::string(ctx->InputTextState.TextA.Data ? ctx->InputTextState.TextA.Data : "<empty>"));
+        if (checkHints) {
+            frame();
+            require(widgetText.find("saturate") != std::string::npos,
+                "Typing the function prefix did not display the HLSL signature.");
+            input.events = [](ImGuiIO& io) { io.AddInputCharactersUTF8(" "); };
+            frame(); frame();
+            require(widgetText.find("HLSL hints") == std::string::npos, "Automatic hints persisted after whitespace.");
+            input.events = [](ImGuiIO& io) {
+                io.AddKeyEvent(ImGuiMod_Ctrl, true); io.AddKeyEvent(ImGuiKey_Space, true);
+            };
+            frame();
+            input.events = [](ImGuiIO& io) {
+                io.AddKeyEvent(ImGuiKey_Space, false); io.AddKeyEvent(ImGuiMod_Ctrl, false);
+            };
+            frame();
+            const auto requestedAt = std::string(text) + " ";
+            const auto hintTitle = widgetText.find("HLSL hints");
+            require(hintTitle != std::string::npos && widgetText.find("Strength", hintTitle) != std::string::npos &&
+                ctx->ActiveId == widget && std::string_view(ctx->InputTextState.TextA.Data) == requestedAt &&
+                editor.materialPreview()->graph.nodes[2].code == exampleBody,
+                "Requesting HLSL hints changed the text, focus or compiled material.");
+            if (renderer.device())
+                captureD3D11PlatformWindow(renderer, ctx, window, output / "custom-hlsl-hints.bmp");
+            input.events = [](ImGuiIO& io) { io.AddKeyEvent(ImGuiKey_Tab, true); };
+            frame();
+            input.events = [](ImGuiIO& io) { io.AddKeyEvent(ImGuiKey_Tab, false); };
+            frame();
+            require(ctx->ActiveId == widget && std::string(ctx->InputTextState.TextA.Data) == requestedAt + "\t",
+                "The hint intercepted Tab instead of leaving indentation to the code editor.");
+        }
         ImGui::ClearActiveID();
         frame();
     };
+    writeBody("return satu", true);
     writeBody("return invalid_token;");
     activate(ImHashStr("Compile & preview", 0, customScope));
     require(editor.materialPreview()->graph.nodes[2].code == exampleBody, "Failed compilation replaced the preview.");
     activate(ImHashStr("Apply material", 0, pageId));
     require(editor.assets().findMaterial(id)->graph.nodes.empty(), "Apply accepted pending uncompiled code.");
-    const char* body = "// Swap red and blue, keeping alpha.\nreturn float4(A.bgr, A.a);";
+    const char* body = "// Mix the declared inputs into a local variable.\nfloat3 paint = Tint * Strength;\nreturn float4(paint, 1.0);";
     writeBody(body);
     activate(ImHashStr("Compile & preview", 0, customScope));
     require(editor.materialPreview()->graph.nodes[2].code == body,
@@ -4984,6 +5070,6 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
         {"image", expected.nodes.front().texture}, {"baseColor", expected.baseColor},
         {"checks", {"Native material workspace", "Create texture and math nodes", "Choose project image",
             "Connect output", "Graph undo and redo", "Draft isolation", "HLSL edit, compile and failure recovery",
-            "Apply, discard, save and reload"}}}.dump(2);
+            "Read-only HLSL context hints", "Apply, discard, save and reload"}}}.dump(2);
     std::cout << "PASS: material graph editor texture selection, wiring, per-material HLSL and persistence.\n";
 }

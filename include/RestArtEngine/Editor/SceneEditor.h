@@ -8,6 +8,7 @@
 #include <RestArtEngine/Renderer/SceneRenderer.h>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <RestArtEngine/Editor/EditorDockManager.h>
@@ -311,7 +312,12 @@ private:
     int graphSelectedNode_ = -1;
     unsigned graphGesture_ = 0;
     std::vector<std::string> graphImages_;
-    std::map<int, std::string> graphCodeDrafts_;
+    struct GraphHlslDraft {
+        std::string code;
+        std::array<assets::MaterialInputDeclaration, 3> inputs;
+        std::array<std::optional<std::array<float, 4>>, 3> pendingDefaults;
+    };
+    std::map<int, GraphHlslDraft> graphCodeDrafts_;
     std::string graphDiagnostics_;
     std::string shaderDraft_, shaderSaved_, diagnostics_, status_;
     bool sceneDirty_ = false, materialDraftDirty_ = false;

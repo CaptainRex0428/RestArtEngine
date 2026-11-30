@@ -2,8 +2,11 @@
 // nodes, so every connection offered by the UI has an evaluation order.
 namespace {
 using assets::MaterialGraph;
+using assets::MaterialInputDeclaration;
+using assets::MaterialInputType;
 using assets::MaterialNode;
 using assets::MaterialOp;
+constexpr const char* graphHlslSlots[] = {"A", "B", "C"};
 constexpr const char* graphOpLabels[] = {
     "Scalar", "Color", "UV", "Texture sample", "Add", "Multiply", "Lerp", "Saturate", "Channel", "Custom HLSL"
 };
@@ -37,31 +40,78 @@ const char* hlslInputComponents(MaterialOp op) {
     }
 }
 
-void graphHlslInput(const char* input, const MaterialGraph& graph, int limit, int& source) {
+void graphHlslInput(const char* input, const MaterialGraph& graph, int limit, int& source,
+    const MaterialInputDeclaration& active) {
     std::string label = input;
-    if (source >= 0) label += hlslInputComponents(graph.nodes[source].op);
+    if (!active.name.empty()) label += " (" + active.name + ")";
+    else if (source >= 0) label += hlslInputComponents(graph.nodes[source].op);
     label += "###";
     label += input;
-    graphConnection(label.c_str(), graph, limit, source, "Zero");
+    graphConnection(label.c_str(), graph, limit, source, active.name.empty() ? "Zero" : "Default value");
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         if (source >= 0)
             ImGui::SetTooltip("%s is the float4 result of %s.", input, graphNodeLabel(graph, source).c_str());
+        else if (!active.name.empty())
+            ImGui::SetTooltip("%s reads the default value for %s.", input, active.name.c_str());
         else
             ImGui::SetTooltip("%s is unconnected and reads as float4(0, 0, 0, 0).", input);
     }
 }
 
-const char* chooseGraphHlslExample() {
+bool graphHlslDeclaration(MaterialInputDeclaration& draft, MaterialInputDeclaration& active, bool connected,
+    std::optional<std::array<float, 4>>& pendingDefault) {
+    bool edited = textInput("HLSL name", draft.name);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A name adds a typed variable for this slot. Leave it empty for the float4 slot alone.");
+    int type = static_cast<int>(draft.type);
+    ImGui::BeginDisabled(draft.name.empty());
+    if (ImGui::Combo("Type", &type, "float\0float2\0float3\0float4\0")) {
+        draft.type = static_cast<MaterialInputType>(type);
+        edited = true;
+    }
+    ImGui::EndDisabled();
+    const auto typeName = assets::materialInputTypeName(draft.type);
+    if (!draft.name.empty()) ImGui::TextWrapped("%.*s %s", static_cast<int>(typeName.size()), typeName.data(), draft.name.c_str());
+    const bool staged = draft.name != active.name || draft.type != active.type || pendingDefault.has_value();
+    auto stagedValue = pendingDefault.value_or(active.value);
+    auto& value = staged ? stagedValue : active.value;
+    const int components = static_cast<int>(draft.type) + 1;
+    ImGui::BeginDisabled(draft.name.empty() || (connected && !staged));
+    const bool valueEdited = components == 1
+        ? ImGui::DragFloat("Default value", value.data(), .01f)
+        : ImGui::DragScalarN("Default value", ImGuiDataType_Float, value.data(), components, .01f);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (draft.name.empty()) ImGui::SetTooltip("Name the input to define a default value.");
+        else if (connected) ImGui::SetTooltip("Unplug the slot to use the default value.");
+        else if (staged) ImGui::SetTooltip("Compile the HLSL draft to preview this default value.");
+        else ImGui::SetTooltip("Changes update the material preview immediately.");
+    }
+    if (valueEdited && staged) {
+        if (stagedValue != active.value) pendingDefault = stagedValue;
+        else pendingDefault.reset();
+        edited = true;
+    }
+    return edited;
+}
+
+struct GraphHlslExample {
+    const char* code = nullptr;
+    bool namedInputs = false;
+};
+
+GraphHlslExample chooseGraphHlslExample() {
     if (ImGui::Button("Examples...")) ImGui::OpenPopup("HLSL examples");
-    if (!ImGui::BeginPopup("HLSL examples")) return nullptr;
-    ImGui::TextDisabled("Replace the code draft");
-    const char* body = nullptr;
-    if (ImGui::MenuItem("Constant blue")) body = "return float4(0.05, 0.25, 0.8, 1.0);";
-    if (ImGui::MenuItem("Pass through A")) body = "return A;";
-    if (ImGui::MenuItem("Scale A by B.x")) body = "return float4(A.rgb * B.x, A.a);";
-    if (ImGui::MenuItem("Blend A and B by C.x")) body = "return lerp(A, B, saturate(C.x));";
+    if (!ImGui::BeginPopup("HLSL examples")) return {};
+    ImGui::TextDisabled("Load into the HLSL draft");
+    GraphHlslExample example;
+    if (ImGui::MenuItem("Constant blue")) example.code = "return float4(0.05, 0.25, 0.8, 1.0);";
+    if (ImGui::MenuItem("Pass through A")) example.code = "return A;";
+    if (ImGui::MenuItem("Scale A by B.x")) example.code = "return float4(A.rgb * B.x, A.a);";
+    if (ImGui::MenuItem("Blend A and B by C.x")) example.code = "return lerp(A, B, saturate(C.x));";
+    if (ImGui::MenuItem("Named Tint and Strength"))
+        example = {"float3 paint = Tint * Strength;\nreturn float4(paint, 1.0);", true};
     ImGui::EndPopup();
-    return body;
+    return example;
 }
 
 bool graphImageExtension(std::filesystem::path file) {
@@ -264,34 +314,99 @@ void SceneEditor::drawMaterialGraph(renderer::SceneRenderer& renderer) {
             break;
         }
         case MaterialOp::CustomHlsl: {
-            graphHlslInput("A", graph, index, node.a);
-            graphHlslInput("B", graph, index, node.b);
-            graphHlslInput("C", graph, index, node.c);
+            const std::array links{&node.a, &node.b, &node.c};
+            const auto pending = graphCodeDrafts_.find(index);
+            auto draft = pending == graphCodeDrafts_.end() ? GraphHlslDraft{node.code, node.inputs, {}} : pending->second;
+            for (std::size_t slot = 0; slot < links.size(); ++slot)
+                graphHlslInput(graphHlslSlots[slot], graph, index, *links[slot], node.inputs[slot]);
+            bool declarationEdited = false;
+            std::string signature;
+            for (std::size_t slot = 0; slot < links.size(); ++slot) {
+                const auto& input = draft.inputs[slot];
+                if (slot) signature += ", ";
+                signature += input.name.empty() ? "float4" : assets::materialInputTypeName(input.type);
+                signature += ' ';
+                signature += input.name.empty() ? graphHlslSlots[slot] : input.name;
+            }
+            ImGui::TextWrapped("Inputs (%s) -> float4", signature.c_str());
+            if (ImGui::TreeNode("Input names and defaults")) {
+                ImGui::TextWrapped("Use names and types in the HLSL body. Compile to apply declaration changes.");
+                for (std::size_t slot = 0; slot < links.size(); ++slot) {
+                    ImGui::PushID(graphHlslSlots[slot]);
+                    ImGui::SeparatorText(graphHlslSlots[slot]);
+                    declarationEdited |= graphHlslDeclaration(draft.inputs[slot], node.inputs[slot],
+                        *links[slot] >= 0, draft.pendingDefaults[slot]);
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
             const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted("HLSL body (returns float4)");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Type or press Ctrl+Space for HLSL hints.");
             const auto& style = ImGui::GetStyle();
             const float examplesWidth = ImGui::CalcTextSize("Examples...").x + 2 * style.FramePadding.x;
             if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + examplesWidth <= right) ImGui::SameLine();
-            const char* example = chooseGraphHlslExample();
-            const auto pending = graphCodeDrafts_.find(index);
-            auto body = pending == graphCodeDrafts_.end() ? node.code : pending->second;
-            const bool edited = shaderCodeInput("##HLSL body", body, {-1, ImGui::GetTextLineHeightWithSpacing() * 5.f});
-            if (example) body = example;
-            if (edited || example) {
-                if (body == node.code) graphCodeDrafts_.erase(index);
-                else graphCodeDrafts_[index] = body;
+            const auto example = chooseGraphHlslExample();
+            if (example.code) draft.code = example.code;
+            if (example.namedInputs) {
+                draft.inputs[0].name = "Tint";
+                draft.inputs[0].type = MaterialInputType::Float3;
+                draft.inputs[1].name = "Strength";
+                draft.inputs[1].type = MaterialInputType::Float;
+                draft.inputs[2].name.clear();
+                draft.pendingDefaults[0] = std::array{.05f, .25f, .8f, 1.f};
+                draft.pendingDefaults[1] = std::array{1.f, 0.f, 0.f, 0.f};
+            }
+            std::array<std::string, 3> sources;
+            HlslHintInputs declarations;
+            for (std::size_t slot = 0; slot < links.size(); ++slot) {
+                const auto& input = draft.inputs[slot];
+                const int link = *links[slot];
+                sources[slot] = link >= 0 ? graphNodeLabel(graph, link)
+                    : input.name.empty() ? "Unconnected (zero)" : "Default value";
+                declarations[slot] = {input.name, std::string(assets::materialInputTypeName(input.type))};
+            }
+            const bool edited = shaderCodeInput("##HLSL body", draft.code,
+                {-1, ImGui::GetTextLineHeightWithSpacing() * 5.f}, &sources, declarations);
+            ImGui::TextWrapped("Base color uses RGB. Roughness and metallic use R.");
+            if (edited || example.code || declarationEdited) {
+                bool changed = draft.code != node.code;
+                for (std::size_t slot = 0; slot < links.size(); ++slot) {
+                    const auto& current = node.inputs[slot];
+                    auto& next = draft.inputs[slot];
+                    if (next.name.empty()) {
+                        next.type = MaterialInputType::Float4;
+                        draft.pendingDefaults[slot].reset();
+                    }
+                    const auto& value = draft.pendingDefaults[slot];
+                    changed |= next.name != current.name || next.type != current.type || (value && *value != current.value);
+                }
+                if (changed) graphCodeDrafts_[index] = std::move(draft);
+                else graphCodeDrafts_.erase(index);
                 graphDiagnostics_.clear();
                 restoreDraftGraph(graph);
             }
             ImGui::BeginDisabled(graphCodeDrafts_.empty());
             if (ImGui::Button("Compile & preview")) {
                 auto candidate = graph;
-                for (const auto& [at, code] : graphCodeDrafts_) candidate.nodes[at].code = code;
+                for (const auto& [at, pendingDraft] : graphCodeDrafts_) {
+                    auto& target = candidate.nodes[at];
+                    target.code = pendingDraft.code;
+                    for (std::size_t slot = 0; slot < target.inputs.size(); ++slot) {
+                        target.inputs[slot].name = pendingDraft.inputs[slot].name;
+                        target.inputs[slot].type = pendingDraft.inputs[slot].type;
+                        if (const auto& value = pendingDraft.pendingDefaults[slot]) target.inputs[slot].value = *value;
+                    }
+                }
                 if (assets::validateMaterialGraph(candidate, graphDiagnostics_) &&
                     renderer.prepareMaterialGraph(candidate, graphDiagnostics_)) {
                     // Keep references into the active node list valid for the rest of this frame.
-                    for (const auto& [at, code] : graphCodeDrafts_) graph.nodes[at].code = code;
+                    for (const auto& entry : graphCodeDrafts_) {
+                        const auto at = entry.first;
+                        graph.nodes[at].code = std::move(candidate.nodes[at].code);
+                        graph.nodes[at].inputs = std::move(candidate.nodes[at].inputs);
+                    }
                     graphCodeDrafts_.clear();
                     graphDiagnostics_ = "Compilation succeeded.";
                     status_ = "Material preview updated. Apply to confirm the draft.";
@@ -300,13 +415,13 @@ void SceneEditor::drawMaterialGraph(renderer::SceneRenderer& renderer) {
                 }
             }
             ImGui::EndDisabled();
-            continueButtonRow("Revert code");
+            continueButtonRow("Revert HLSL");
             ImGui::BeginDisabled(!graphCodeDrafts_.contains(index));
-            if (ImGui::Button("Revert code")) {
+            if (ImGui::Button("Revert HLSL")) {
                 graphCodeDrafts_.erase(index);
                 graphDiagnostics_.clear();
                 restoreDraftGraph(graph);
-                status_ = "Restored the last compiled code for this node.";
+                status_ = "Restored the last compiled HLSL and input declarations for this node.";
             }
             ImGui::EndDisabled();
             break;

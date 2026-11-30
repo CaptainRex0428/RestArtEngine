@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HlslHints.h"
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -178,9 +180,34 @@ inline void colorText(ImGuiWindow& editor, std::string_view source, float horizo
         for (int i = 0; i < 4; ++i) verts[color.firstVertex + i].col = color.ink;
 }
 
+inline const std::vector<HlslHint>& cachedHints(std::string_view source, int cursor, bool material, bool explicitRequest,
+    const HlslHintInputs& declarations) {
+    // Keep one owning result even when ImGui switches contexts.
+    struct Query {
+        bool material = false;
+        bool explicitRequest = false;
+        std::string prefix;
+        HlslHintInputs declarations;
+        std::vector<HlslHint> result;
+    };
+    static thread_local Query cached;
+    if (cursor < 0 || static_cast<std::size_t>(cursor) > hlsl_hints::maxSourceBytes) {
+        cached = {};
+        return cached.result;
+    }
+    const auto before = source.substr(0, static_cast<std::size_t>(cursor));
+    if (cached.material != material || cached.explicitRequest != explicitRequest || cached.prefix != before ||
+        cached.declarations != declarations) {
+        cached = {material, explicitRequest, std::string(before), declarations,
+            hlslHints(before, before.size(), material, explicitRequest, declarations)};
+    }
+    return cached.result;
+}
+
 } // namespace shader_code
 
-inline bool shaderCodeInput(const char* label, std::string& text, ImVec2 size) {
+inline bool shaderCodeInput(const char* label, std::string& text, ImVec2 size,
+    const std::array<std::string, 3>* materialInputs = nullptr, const HlslHintInputs& declarations = {}) {
     auto* parent = ImGui::GetCurrentWindow();
     const auto id = parent->GetID(label);
     const auto resize = [](ImGuiInputTextCallbackData* data) {
@@ -191,14 +218,75 @@ inline bool shaderCodeInput(const char* label, std::string& text, ImVec2 size) {
     };
     const bool changed = ImGui::InputTextMultiline(label, text.data(), text.capacity() + 1, size,
         ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput, resize, &text);
+    auto* storage = ImGui::GetStateStorage();
+    const auto hintsId = ImHashStr("HLSL hints", 0, id);
+    const auto cursorId = ImHashStr("HLSL hint cursor", 0, id);
+    const auto& context = *ImGui::GetCurrentContext();
+    const auto* state = ImGui::GetInputTextState(id);
+    const bool focused = !context.IO.AppFocusLost && ImGui::IsItemActive() && state && !state->HasSelection() &&
+        (context.LastItemData.ItemFlags & ImGuiItemFlags_Disabled) == 0;
+    int hintMode = storage->GetInt(hintsId);
+    const int cursor = focused ? state->GetCursorPos() : -1;
+    if (!focused || context.ActiveIdIsJustActivated) hintMode = 0;
+    if (focused && (changed || (hintMode == 2 && cursor != storage->GetInt(cursorId)))) hintMode = 1;
+    if (focused && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Space)) hintMode = 2;
+    storage->SetInt(hintsId, hintMode);
+    storage->SetInt(cursorId, cursor);
+
     // Multiline InputText owns a child draw list in the pinned ImGui version.
     // Only recolour its existing geometry; layout, editing and clipping remain native.
     for (auto* child : parent->DC.ChildWindows) {
         if (child->ChildId != id || child->SkipItems) continue;
-        const auto& context = *ImGui::GetCurrentContext();
-        const auto* state = ImGui::GetInputTextState(id);
         const bool editing = context.ActiveId == id || context.ActiveId == ImGui::GetWindowScrollbarID(child, ImGuiAxis_Y);
         shader_code::colorText(*child, text, state && editing ? state->Scroll.x : 0.f);
+        if (hintMode == 0 || !context.PlatformImeData.WantVisible) break;
+        const auto& hints = shader_code::cachedHints(text, cursor, materialInputs != nullptr, hintMode == 2, declarations);
+        if (hints.empty()) break;
+        // Pin the passive tooltip to the editor's own viewport. A floating
+        // material window may be on a different monitor from the mouse.
+        const auto* view = child->Viewport;
+        const auto& style = ImGui::GetStyle();
+        const float left = view->WorkPos.x + style.WindowPadding.x;
+        const float right = view->WorkPos.x + view->WorkSize.x - style.WindowPadding.x;
+        const float maxWidth = ImMin(ImGui::GetFontSize() * 34.0f, right - left);
+        if (maxWidth <= 0.0f) break;
+        const auto caret = context.PlatformImeData.InputPos;
+        const float lineHeight = context.PlatformImeData.InputLineHeight;
+        // Keep the panel clear of an offscreen caret when the widget is
+        // scrolled manually, and cap its height to a few useful matches.
+        if (!child->InnerClipRect.Contains(caret)) break;
+        const std::size_t visible = ImMin(hints.size(), std::size_t{6});
+        float height = ImGui::GetTextLineHeightWithSpacing() + style.WindowPadding.y * 2.0f;
+        const auto hintDetail = [&](const HlslHint& hint) {
+            if (materialInputs && hint.detail == "float4 material input" && hint.name.size() == 1 &&
+                hint.name[0] >= 'A' && hint.name[0] <= 'C')
+                return "float4 | " + (*materialInputs)[hint.name[0] - 'A'];
+            return hint.detail;
+        };
+        std::array<std::string, 6> details;
+        for (std::size_t i = 0; i < visible; ++i) {
+            details[i] = hintDetail(hints[i]);
+            const auto line = hints[i].name + "  " + details[i];
+            height += ImGui::CalcTextSize(line.c_str(), nullptr, false, maxWidth).y + style.ItemSpacing.y;
+        }
+        const float bottom = view->WorkPos.y + view->WorkSize.y;
+        const bool below = caret.y + lineHeight + height <= bottom;
+        const float x = ImClamp(caret.x, left, ImMax(left, right - maxWidth - style.WindowPadding.x));
+        const float y = below ? caret.y + lineHeight : ImMax(caret.y, view->WorkPos.y + height);
+        ImGui::SetNextWindowViewport(view->ID);
+        ImGui::SetNextWindowPos({x, y}, ImGuiCond_Always, {0.0f, below ? 0.0f : 1.0f});
+        if (ImGui::BeginTooltip()) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxWidth);
+            ImGui::TextDisabled("HLSL hints");
+            for (std::size_t i = 0; i < visible; ++i) {
+                const auto& hint = hints[i];
+                ImGui::TextUnformatted(hint.name.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", details[i].c_str());
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
         break;
     }
     return changed;

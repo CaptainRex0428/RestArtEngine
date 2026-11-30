@@ -368,7 +368,7 @@ bool SceneEditor::applyMaterial() {
     if (!target) { status_ = "Material no longer exists."; return false; }
     if (readOnlyMaterial(*target)) { status_ = "Engine materials are read-only. Copy to Project to edit."; return false; }
     if (!graphCodeDrafts_.empty()) {
-        status_ = "Compile or discard the pending HLSL edits in Surface graph before applying the material.";
+        status_ = "Compile or revert the HLSL draft in Surface graph before applying the material.";
         return false;
     }
     if (materialDraft_.name.empty() || !validMaterialParameters(materialDraft_)) {
@@ -3416,7 +3416,7 @@ void SceneEditor::drawMaterial(renderer::SceneRenderer& renderer, bool graphPage
     if (readOnly) ImGui::TextWrapped("Engine - read-only. Copy to Project to customize this material.");
     else ImGui::TextWrapped("Content. Parameters preview live. Apply confirms the draft; Save writes assets.");
     if (!graphCodeDrafts_.empty())
-        ImGui::TextColored({1,.7f,.25f,1}, "Pending HLSL edits. Preview uses the last compiled code.");
+        ImGui::TextColored({1,.7f,.25f,1}, "Pending HLSL draft. Preview uses the last compiled declarations and code.");
     else if (materialDraftDirty_) ImGui::TextColored({1,.7f,.25f,1}, "Live preview: draft not applied or saved.");
     else ImGui::TextDisabled("No unapplied material changes.");
     ImGui::BeginDisabled(readOnly);
@@ -3447,6 +3447,7 @@ void SceneEditor::drawMaterial(renderer::SceneRenderer& renderer, bool graphPage
 void SceneEditor::drawShader(renderer::SceneRenderer& renderer) {
     const bool unapplied = shaderDraft_ != renderer.shaderSource();
     ImGui::TextWrapped("Project shared shader. Changes affect every material rendered in this project.");
+    ImGui::TextWrapped("EvaluateMaterial receives worldPosition, normal and material. Edit material.albedo, material.roughness or material.metallic, then return material.");
     ImGui::TextDisabled("%s  |  revision %llu%s", pathText(renderer.materialShaderPath()).c_str(),
         static_cast<unsigned long long>(renderer.shaderRevision()), unapplied ? "  |  unapplied draft" : "");
     if (ImGui::Button("Apply / Compile")) {
@@ -3489,7 +3490,9 @@ void SceneEditor::drawShader(renderer::SceneRenderer& renderer) {
     const float available = ImGui::GetContentRegionAvail().y;
     shaderCodeInput("##Shader source", shaderDraft_, {-1, std::max(80.0f, available - 68.0f)});
     ImGui::BeginChild("Compiler output", {0, 0}, ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted(diagnostics_.empty() ? "Edit EvaluateMaterial() and click Apply. Failed compilation never replaces the active shader." : diagnostics_.c_str());
+    ImGui::TextUnformatted(diagnostics_.empty()
+        ? "Ctrl+Space shows HLSL hints. Apply compiles the shared shader."
+        : diagnostics_.c_str());
     ImGui::EndChild();
 }
 
@@ -3687,7 +3690,8 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
             consoleFocusRequested_ = true;
             if (!mainSurfaceVisible) { outputLogOpen_ = true; outputLogFocusRequested_ = true; }
         }
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Space)) dockManager_.requestFocus(EditorPanel::Content);
+        if (!ImGui::GetInputTextState(ImGui::GetActiveID()) && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Space))
+            dockManager_.requestFocus(EditorPanel::Content);
     }
     if (mainSurfaceVisible) {
         dockManager_.beginFrame(toolbarHeight, statusBarHeight);

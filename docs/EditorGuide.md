@@ -235,17 +235,30 @@ v2/v3 场景引用已加载的材质，v1 仍兼容场景内嵌快照。启动�
 
 粗糙度、金属度等数据图应关闭 **sRGB color**。如果一张图用 G、B 分别存放粗糙度和金属度，可添加两个 **Channel** 节点，取出对应分量并分别接到输出。**UV** 节点的坐标也可先经过运算，再接到采样节点的 **Coordinates**。每张材质图最多容纳 16 个节点，其中最多 4 个可以是纹理采样。
 
-添加 **Custom HLSL** 后，用 A、B、C 旁的下拉框连接前面的节点。下拉框显示当前连接的节点名，代码里仍用 `A`、`B`、`C` 引用它们。每个输入都是 `float4`。标量用 `.x`，颜色或贴图结果用 `.rgb` 取颜色、用 `.a` 取 Alpha 通道，UV 用 `.xy`。显示 **Zero** 的输入等于 `float4(0, 0, 0, 0)`。
+添加 **Custom HLSL** 后，用 A、B、C 旁的下拉框连接前面的节点。展开 **Input names and defaults**，在槽位下填写 **HLSL name**，选择 `float`、`float2`、`float3` 或 `float4`，并设置 **Default value**。代码可以直接读取该名称。名称、类型和初始值在编译通过后生效。已连接的槽位从上游节点的 X 分量开始取值。槽位未连接时，编译通过后拖动 **Default value** 就能实时预览。
 
-代码框只填写函数体，返回 `float4`。第一次可以从 **Examples...** 选择 **Constant blue**，编译后将节点接到 **Base color (RGB)** 看效果。示例会替换当前节点的代码草稿，经过编译才更新预览。底色取返回值的 RGB，粗糙度和金属度取 R。要混合两张颜色贴图，可将它们接到 A、B，把名为 `Blend` 的 Scalar 接到 C，再填写：
+`A`、`B`、`C` 始终可按 `float4` 读取。标量用 `.x`，颜色或贴图结果用 `.rgb` 取颜色、用 `.a` 取 Alpha，UV 用 `.xy`。名称留空且未连接的槽位显示 **Zero**，值为 `float4(0, 0, 0, 0)`。
+
+代码框填写函数体并返回 `float4`，底色取 RGB，粗糙度和金属度取 R。从 **Examples...** 选择 **Named Tint and Strength**，在当前节点的草稿中把 `Tint`（`float3`）和 `Strength`（`float`）声明在 A、B 槽位上。点击 **Compile & preview**，再将此节点接到 **Base color (RGB)**。已有连接继续作为输入。A、B 未连接时，默认得到蓝色和强度 1，点击并拖动默认值即可看到变化。示例也展示了如何定义中间变量。
+
+```hlsl
+float3 paint = Tint * Strength;
+return float4(paint, 1.0);
+```
+
+要混合两张颜色贴图，可将它们接到 A、B，把名为 `Blend` 的 Scalar 接到 C，再填入以下函数体。
 
 ```hlsl
 return lerp(A, B, saturate(C.x));
 ```
 
-点击 **Compile & preview** 编译当前图中待确认的代码。编译通过后，将 Base color 输出接到此节点，拖动 Blend 的数值即可预览混合。编译错误显示在节点区域，画面继续使用最近有效的源码。**Revert code** 可撤回当前节点尚未编译的文字。完成 **Apply material** 和 **Save material asset** 后，该材质的节点、连线及自定义函数体一起写入 `.rasset`。图内的 **Undo / Redo** 用于恢复尚未 Apply 的节点编辑。
+点击 **Compile & preview** 编译当前图的输入声明和代码草稿。编译通过后，将 Base color 输出接到此节点，拖动 Blend 的数值即可预览混合。编译错误显示在节点区域，画面继续使用最近一次通过编译的声明和源码。**Revert HLSL** 可撤回当前节点尚未编译的更改。完成 **Apply material** 和 **Save material asset** 后，节点、连线、声明、默认值及自定义函数体一起写入 `.rasset`。图内的 **Undo / Redo** 用于恢复尚未 Apply 的节点编辑。
 
 ## Shader 编辑与 Apply
+
+**Custom HLSL** 和共享 **Shader Editor** 都能在输入时显示只读的 HLSL 上下文提示。输入 `satu` 会看到 `saturate(x)`；在上面的示例中输入 `Str` 会看到 `Strength` 和类型 `float`，输入 `Tint.` 可查看颜色分量。按 **Ctrl+Space** 可主动查询光标位置。提示保留手动输入和原有的 Tab 缩进。编辑区分析当前源码中的常见声明与内置函数，跨文件 include 和宏的解析由编译器完成。
+
+编辑引擎 C++ 时，通过主菜单 **Edit → Open engine C++ solution...** 打开与 `.sln` 关联的 IDE，使用它的工程级补全和定义跳转。
 
 独立材质窗口的 Shader Editor 页面编辑**当前工程**的 `Shaders/Materials/Standard.hlsli`，默认完整路径是 `Projects/Sandbox/Shaders/Materials/Standard.hlsli`。这是当前工程所有标准材质共享的 HLSL 源码。材质参数资产保存每个材质的数值，Shader 决定这些数值如何参与表面计算。修改共享 Shader 会影响该工程中使用它的所有 Actor，不会修改引擎默认模板或其他工程。
 
