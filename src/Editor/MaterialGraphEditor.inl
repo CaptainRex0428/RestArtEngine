@@ -26,6 +26,44 @@ void graphConnection(const char* label, const MaterialGraph& graph, int limit, i
     ImGui::EndCombo();
 }
 
+const char* hlslInputComponents(MaterialOp op) {
+    switch (op) {
+    case MaterialOp::Scalar:
+    case MaterialOp::Channel: return ".x";
+    case MaterialOp::Color:
+    case MaterialOp::TextureSample: return ".rgb";
+    case MaterialOp::UV: return ".xy";
+    default: return "";
+    }
+}
+
+void graphHlslInput(const char* input, const MaterialGraph& graph, int limit, int& source) {
+    std::string label = input;
+    if (source >= 0) label += hlslInputComponents(graph.nodes[source].op);
+    label += "###";
+    label += input;
+    graphConnection(label.c_str(), graph, limit, source, "Zero");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (source >= 0)
+            ImGui::SetTooltip("%s is the float4 result of %s.", input, graphNodeLabel(graph, source).c_str());
+        else
+            ImGui::SetTooltip("%s is unconnected and reads as float4(0, 0, 0, 0).", input);
+    }
+}
+
+const char* chooseGraphHlslExample() {
+    if (ImGui::Button("Examples...")) ImGui::OpenPopup("HLSL examples");
+    if (!ImGui::BeginPopup("HLSL examples")) return nullptr;
+    ImGui::TextDisabled("Replace the code draft");
+    const char* body = nullptr;
+    if (ImGui::MenuItem("Constant blue")) body = "return float4(0.05, 0.25, 0.8, 1.0);";
+    if (ImGui::MenuItem("Pass through A")) body = "return A;";
+    if (ImGui::MenuItem("Scale A by B.x")) body = "return float4(A.rgb * B.x, A.a);";
+    if (ImGui::MenuItem("Blend A and B by C.x")) body = "return lerp(A, B, saturate(C.x));";
+    ImGui::EndPopup();
+    return body;
+}
+
 bool graphImageExtension(std::filesystem::path file) {
     auto ext = file.extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) {
@@ -226,15 +264,21 @@ void SceneEditor::drawMaterialGraph(renderer::SceneRenderer& renderer) {
             break;
         }
         case MaterialOp::CustomHlsl: {
-            graphConnection("A", graph, index, node.a, "Zero");
-            graphConnection("B", graph, index, node.b, "Zero");
-            graphConnection("C", graph, index, node.c, "Zero");
-            ImGui::TextDisabled("HLSL function body  |  float4 A, B, C  ->  float4");
+            graphHlslInput("A", graph, index, node.a);
+            graphHlslInput("B", graph, index, node.b);
+            graphHlslInput("C", graph, index, node.c);
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("HLSL body (returns float4)");
+            const auto& style = ImGui::GetStyle();
+            const float examplesWidth = ImGui::CalcTextSize("Examples...").x + 2 * style.FramePadding.x;
+            if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + examplesWidth <= right) ImGui::SameLine();
+            const char* example = chooseGraphHlslExample();
             const auto pending = graphCodeDrafts_.find(index);
             auto body = pending == graphCodeDrafts_.end() ? node.code : pending->second;
-            if (ImGui::InputTextMultiline("##HLSL body", body.data(), body.capacity() + 1,
-                    {-1, ImGui::GetTextLineHeightWithSpacing() * 5.f},
-                    ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput, resizeText, &body)) {
+            const bool edited = shaderCodeInput("##HLSL body", body, {-1, ImGui::GetTextLineHeightWithSpacing() * 5.f});
+            if (example) body = example;
+            if (edited || example) {
                 if (body == node.code) graphCodeDrafts_.erase(index);
                 else graphCodeDrafts_[index] = body;
                 graphDiagnostics_.clear();

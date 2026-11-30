@@ -32,6 +32,8 @@ Scene / Assets 不依赖 ImGui、ImGuizmo 或 DX11；Renderer 提供场景纹理
 
 Scene 与 Details 中的 Actor 材质引用复用同一入口。Content 面板保留资产浏览，Mesh 资产保存几何、命名材质 Slot 与可选 UV 流。Details 按当前实例的 Slot 覆盖、网格默认绑定和兼容回退解析材质。
 
+逐材质 HLSL 与工程共享 Shader 的源码框按词法着色，让关键字、类型、函数、数值、注释和 A/B/C 输入在编辑时可区分。输入、选择与滚动仍由多行文本控件处理。引擎 C++ 使用 **Edit → Open engine C++ solution...** 在 Windows 关联的 IDE 中打开引擎根目录的 `RestArtEngine.sln`，由该 IDE 提供类型补全和定义跳转。源码检出须先生成解决方案。
+
 编辑器通过锁定版 Win32 平台与所选 DX11／DX12 图形后端接入系统 viewport，材质窗口不自动并回主窗口，也不加入工作区默认 Dock 树；关闭保留本次会话草稿和实时预览，应用退出统一确认。普通工作区面板与工具窗自动外移／回嵌，不逐帧绑定主 viewport；DockSpace 宿主和主工具栏继续位于主窗口。普通系统浮窗由主窗口拥有，随主窗口最小化隐藏、恢复后显示；独立材质窗口保留无父窗口的策略。最小化路径继续提交仍需处理的平台窗口并维持 Dock 树，隐藏的场景浮窗不持续渲染。普通面板保留既有无关闭按钮的语义，可关闭工具窗沿各自状态关闭。场景目标尺寸与主 swapchain 分开，图像桌面矩形与纹理局部矩形显式映射，不能按主窗口边界裁掉外部视口。完整跨屏字体 DPI、其他平台／后端不由此自动获得支持。操作说明见 [EditorGuide](EditorGuide.md)，架构契约见 [Architecture](Architecture.md)。
 
 ## Scene / Details 信息分工

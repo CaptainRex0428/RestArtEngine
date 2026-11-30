@@ -4833,14 +4833,37 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
         if (b && b->Window == window) { bar = b; break; }
     }
     require(bar, "Material workspace did not submit its tabs.");
-    ImGuiTabItem* page = nullptr;
-    for (auto& tab : bar->Tabs)
-        if (std::strcmp(ImGui::TabBarGetTabName(bar, &tab), "Surface graph") == 0) page = &tab;
-    require(page, "Missing Surface graph tab.");
-    const auto pageId = page->ID;
-    ImGui::TabBarQueueFocus(bar, page);
-    frame(); frame();
-    require(bar->SelectedTabId == pageId, "Surface graph tab did not open.");
+    const auto openPage = [&](const char* name) {
+        for (auto& tab : bar->Tabs) {
+            if (std::strcmp(ImGui::TabBarGetTabName(bar, &tab), name) != 0) continue;
+            const auto id = tab.ID;
+            ImGui::TabBarQueueFocus(bar, &tab);
+            frame(); frame();
+            require(bar->SelectedTabId == id, std::string("Could not open ") + name);
+            return id;
+        }
+        throw std::runtime_error(std::string("Missing material editor tab: ") + name);
+    };
+    const auto codeWindow = [&](const char* label) -> ImGuiWindow* {
+        for (auto* item : ctx->Windows)
+            if (item->Active && std::strstr(item->Name, label)) return item;
+        throw std::runtime_error(std::string("Missing code input: ") + label);
+    };
+    const auto checkSyntaxColors = [&](const char* label) {
+        // Only glyph quads have nonzero UV area. Exclude selection, caret and frame geometry.
+        std::vector<ImU32> colors;
+        const auto& mesh = *codeWindow(label)->DrawList;
+        for (int i = 0; i + 2 < mesh.IdxBuffer.Size; i += 3) {
+            const auto& a = mesh.VtxBuffer[mesh.IdxBuffer[i]];
+            const auto& b = mesh.VtxBuffer[mesh.IdxBuffer[i + 1]];
+            const auto& c = mesh.VtxBuffer[mesh.IdxBuffer[i + 2]];
+            if (a.col != b.col || a.col != c.col ||
+                (b.uv.x-a.uv.x)*(c.uv.y-a.uv.y) == (c.uv.x-a.uv.x)*(b.uv.y-a.uv.y)) continue;
+            if (std::find(colors.begin(), colors.end(), a.col) == colors.end()) colors.push_back(a.col);
+        }
+        require(colors.size() >= 3, std::string("Code glyphs have fewer than three syntax colors: ") + label);
+    };
+    const auto pageId = openPage("Surface graph");
     const auto graphId = ImHashStr("SurfaceGraphControls", 0, pageId);
     const auto activate = [&](ImGuiID widget) {
         ImGui::ActivateItemByID(widget);
@@ -4886,12 +4909,15 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
     connect("Base color (RGB)", 2);
     const int custom = 2;
     const auto customScope = ImHashData(&custom, sizeof(custom), ImHashStr("GraphNodes", 0, graphId));
+    activate(ImHashStr("Examples...", 0, customScope));
+    activate(ImHashStr("Constant blue", 0, popupId()));
+    require(editor.materialPreview()->graph.nodes[2].code == "return A;", "A code example bypassed the draft.");
+    activate(ImHashStr("Compile & preview", 0, customScope));
+    const auto exampleBody = editor.materialPreview()->graph.nodes[2].code;
+    require(exampleBody == "return float4(0.05, 0.25, 0.8, 1.0);", "The zero-input blue example did not compile.");
     const auto writeBody = [&](const char* text) {
         const auto widget = ImHashStr("##HLSL body", 0, customScope);
-        ImGuiWindow* sourceWindow = nullptr;
-        for (auto* child : ctx->Windows)
-            if (child->Active && std::strstr(child->Name, "##HLSL body")) sourceWindow = child;
-        require(sourceWindow, "HLSL source editor is missing.");
+        auto* sourceWindow = codeWindow("##HLSL body");
         ImGui::ScrollToRectEx(window, sourceWindow->Rect(), ImGuiScrollFlags_KeepVisibleEdgeY);
         frame();
         input.mouse = {sourceWindow->Pos.x + 15.f, sourceWindow->Pos.y + 9.f};
@@ -4918,16 +4944,17 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
     };
     writeBody("return invalid_token;");
     activate(ImHashStr("Compile & preview", 0, customScope));
-    require(editor.materialPreview()->graph.nodes[2].code == "return A;", "Failed compilation replaced the preview.");
+    require(editor.materialPreview()->graph.nodes[2].code == exampleBody, "Failed compilation replaced the preview.");
     activate(ImHashStr("Apply material", 0, pageId));
     require(editor.assets().findMaterial(id)->graph.nodes.empty(), "Apply accepted pending uncompiled code.");
-    const char* body = "return float4(A.bgr, 1);";
+    const char* body = "// Swap red and blue, keeping alpha.\nreturn float4(A.bgr, A.a);";
     writeBody(body);
     activate(ImHashStr("Compile & preview", 0, customScope));
     require(editor.materialPreview()->graph.nodes[2].code == body,
         "Edited per-material source did not compile. Workspace: " + widgetText);
     require(widgetText.find("Compile or discard the pending HLSL") == std::string::npos,
         "Compiling valid material HLSL left a stale error in the workspace.");
+    checkSyntaxColors("##HLSL body");
     if (renderer.device()) {
         ImGui::SetWindowSize(window, {1100, 1010}, ImGuiCond_Always);
         frame();
@@ -4948,6 +4975,10 @@ void runMaterialGraphUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui:
     require(reloaded.loadMaterials(project.contentRoot / "Materials", error), error);
     require(reloaded.findMaterial(id) && reloaded.findMaterial(id)->graph == expected,
         "Saved graph did not survive reloading its project material.");
+    openPage("Shader Editor");
+    checkSyntaxColors("##Shader source");
+    if (renderer.device())
+        captureD3D11PlatformWindow(renderer, ctx, window, output / "shared-shader-workspace.bmp");
     std::filesystem::create_directories(output);
     std::ofstream(output / "material-graph-ui.json") << nlohmann::json{{"passed", true},
         {"image", expected.nodes.front().texture}, {"baseColor", expected.baseColor},

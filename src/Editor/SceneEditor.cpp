@@ -3,6 +3,8 @@
 #endif
 #include <Windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
+#include "ShaderCodeEditor.h"
 #include <RestArtEngine/Editor/SceneEditor.h>
 #include <RestArtEngine/Editor/ProjectSettingsRules.h>
 #include <RestArtEngine/Assets/AssetFile.h>
@@ -1191,6 +1193,19 @@ void SceneEditor::drawEditMenu() {
         if (ImGui::MenuItem(label.c_str(), command.info.shortcut.c_str(), false, usable))
             commands_.invoke(command.info.id);
     }
+    ImGui::Separator();
+    const auto solution = project_.engineRoot / "RestArtEngine.sln";
+    std::error_code ec;
+    const bool hasSolution = std::filesystem::is_regular_file(solution, ec);
+    if (ImGui::MenuItem("Open engine C++ solution...", nullptr, false, hasSolution)) {
+        const auto result = ShellExecuteW(GetActiveWindow(), L"open", solution.c_str(), nullptr,
+            project_.engineRoot.c_str(), SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32)
+            status_ = "Could not open the C++ solution. Choose an IDE for .sln files in Windows.";
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", hasSolution ? "Open the engine sources in the IDE associated with .sln files."
+            : "Generate RestArtEngine.sln in the engine source checkout to enable this command.");
     ImGui::EndMenu();
 }
 
@@ -3472,9 +3487,7 @@ void SceneEditor::drawShader(renderer::SceneRenderer& renderer) {
         }
     }
     const float available = ImGui::GetContentRegionAvail().y;
-    ImGui::InputTextMultiline("##Shader source", shaderDraft_.data(), shaderDraft_.capacity() + 1,
-        {-1, std::max(80.0f, available - 68.0f)},
-        ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput, resizeText, &shaderDraft_);
+    shaderCodeInput("##Shader source", shaderDraft_, {-1, std::max(80.0f, available - 68.0f)});
     ImGui::BeginChild("Compiler output", {0, 0}, ImGuiChildFlags_Borders);
     ImGui::TextUnformatted(diagnostics_.empty() ? "Edit EvaluateMaterial() and click Apply. Failed compilation never replaces the active shader." : diagnostics_.c_str());
     ImGui::EndChild();
