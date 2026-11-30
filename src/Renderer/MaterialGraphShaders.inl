@@ -1,16 +1,22 @@
 // Each custom node is a separate HLSL function. Only the material's two
 // raster surface stages depend on this source; graph values stay in constants.
-GraphProgram buildGraphProgram(const GraphCode& bodies) {
+GraphProgram buildGraphProgram(const GraphCode& code) {
     GraphProgram program;
     program.lastUsed = Clock::now();
     std::string source = "#define RAE_GRAPH_CUSTOM_DEFINED 1\n";
     std::string dispatch = "float4 EvaluateGraphCustom(uint i, float4 A, float4 B, float4 C) {\n";
-    for (unsigned i = 0; i < bodies.size(); ++i) {
-        if (bodies[i].empty()) continue;
+    for (unsigned i = 0; i < code.size(); ++i) {
+        if (code[i].code.empty()) continue;
         const auto index = std::to_string(i);
         const auto name = "RaeMaterialNode" + index;
+        assets::MaterialNode node;
+        node.code = code[i].code;
+        for (std::size_t slot = 0; slot < node.inputs.size(); ++slot) {
+            const auto& [alias, type] = code[i].aliases[slot];
+            node.inputs[slot] = {alias, type};
+        }
         source += "float4 " + name + "(float4 A, float4 B, float4 C) {\n#line 1 \"Material node " +
-            std::to_string(i + 1) + "\"\n" + bodies[i] + "\n}\n";
+            std::to_string(i + 1) + "\"\n" + assets::materialHlslBody(node) + "\n}\n";
         dispatch += "if (i == " + index + ") return " + name + "(A,B,C);\n";
     }
     source += dispatch + "return A;\n}\n#line 1 \"Private/Scene.hlsl\"\n" + sceneSource;
@@ -30,19 +36,21 @@ GraphProgram buildGraphProgram(const GraphCode& bodies) {
 
 GraphProgram* findGraphProgram(const assets::MaterialGraph& graph) {
     if (graph.nodes.size() > assets::MaxMaterialNodes) return nullptr;
-    GraphCodeView code{};
-    bool custom = false;
-    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
-        if (graph.nodes[i].op == assets::MaterialOp::CustomHlsl) {
-            code[i] = graph.nodes[i].code;
-            custom = true;
-        }
-    }
-    if (!custom) return nullptr;
+    const GraphCodeView code(graph.nodes);
+    if (std::none_of(code.begin(), code.end(), [](const assets::MaterialNode& node) {
+        return node.op == assets::MaterialOp::CustomHlsl;
+    })) return nullptr;
     auto found = graphPrograms.find(code);
     if (found == graphPrograms.end()) {
         GraphCode owned;
-        std::copy(code.begin(), code.end(), owned.begin());
+        for (std::size_t i = 0; i < code.size(); ++i) {
+            owned[i].code = GraphCodeLess::body(code, i);
+            if (owned[i].code.empty()) continue;
+            for (std::size_t slot = 0; slot < owned[i].aliases.size(); ++slot) {
+                const auto [name, type] = GraphCodeLess::alias(code, i, slot);
+                owned[i].aliases[slot] = {std::string(name), type};
+            }
+        }
         auto candidate = buildGraphProgram(owned);
         if (!candidate.error.empty())
             rae::diagnostics::runtimeDiagnostics().log(rae::diagnostics::MessageSeverity::Error, "Material", candidate.error);

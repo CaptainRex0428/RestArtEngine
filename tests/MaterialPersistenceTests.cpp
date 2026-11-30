@@ -52,7 +52,13 @@ void graphPersistence(const fs::path& folder) {
     MaterialNode blue = green; blue.channel = 2;
     MaterialNode constant; constant.op = MaterialOp::CustomHlsl; constant.code = "return float4(.25, .25, .25, .25);";
     MaterialNode coat; coat.op = MaterialOp::CustomHlsl; coat.a = 7; coat.b = 10;
-    coat.code = "// 层混合\r\nfloat4 mixed = A * B;\nreturn mixed + C;";
+    coat.code = "// 层混合\r\nfloat3 mixed = Tint * Strength;\nreturn float4(mixed, Alpha);";
+    coat.inputs[0] = {"Tint", MaterialInputType::Float3, {.1f, .2f, .3f, 1.f}};
+    coat.inputs[1] = {"Strength", MaterialInputType::Float, {.75f}};
+    coat.inputs[2] = {"Alpha", MaterialInputType::Float, {1.f}};
+    require(materialHlslBody(constant) == constant.code, "A legacy unbound function body keeps its exact source.");
+    require(materialHlslBody(coat) == "float3 Tint = A.xyz;\nfloat Strength = B.x;\nfloat Alpha = C.x;\n#line 1\n" + coat.code,
+        "Typed input aliases map to the expected slot and preserve user diagnostic line numbers.");
     graph.nodes = {uv, image, tint, weight, multiply, add, lerp, saturate, green, blue, constant, coat};
     graph.baseColor = 11; graph.roughness = 8; graph.metallic = 9;
     library.findMaterial(id)->graph = graph;
@@ -66,6 +72,8 @@ void graphPersistence(const fs::path& folder) {
     require(copyId != id && library.findMaterial(copyId)->graph == graph, "Material copies retain the complete graph.");
     library.findMaterial(copyId)->graph.nodes[3].value[0] = 2;
     library.findMaterial(copyId)->graph.nodes[11].code = "return A;";
+    library.findMaterial(copyId)->graph.nodes[11].inputs[0].name = "Independent";
+    library.findMaterial(copyId)->graph.nodes[11].inputs[2].value[0] = .5f;
     require(library.findMaterial(id)->graph == graph, "Copies own their input values and HLSL source.");
     library.findMaterial(id)->graph.nodes[0].a = 9;
     require(!library.saveMaterial(id, folder, error) && bytes(path) == saved, "An invalid graph save preserves the previous file.");
@@ -76,8 +84,16 @@ void graphPersistence(const fs::path& folder) {
     auto decoded = readMaterial(path);
     require(!oldFile.manifest.at("payload").contains("graph") && readMaterialAssetFile(oldFile, decoded, error) &&
         decoded.graph == MaterialGraph{}, "Old materials load and save without graph metadata.");
+    legacy.graph = graph;
+    legacy.graph.nodes[11].inputs = {};
+    legacy.graph.nodes[11].code = "return A * B;";
+    const auto version1 = makeMaterialAssetFile(legacy);
+    require(version1.manifest["payload"]["graph"]["version"] == 1 &&
+        readMaterialAssetFile(version1, decoded, error) && decoded.graph == legacy.graph,
+        "Version one shader graphs load with legacy float4 slots and zero defaults.");
     decoded.graph = graph;
     const auto goodFile = makeMaterialAssetFile(decoded);
+    require(goodFile.manifest["payload"]["graph"]["version"] == 2, "New input metadata requires version two.");
     const auto reject = [&](const auto& edit) {
         auto bad = goodFile;
         edit(bad.manifest["payload"]["graph"]);
@@ -85,7 +101,20 @@ void graphPersistence(const fs::path& folder) {
             "Invalid graph payload must fail without partially publishing nodes.");
     };
     using Json = nlohmann::json;
-    reject([](Json& g) { g["version"] = 2; });
+    reject([](Json& g) { g["version"] = 3; });
+    reject([](Json& g) { g["version"] = 1; });
+    reject([](Json& g) { g["nodes"][11]["inputs"].erase(1); });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["type"] = "float3x3"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][1]["name"] = "Tint"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = "B"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = "return"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = "half4x3"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = "0Tint"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = "基底色"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["name"] = std::string(MaxMaterialInputNameBytes + 1, 'a'); });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["value"][3] = "1"; });
+    reject([](Json& g) { g["nodes"][11]["inputs"][0]["value"][3] = std::numeric_limits<float>::infinity(); });
+    reject([](Json& g) { g["nodes"][0]["inputs"] = g["nodes"][11]["inputs"]; });
     reject([](Json& g) { g["nodes"][2]["op"] = "unknown"; });
     reject([](Json& g) { g["nodes"][0]["uvSet"] = 4; });
     reject([](Json& g) { g["nodes"][1]["texture"] = "../source.jpg"; });

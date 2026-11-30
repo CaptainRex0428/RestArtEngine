@@ -88,7 +88,13 @@ std::uint64_t antiAliasingSceneKey(const SceneSettings& settings, const scene::W
                     value(node.op); value(node.a); value(node.b); value(node.c); value(node.value);
                     value(node.uvSet); value(node.channel); value(node.srgb);
                     bytes(node.texture.data(), node.texture.size());
-                    if (node.op == assets::MaterialOp::CustomHlsl) bytes(node.code.data(), node.code.size());
+                    if (node.op == assets::MaterialOp::CustomHlsl) {
+                        value(node.code.size()); bytes(node.code.data(), node.code.size());
+                        for (const auto& input : node.inputs) {
+                            value(input.name.size()); bytes(input.name.data(), input.name.size());
+                            if (!input.name.empty()) { value(input.type); value(input.value); }
+                        }
+                    }
                 }
             }
         }

@@ -7,6 +7,7 @@ cbuffer MaterialGraphConstants : register(b11)
     uint4 graphProgram; // instruction count, base color, roughness, metallic
     uint4 graphInstructions[16]; // opcode, a, b, c
     float4 graphValues[16]; // constants, or UV set and texture binding
+    float4 graphInputDefaults[48]; // A/B/C fallbacks for each Custom HLSL instruction
 };
 Texture2D<float4> graphTexture0 : register(t24);
 Texture2D<float4> graphTexture1 : register(t25);
@@ -70,7 +71,10 @@ void ApplyRasterMaterialGraph(GeometryOutput input, inout Surface surface)
             case 6: result = lerp(a, values[op.z], values[op.w].x); break;
             case 7: result = saturate(a); break;
             case 8: result = a[(uint)param.x].xxxx; break;
-            case 9: result = EvaluateGraphCustom(i, a, values[op.z], values[op.w]); break;
+            case 9: result = EvaluateGraphCustom(i,
+                op.y ? a : graphInputDefaults[i * 3],
+                op.z ? values[op.z] : graphInputDefaults[i * 3 + 1],
+                op.w ? values[op.w] : graphInputDefaults[i * 3 + 2]); break;
             default: result = 0; break;
         }
         values[i + 1] = result;

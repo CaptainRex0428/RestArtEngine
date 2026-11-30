@@ -106,9 +106,10 @@ struct alignas(16) MaterialGraphConstants {
     XMUINT4 program;
     std::array<XMUINT4, assets::MaxMaterialNodes> instructions;
     std::array<XMFLOAT4, assets::MaxMaterialNodes> values;
+    std::array<XMFLOAT4, assets::MaxMaterialNodes * 3> inputDefaults;
 };
 static_assert(assets::MaxMaterialNodes == 16 && assets::MaxMaterialTextures == 4);
-static_assert(sizeof(MaterialGraphConstants) == 528);
+static_assert(sizeof(MaterialGraphConstants) == 1296);
 
 bool hasGraphOutput(const assets::MaterialAsset& material) {
     const auto& graph = material.graph;
@@ -338,6 +339,7 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
         {"MaterialGraphConstants","graphProgram",offsetof(MaterialGraphConstants, program),16},
         {"MaterialGraphConstants","graphInstructions",offsetof(MaterialGraphConstants, instructions),16 * assets::MaxMaterialNodes},
         {"MaterialGraphConstants","graphValues",offsetof(MaterialGraphConstants, values),16 * assets::MaxMaterialNodes},
+        {"MaterialGraphConstants","graphInputDefaults",offsetof(MaterialGraphConstants, inputDefaults),16 * assets::MaxMaterialNodes * 3},
         {"SceneConstants","viewProjection",0,64}, {"SceneConstants","cameraPosition",64,16},
         {"SceneConstants","baseColor",80,16}, {"SceneConstants","lightDirectionIntensity",96,16},
         {"SceneConstants","parameters",112,16}, {"SceneConstants","viewportDebug",128,16},
@@ -391,9 +393,9 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
         D3D11_SHADER_TYPE_DESC type{}; variableType->GetDesc(&type);
         if (std::strcmp(variable.buffer, "MaterialGraphConstants") == 0) {
             const bool header = std::strcmp(variable.name, "graphProgram") == 0;
-            const bool values = std::strcmp(variable.name, "graphValues") == 0;
+            const bool values = !header && std::strcmp(variable.name, "graphInstructions") != 0;
             if (type.Class != D3D_SVC_VECTOR || type.Type != (values ? D3D_SVT_FLOAT : D3D_SVT_UINT) ||
-                type.Rows != 1 || type.Columns != 4 || type.Elements != (header ? 0u : assets::MaxMaterialNodes)) {
+                type.Rows != 1 || type.Columns != 4 || type.Elements != (header ? 0u : variable.size / 16)) {
                 error = std::string(entry) + ": incompatible material graph layout: " + variable.name; return false;
             }
         } else if (std::strcmp(variable.name, "sceneLights") == 0) {
@@ -622,13 +624,41 @@ struct SceneRenderer::Impl {
         std::string error;
         std::chrono::steady_clock::time_point lastUsed;
     };
-    using GraphCode = std::array<std::string, assets::MaxMaterialNodes>;
-    using GraphCodeView = std::array<std::string_view, assets::MaxMaterialNodes>;
+    struct GraphCodeNode {
+        std::string code;
+        std::array<std::pair<std::string, assets::MaterialInputType>, 3> aliases{};
+    };
+    using GraphCode = std::array<GraphCodeNode, assets::MaxMaterialNodes>;
+    using GraphCodeView = std::span<const assets::MaterialNode>;
     struct GraphCodeLess {
         using is_transparent = void;
         bool operator()(const auto& a, const auto& b) const {
-            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
-                [](std::string_view x, std::string_view y) { return x < y; });
+            for (std::size_t i = 0; i < assets::MaxMaterialNodes; ++i) {
+                const auto x = body(a, i);
+                const auto y = body(b, i);
+                if (x != y) return x < y;
+                if (x.empty()) continue;
+                for (std::size_t slot = 0; slot < 3; ++slot) {
+                    const auto lhs = alias(a, i, slot);
+                    const auto rhs = alias(b, i, slot);
+                    if (lhs != rhs) return lhs < rhs;
+                }
+            }
+            return false;
+        }
+        using Alias = std::pair<std::string_view, assets::MaterialInputType>;
+        static std::string_view body(const GraphCode& key, std::size_t i) { return key[i].code; }
+        static std::string_view body(GraphCodeView key, std::size_t i) {
+            return i < key.size() && key[i].op == assets::MaterialOp::CustomHlsl ? std::string_view(key[i].code) : std::string_view{};
+        }
+        static Alias alias(const GraphCode& key, std::size_t i, std::size_t slot) {
+            const auto& [name, type] = key[i].aliases[slot];
+            return {name, type};
+        }
+        static Alias alias(GraphCodeView key, std::size_t i, std::size_t slot) {
+            const auto& input = key[i].inputs[slot];
+            // Unnamed entries generate identical code regardless of the UI's type selection.
+            return input.name.empty() ? Alias{} : Alias{input.name, input.type};
         }
     };
     std::map<GraphCode, GraphProgram, GraphCodeLess> graphPrograms;

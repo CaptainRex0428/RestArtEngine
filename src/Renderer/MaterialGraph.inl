@@ -60,6 +60,12 @@ void bindMaterialGraph(assets::AssetId id, const assets::MaterialGraph& graph) {
                     candidate.sampleNodes[candidate.sampleCount++] = i;
                 }
             }
+            if (node.op == assets::MaterialOp::CustomHlsl) {
+                for (std::size_t slot = 0; slot < node.inputs.size(); ++slot) {
+                    const auto& input = node.inputs[slot];
+                    if (!input.name.empty()) data.inputDefaults[i * node.inputs.size() + slot] = XMFLOAT4(input.value.data());
+                }
+            }
         }
         candidate.buffer = rhiDevice->createBuffer({sizeof(data), rhi::BufferUsage::Constant, false, "Material graph"},
             gpuBytes(&data, sizeof(data)));

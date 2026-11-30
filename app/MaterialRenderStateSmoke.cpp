@@ -639,6 +639,28 @@ void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
         "Invalid custom HLSL produced no actionable compiler diagnostic.");
     require(nearPixel(center(render(&custom)), {186,0,0}, 5), "A failed HLSL compile disturbed the previous material.");
 
+    auto named = custom;
+    auto& expression = named.graph.nodes.back();
+    expression.inputs[0] = {"Tint", assets::MaterialInputType::Float3, {1, 0, 0, 1}};
+    expression.inputs[1] = {"Strength", assets::MaterialInputType::Float, {.5f, 0, 0, 0}};
+    expression.b = -1;
+    expression.code = "float3 paint = Tint * Strength;\nreturn float4(paint, 1);";
+    require(renderer.prepareMaterialGraph(named.graph, error), error);
+    for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
+        settings.path = path;
+        expression.a = 1;
+        expression.inputs[1].value[0] = .5f;
+        require(nearPixel(center(render(&named)), {0,0,186}, 5), "A connected named input must override its default.");
+        expression.a = -1;
+        expression.inputs[1].value[0] = .25f;
+        require(nearPixel(center(render(&named)), {136,0,0}, 5), "Changing a disconnected named input did not update pixels.");
+    }
+    auto staleBinding = named.graph;
+    staleBinding.nodes.back().inputs[1].name = "Gain";
+    require(!renderer.prepareMaterialGraph(staleBinding, error) && error.find("Strength") != std::string::npos,
+        "Changing only an input name reused the old compiled program.");
+    require(nearPixel(center(render(&named)), {136,0,0}, 5), "A rejected declaration disturbed the valid material.");
+
     settings.hardwareRayTracing = true;
     (void)render(nullptr);
     const bool supportsDxr = renderer.hardwareRayTracingSupported();
