@@ -4,10 +4,13 @@
 #endif
 #include <Windows.h>
 #include <d3d11.h>
+#include <d3d11shader.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Assets/MeshQuery.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
+#include <RestArtEngine/Project/Project.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
 #include <RestArtEngine/Scene/World.h>
 #include <nlohmann/json.hpp>
@@ -33,6 +36,23 @@ constexpr std::uint32_t width = 192, height = 144;
 
 void require(bool value, const std::string& message) {
     if (!value) throw std::runtime_error("Material render states: " + message);
+}
+
+// Previous releases load engine shaders from disk and pass no compiler defines.
+void checkLegacyMaterialGraphLayout(const std::filesystem::path& sceneShader) {
+    ComPtr<ID3DBlob> shader, diagnostics;
+    const auto hr = D3DCompileFromFile(sceneShader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "PSForward", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION, 0, &shader, &diagnostics);
+    require(SUCCEEDED(hr), diagnostics ? static_cast<const char*>(diagnostics->GetBufferPointer()) : "Compiling legacy PSForward failed.");
+    ComPtr<ID3D11ShaderReflection> reflection;
+    require(SUCCEEDED(D3DReflect(shader->GetBufferPointer(), shader->GetBufferSize(), IID_PPV_ARGS(&reflection))),
+        "Reflecting legacy PSForward failed.");
+    D3D11_SHADER_BUFFER_DESC buffer{};
+    D3D11_SHADER_INPUT_BIND_DESC binding{};
+    require(SUCCEEDED(reflection->GetConstantBufferByName("MaterialGraphConstants")->GetDesc(&buffer)) &&
+        SUCCEEDED(reflection->GetResourceBindingDescByName("MaterialGraphConstants", &binding)) &&
+        buffer.Size == 528 && binding.Type == D3D_SIT_CBUFFER && binding.BindPoint == 11,
+        "Default shader layout no longer matches the legacy 528-byte material graph buffer at b11.");
 }
 
 Pixels readScene(rae::renderer::SceneRenderer& renderer) {
@@ -502,11 +522,12 @@ void runMaterialRenderStateSmoke(rae::renderer::SceneRenderer& renderer,
 // The app calls this with a throwaway project. A two-colour texture distinguishes
 // an actual UV lookup from a constant material, across both raster backends.
 void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
-    const std::filesystem::path& contentRoot, const std::filesystem::path& outputDirectory) {
+    const rae::project::ProjectPaths& project, const std::filesystem::path& outputDirectory) {
     using namespace rae;
     using Op = assets::MaterialOp;
     std::filesystem::create_directories(outputDirectory);
-    const auto directory = contentRoot / "GraphSmoke";
+    checkLegacyMaterialGraphLayout(project.engineRoot / "Shaders/Private/Scene.hlsl");
+    const auto directory = project.contentRoot / "GraphSmoke";
     std::filesystem::create_directories(directory);
     Pixels texture(width * height * 4, 0);
     for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {

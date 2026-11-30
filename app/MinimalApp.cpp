@@ -1269,7 +1269,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (materialGraphSelfTest) {
-            runMaterialGraphSmoke(renderer, project.contentRoot, captureDir);
+            runMaterialGraphSmoke(renderer, project, captureDir);
             runMaterialGraphUiSmoke(renderer, ui, editor, project, captureDir);
             return 0;
         }

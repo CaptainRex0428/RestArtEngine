@@ -331,7 +331,11 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
         if (expected->size) {
             D3D11_SHADER_BUFFER_DESC cb{};
             reflection->GetConstantBufferByName(binding.Name)->GetDesc(&cb);
-            if (cb.Size != expected->size) { error = std::string(entry) + ": incompatible constant buffer size: " + binding.Name; return false; }
+            if (cb.Size != expected->size) {
+                error = std::string(entry) + ": incompatible constant buffer size: " + binding.Name +
+                    " (shader " + std::to_string(cb.Size) + " bytes, renderer " + std::to_string(expected->size) + " bytes)";
+                return false;
+            }
         }
     }
     struct Variable { const char* buffer; const char* name; UINT offset, size; };
@@ -475,7 +479,9 @@ bool compile(const std::filesystem::path& root, const std::filesystem::path& mat
     ShaderIncludes includes(root, materialPath, materialSource);
     ComPtr<ID3DBlob> diagnostics;
     const auto sourceName = pathUtf8(root / "Private/Scene.hlsl");
-    const HRESULT hr = D3DCompile(sceneSource.data(), sceneSource.size(), sourceName.c_str(), nullptr,
+    // Startup, hot reload and per-material variants must use the layout uploaded by this executable.
+    const D3D_SHADER_MACRO defines[] = {{"RAE_MATERIAL_GRAPH_LAYOUT", "2"}, {nullptr, nullptr}};
+    const HRESULT hr = D3DCompile(sceneSource.data(), sceneSource.size(), sourceName.c_str(), defines,
         &includes, entry, target, flags, 0, &bytecode, &diagnostics);
     if (FAILED(hr)) {
         error = std::string("Shader ") + entry + ": ";
