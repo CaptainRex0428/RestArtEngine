@@ -205,6 +205,15 @@ def back_wall_corner(captures):
     return y, x + near, x + far
 
 
+def sphere_dark_spot(image):
+    # Interior of the lower left sphere in the fixed 1281x721 Cornell camera.
+    # A local median follows the smooth lighting gradient while excluding a small dark spot.
+    patch = image[408:434, 478:506] @ LUMA
+    windows = np.lib.stride_tricks.sliding_window_view(patch, (13, 13))
+    deficit = np.median(windows, axis=(-1, -2)) - patch[6:-6, 6:-6]
+    return float(max(0.0, deficit.max()))
+
+
 def measure_plane(image, settled, before_edit, mask):
     mean_rgb = image[mask].mean(axis=0)
     mean_luma = float(mean_rgb @ LUMA)
@@ -252,6 +261,8 @@ def measure(captures, masks):
             mode["grain"][group] = {}
             for frame in FRAMES:
                 image = settled if frame == 64 else captures.image(f"{method}-{group}-f{frame:03}", frame, 11)
+                if method == "ddgi" and group == "diffuse" and captures.size == (1281, 721) and frame in (1, 64):
+                    mode.setdefault("sphereDarkSpot", {})[str(frame)] = sphere_dark_spot(image)
                 mode[group][str(frame)] = {
                     name: measure_plane(image, settled, before if group == "light-edit" else None, mask)
                     for name, mask in masks.items()
@@ -354,6 +365,8 @@ def quality_errors(candidate, baseline):
 
     for method, mode in candidate["methods"].items():
         limits = CURVATURE_LIMITS[method]
+        for frame, deficit in mode.get("sphereDarkSpot", {}).items():
+            check_upper(f"{method} diffuse f{frame} sphere local luma deficit", deficit, 4.0)
         errors.extend(grain_errors(method, mode, baseline["methods"][method] if baseline else None))
         if resolution != (1281, 721):
             # The same 32 px window subtends a different angle at these sizes.

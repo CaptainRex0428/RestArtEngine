@@ -104,6 +104,7 @@ float3 ProbeIrradiance(float3 position, float3 normal)
     }
     BlendedProbeSH sh = (BlendedProbeSH)0;
     float weightSum = 0.0;
+    float facingWeightSum = 0.0;
     [loop] for (int y = 0; y < tapCount; ++y)
     [loop] for (int z = 0; z < tapCount; ++z)
     [loop] for (int x = 0; x < tapCount; ++x)
@@ -125,6 +126,7 @@ float3 ProbeIrradiance(float3 position, float3 normal)
             normalWeight = smoothstep(0.0, 0.45, cellDistance);
         }
         weight *= normalWeight;
+        facingWeightSum += weight;
         int2 probeCoordinate = int2(coordinate.x + coordinate.z * dimensions.x, coordinate.y);
         int atlasBase = probeCoordinate.x * coefficientCount;
         float4 first = probeAtlasRead.Load(int3(atlasBase, probeCoordinate.y, 0));
@@ -136,9 +138,12 @@ float3 ProbeIrradiance(float3 position, float3 normal)
         AddProbeSH(sh, int2(atlasBase, probeCoordinate.y), first.rgb, weight, coefficientCount, normal);
         weightSum += weight;
     }
-    // Avoid renormalizing a set of uniformly occluded probes to full energy.
+    // On screen-traced DDGI a curved receiver can have little facing support even
+    // when every probe is valid. Only missing samples should attenuate that blend.
+    bool screenDdgi = probeParameters.w > 2.5 && probeParameters.w < 3.5;
+    float minWeight = screenDdgi ? min(0.18, facingWeightSum) : 0.18;
     return EvaluateProbeSH(sh, normal, coefficientCount) *
-        (coverage * probeParameters.z / max(weightSum, 0.18));
+        (coverage * probeParameters.z / max(weightSum, minWeight));
 }
 
 bool ProjectProbeSample(float3 position, float2 viewportSize, out int3 pixel)
