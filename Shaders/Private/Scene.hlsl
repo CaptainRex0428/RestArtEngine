@@ -615,6 +615,8 @@ float3 Fresnel(float cosine, float3 reflectance)
     return reflectance + (1.0 - reflectance) * factor;
 }
 
+#include "MetalReflection.hlsli"
+
 bool UsesWideDxrReflection(float roughness, float metallic, float3 fresnel)
 {
     return roughness >= 0.6 && metallic < 0.1 && max(fresnel.r, max(fresnel.g, fresnel.b)) < 0.15;

@@ -1564,6 +1564,7 @@ void runGlobalIlluminationSmoke(rae::renderer::SceneRenderer& renderer,
 }
 
 #include "RealtimeGiSmoke.inl"
+#include "MetalReflectionSmoke.inl"
 
 void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::SceneSettings settings,
     const rae::scene::World& world, const rae::assets::AssetLibrary& assets,
@@ -1936,9 +1937,15 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         checkSilhouette(report["reflectedNeighbour"], neighbourOracle, neighbourRed, neighbourBlue,
             .99, .0005, "Software World neighbour");
         const auto savedMirrorSettings = settings;
-        for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::ProbeGrid}) {
+        const auto reflectionName = [](GlobalIlluminationMethod method) {
+            if (method == GlobalIlluminationMethod::ProbeGrid) return "ddgi";
+            if (method == GlobalIlluminationMethod::Hybrid) return "hybrid";
+            return "ssgi";
+        };
+        for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::ProbeGrid,
+                            GlobalIlluminationMethod::Hybrid}) {
             const bool ddgi = method == GlobalIlluminationMethod::ProbeGrid;
-            const std::string name = ddgi ? "ddgi" : "ssgi";
+            const std::string name = reflectionName(method);
             auto& row = report["sharedReflections"][name];
             settings.hardwareRayTracing = testDxr;
             settings.hardwareRayTracingReflections = false;
@@ -2007,7 +2014,7 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
         donor.id = greyId;
         settings.debugView = 11;
         for (auto method : {GlobalIlluminationMethod::SoftwareWorld, GlobalIlluminationMethod::ScreenSpace,
-                            GlobalIlluminationMethod::ProbeGrid}) {
+                            GlobalIlluminationMethod::ProbeGrid, GlobalIlluminationMethod::Hybrid}) {
             gi.method = method;
             setBlue(false);
             const auto sectionRed = capture(2);
@@ -2024,7 +2031,7 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
                     ++sectionUnchanged;
             }
             auto& metrics = method == GlobalIlluminationMethod::SoftwareWorld ? report["importedWall"] :
-                report["sharedReflections"][method == GlobalIlluminationMethod::ScreenSpace ? "ssgi" : "ddgi"]["importedWall"];
+                report["sharedReflections"][reflectionName(method)]["importedWall"];
             metrics = {{"changedReflectionPixels", sectionChanged}, {"unchangedReflectionPixels", sectionUnchanged}};
             require(renderer.globalIlluminationStatus().softwareReflectionGeometry == SoftwareReflectionGeometry::Voxels &&
                 sectionChanged > 150 && sectionUnchanged > 150, "Imported wall reflection did not preserve both material slots.");
@@ -2648,10 +2655,14 @@ void runRasterGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Sce
                     gi.indirectSpecular = reflections;
                     std::vector<double> durations;
                     auto lastFrameId = renderer.hardwareTransportTiming().frameId;
-                    for (unsigned i = 0; i < 24; ++i) {
+                    // Short windows are sensitive to queue contention and
+                    // clock transitions. Sample a steady interval and retain
+                    // its spread instead of interpreting one median alone.
+                    constexpr unsigned warmup = 24, measured = 128;
+                    for (unsigned i = 0; i < warmup + measured; ++i) {
                         frame(false);
                         const auto timing = renderer.hardwareTransportTiming();
-                        if (i < 8 || !timing.frameId || timing.frameId == lastFrameId ||
+                        if (i < warmup || !timing.frameId || timing.frameId == lastFrameId ||
                             timing.probeUpdate != probes || timing.reflectionOnly != reflections ||
                             !std::isfinite(timing.gpuMs) || timing.gpuMs <= 0.0) continue;
                         durations.push_back(timing.gpuMs);
@@ -2662,6 +2673,8 @@ void runRasterGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Sce
                     if (!durations.empty()) {
                         std::sort(durations.begin(), durations.end());
                         row["medianGpuMs"] = durations[durations.size() / 2];
+                        row["p10GpuMs"] = durations[durations.size() / 10];
+                        row["p90GpuMs"] = durations[durations.size() * 9 / 10];
                     }
                 }
                 write(output / "raster-gi.json", report.dump(2));

@@ -490,25 +490,12 @@ float3 SsrGlossDirection(float3 reflection, float3 normal, float3 tangent, float
     return dot(normal, direction) > 0.0 ? direction : reflection;
 }
 
-float4 SsrBroadLobeMiss(float4 estimate, float3 position, float3 reflection, float roughness)
+float4 SsrBroadLobeMiss(float4 estimate, float3 position, float3 reflection, float roughness, bool metal)
 {
-    if (estimate.a < 1.0 && roughness > 0.25 && probeParameters.w > 3.5 && probeParameters.w < 4.5)
-        estimate.rgb += ProbeIrradiance(position, reflection) * roughness * roughness * (1.0 - estimate.a);
+    float blend = metal ? smoothstep(0.20, 0.35, roughness) : (roughness > 0.25 ? 1.0 : 0.0);
+    if (estimate.a < 1.0 && blend > 0.0 && probeParameters.w > 3.5 && probeParameters.w < 4.5)
+        estimate.rgb += ProbeIrradiance(position, reflection) * roughness * roughness * (1.0 - estimate.a) * blend;
     return estimate;
-}
-
-float4 SsrPrimitiveGloss(float3 position, float3 normal, float3 reflection, float roughness, uint samples)
-{
-    float3 tangent = SsgiTangent(reflection);
-    float3 bitangent = cross(reflection, tangent);
-    float4 estimate = 0.0;
-    [loop] for (uint i = 0; i < samples; ++i)
-    {
-        float3 direction = SsrGlossDirection(reflection, normal, tangent, bitangent,
-            roughness, i, samples, 0u, float2(0.125, 0.5));
-        estimate += SsrPrimitiveReflection(position, normal, direction);
-    }
-    return SsrBroadLobeMiss(estimate / float(samples), position, reflection, roughness);
 }
 
 float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
@@ -520,45 +507,61 @@ float4 PSScreenSpaceGiSpecular(FullscreenOutput input) : SV_TARGET
     float4 normalMetal = normalBuffer.Load(pixel);
     float3 normal = normalize(normalMetal.xyz);
     float roughness = albedoBuffer.Load(pixel).a;
-    // Polished metals trace at the actual receiver during
-    // composition. Reserve the half-resolution buffer for broad lobes.
-    if (normalMetal.a >= 0.5 && roughness <= 0.16) return 0.0;
-    float3 reflection = reflect(-CameraViewDirection(position.xyz), normal);
+    bool metal = normalMetal.a >= 0.5;
+    if (metal && MetalGlossBlend(roughness) == 0.0) return 0.0;
+    float3 view = CameraViewDirection(position.xyz);
+    float3 reflection = reflect(-view, normal);
+    MetalReflectionLobe lobe = MetalLobe(normal, view, roughness);
     // A single glossy ray produces high-contrast hit/miss speckle on
     // rough walls. Integrate a small stratified disk within this frame.
     uint2 cell = uint2(tracePixel);
     uint stratum = (cell.x & 1u) + 2u * (cell.y & 1u);
     float2 phase = SsgiSequence(cell >> 1u) + float(stratum) * 0.25;
-    uint samples = roughness >= 0.45 ? 4u : (roughness >= 0.25 ? 2u : 1u);
-    if (normalMetal.a >= 0.5 && rayInfo.z > 0.5)
-        return SsrPrimitiveGloss(position.xyz, normal, reflection, roughness, samples);
+    uint samples = metal || roughness >= 0.45 ? 4u : (roughness >= 0.25 ? 2u : 1u);
     float3 tangent = SsgiTangent(reflection);
     float3 bitangent = cross(reflection, tangent);
     float coverage = 0.0;
     float3 bounced = 0.0;
     [loop] for (uint i = 0; i < samples; ++i)
     {
-        float3 direction = SsrGlossDirection(reflection, normal, tangent, bitangent,
-            roughness, i, samples, stratum, phase);
+        float weight = 1.0;
+        float3 direction;
+        if (metal)
+            direction = MetalGlossRay(lobe, cell, i, weight);
+        else
+            direction = SsrGlossDirection(reflection, normal, tangent, bitangent, roughness, i, samples, stratum, phase);
+        if (metal && dot(normal, direction) <= 0.0)
+        {
+            coverage += weight;
+            continue;
+        }
+        float visibility = metal ? weight * GgxSmithG1(saturate(dot(normal, direction)), lobe.alpha * lobe.alpha) : 1.0;
+        if (metal && rayInfo.z > 0.5)
+        {
+            float4 hit = SsrPrimitiveReflection(position.xyz, normal, direction);
+            bounced += hit.rgb * visibility;
+            coverage += hit.a * weight;
+            continue;
+        }
         int3 hitPixel;
         float hitCoverage;
         if (SsrTrace(position.xyz, normal, direction, max(1u, (uint)giViewport.w), hitPixel, hitCoverage))
         {
-            bounced += probeColorSource.Load(hitPixel).rgb * hitCoverage;
-            coverage += hitCoverage;
+            bounced += probeColorSource.Load(hitPixel).rgb * hitCoverage * visibility;
+            coverage += hitCoverage * weight;
         }
-        if (normalMetal.a >= 0.5 && hitCoverage < 1.0)
+        if (metal && hitCoverage < 1.0)
         {
             float4 world = SsrCompleteWorldMiss(position.xyz, normal, direction, hitCoverage);
-            bounced += world.rgb;
-            coverage += world.a;
+            bounced += world.rgb * visibility;
+            coverage += world.a * weight;
         }
     }
     bounced /= float(samples);
     coverage /= float(samples);
     // Misses keep the environment lobe of the full-resolution receiver. SH
     // can supplement a broad reflection with low-frequency scene radiance.
-    return SsrBroadLobeMiss(float4(bounced, coverage), position.xyz, reflection, roughness);
+    return SsrBroadLobeMiss(float4(bounced, coverage), position.xyz, reflection, roughness, metal);
 }
 
 float4 SsrVoxelMirror(float3 position, float3 normal, float3 direction)
@@ -579,12 +582,12 @@ struct SsgiSpatialResolve
     float specularMiss;
 };
 
-SsgiSpatialResolve SsgiGatherSpatial(int2 pixel, float3 position, float3 normal, float4 albedo,
-    float metallic, bool specularEnabled, out float refine)
+SsgiSpatialResolve SsgiResolveSpatial(int2 pixel, float3 position, float3 normal, float4 albedo,
+    float metallic)
 {
     SsgiSpatialResolve result = (SsgiSpatialResolve)0;
     bool diffuseEnabled = giScreenSpace.x > 0.5 && metallic < 1.0;
-    refine = 0.0;
+    bool specularEnabled = giHistory.w > 0.5 && giHistory.w < 1.5 && metallic < 0.5;
     if (!diffuseEnabled && !specularEnabled) return result;
 
     int2 traceSize = SsgiTraceSize();
@@ -604,8 +607,6 @@ SsgiSpatialResolve SsgiGatherSpatial(int2 pixel, float3 position, float3 normal,
     float3 high = 0.0;
     float diffuseWeight = 0.0;
     float specularWeight = 0.0;
-    bool refineGloss = specularEnabled && rayInfo.z > 0.5 && metallic >= 0.5 && albedo.a < 0.45;
-    float4 glossMin = 65504.0, glossMax = 0.0;
     // Broad lobes already integrate nearby directions. Share estimates from
     // the stratified trace tiles while retaining the tight mirror footprint.
     float roughSpecular = smoothstep(0.20, 0.70, albedo.a);
@@ -639,11 +640,6 @@ SsgiSpatialResolve SsgiGatherSpatial(int2 pixel, float3 position, float3 normal,
             abs(albedoBuffer.Load(receiver).a - albedo.a) < 0.12)
         {
             float4 trace = ssgiSpecularRaw.Load(int3(tracePixel, 0));
-            if (refineGloss && specularTap > 0.02)
-            {
-                glossMin = min(glossMin, trace);
-                glossMax = max(glossMax, trace);
-            }
             float reflectedWeight = specularTap * cosine * cosine;
             result.specular += trace.rgb * reflectedWeight;
             result.specularMiss += (1.0 - trace.a) * reflectedWeight;
@@ -672,39 +668,73 @@ SsgiSpatialResolve SsgiGatherSpatial(int2 pixel, float3 position, float3 normal,
     }
     else if (specularEnabled)
         result.specularMiss = 1.0;
-    if (refineGloss)
-    {
-        // Intermediate gloss still carries sharp reflected silhouettes. A
-        // half-resolution footprint spanning two radiances cannot place such
-        // an edge within the receiver pixel. Retrace only that footprint.
-        float3 contrast = (glossMax.rgb - glossMin.rgb) / max(glossMax.rgb, 0.02);
-        float change = max(max(contrast.r, contrast.g), max(contrast.b, glossMax.a - glossMin.a));
-        refine = max(smoothstep(0.2, 0.6, change), 1.0 - smoothstep(0.0, 0.5, specularWeight));
-    }
     return result;
 }
 
-SsgiSpatialResolve SsgiResolveSpatial(int2 pixel, float3 position, float3 normal, float4 albedo,
-    float metallic)
+// A polished receiver uses its true pixel. Glossy metals share a bounded set
+// of strata from the same surface. The software pass stores its rays in the
+// half-size trace target, whereas DXR writes one estimate per viewport pixel.
+float4 ResolveMetalReflection(int2 pixel, float3 position, float3 normal, float3 view,
+    float roughness, float metallic, bool hardware)
 {
-    bool softwareSpecular = giHistory.w > 0.5 && giHistory.w < 1.5;
-    bool mirror = softwareSpecular && metallic >= 0.5 && albedo.a <= 0.16;
-    float refine;
-    SsgiSpatialResolve result = SsgiGatherSpatial(pixel, position, normal, albedo, metallic,
-        softwareSpecular && !mirror, refine);
-    if (mirror) refine = 1.0;
-    [branch] if (refine > 0.0)
+    int2 local = pixel - int2(giTrace.zw);
+    float blend = MetalGlossBlend(roughness);
+    int2 size = hardware ? int2(giViewport.yz) : SsgiTraceSize();
+    float2 coordinate = (float2(local) + 0.5) * float2(size) / giViewport.yz - 0.5;
+    int2 nearest = int2(floor(coordinate + 0.5));
+    float4 sum = 0.0;
+    float weight = 0.0;
+    [branch] if (blend > 0.0)
     {
-        float3 direction = reflect(-CameraViewDirection(position), normal);
-        float4 exact;
-        if (rayInfo.z > 0.5)
-            exact = SsrPrimitiveGloss(position, normal, direction, mirror ? 0.0 : albedo.a, albedo.a >= 0.25 ? 2u : 1u);
-        else
-            exact = SsrVoxelMirror(position, normal, direction);
-        result.specular = lerp(result.specular, exact.rgb, refine);
-        result.specularMiss = lerp(result.specularMiss, 1.0 - exact.a, refine);
+        float stride = hardware ? 1.0 : max(giTrace.y, 1.0);
+        float footprint = CameraPixelFootprint(position, giViewport.z) * stride;
+        float viewSlope = rcp(max(abs(dot(normal, view)), 0.1));
+        float alpha = roughness * roughness;
+        float outer = smoothstep(0.08, 0.28, roughness);
+        float radiusPixels = lerp(1.5, 3.5, outer);
+        int radius = int(ceil(radiusPixels - 0.5));
+        [loop] for (int y = -radius; y <= radius; ++y)
+        [loop] for (int x = -radius; x <= radius; ++x)
+        {
+            int2 samplePixel = nearest + int2(x, y);
+            if (any(samplePixel < 0) || any(samplePixel >= size)) continue;
+            int3 tap = hardware ? int3(samplePixel + int2(giTrace.zw), 0) : SsgiTraceReceiver(samplePixel);
+            float4 surface = positionBuffer.Load(tap);
+            float4 n = normalBuffer.Load(tap);
+            float r = albedoBuffer.Load(tap).a;
+            float3 delta = surface.xyz - position;
+            if (surface.w < 0.5 || n.w < 0.5 || abs(n.w - metallic) > 0.04 ||
+                abs(r - roughness) > 0.04 || MetalGlossBlend(r) == 0.0 ||
+                abs(dot(delta, normal)) > footprint ||
+                abs(dot(delta, cameraForward.xyz)) > 3.5 * viewSlope * footprint) continue;
+            float3 dn = normalize(n.xyz) - normal;
+            float limit = clamp(alpha * 1.5, 0.018, 0.2);
+            float w = saturate(1.0 - dot(dn, dn) / (limit * limit));
+            // A trace tile stores one actual receiver, displaced by half
+            // a pixel from its nominal center on even-sized viewports.
+            float2 d = abs(float2(tap.xy - pixel)) / stride;
+            float2 kernel = saturate(1.0 - d * d / (radiusPixels * radiusPixels));
+            w *= kernel.x * kernel.y;
+            sum += ssgiSpecularRaw.Load(int3(samplePixel, 0)) * w;
+            weight += w;
+        }
     }
-    return result;
+    if (weight > 1e-5) sum /= weight;
+    else blend = 0.0;
+    [branch] if (blend < 1.0)
+    {
+        float4 center;
+        if (hardware)
+            center = ssgiSpecularRaw.Load(int3(local, 0));
+        else
+        {
+            float3 direction = reflect(-view, normal);
+            center = rayInfo.z > 0.5 ? SsrPrimitiveReflection(position, normal, direction) :
+                SsrVoxelMirror(position, normal, direction);
+        }
+        sum = lerp(center, sum, blend);
+    }
+    return sum;
 }
 
 // Reconstruct the broad lobe from neighboring DXR results, including their
@@ -745,16 +775,32 @@ float3 ResolveIndirectReflection(int2 pixel, float3 position, float3 normal, flo
     float metallic, float3 view, float3 fresnel, float3 incident, float miss)
 {
     if (giHistory.w < 0.5) return 0.0;
-    if (giHistory.w > 1.5)
+    [branch] if (metallic >= 0.5)
+    {
+        float4 metal = ResolveMetalReflection(pixel, position, normal, view, albedo.a, metallic, giHistory.w > 1.5);
+        incident = metal.rgb;
+        miss = saturate(1.0 - metal.a);
+    }
+    else if (giHistory.w > 1.5)
     {
         const int2 localPixel = pixel - int2(giTrace.zw);
         const float4 hardware = ResolveDxrReflection(localPixel, position, normal, albedo.a, metallic, fresnel);
         incident = hardware.rgb;
         miss = 1.0 - hardware.a;
     }
+    float gain = 1.0 - albedo.a * 0.45;
+    if (metallic < 0.5)
+    {
+        if (miss > 0.0) incident += Environment(reflect(-view, normal), albedo.a) * miss;
+        return incident * fresnel * gain;
+    }
+    // Sampled metal hits already carry GGX masking. Keep the old gain
+    // on the prefiltered environment and at the polished limit.
+    float resolvedGain = lerp(gain, 1.0, smoothstep(0.5, 1.0, metallic) * MetalGlossBlend(albedo.a));
+    float3 reflected = incident * resolvedGain;
     if (miss > 0.0)
-        incident += Environment(reflect(-view, normal), albedo.a) * miss;
-    return incident * fresnel * (1.0 - albedo.a * 0.45);
+        reflected += Environment(reflect(-view, normal), albedo.a) * miss * gain;
+    return reflected * fresnel;
 }
 
 struct SSGICompositeOutput

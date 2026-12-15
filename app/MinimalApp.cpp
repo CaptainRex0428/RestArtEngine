@@ -773,6 +773,7 @@ int wmain(int argc, wchar_t** argv) {
     bool hardwareRtSelfTest = false, projectSettingsSelfTest = false;
     bool quadView = false;
     bool giSelfTest = false, rasterGiSelfTest = false, realtimeGiSelfTest = false, pathTracingOverride = false;
+    bool metalReflectionSelfTest = false;
     bool softwareGiSelfTest = false, worldGiSelfTest = false;
     unsigned giCaptureWidth = 1281, giCaptureHeight = 721;
     bool materialGraphSelfTest = false;
@@ -807,6 +808,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == "--project-settings-self-test") hardwareRtSelfTest = projectSettingsSelfTest = true;
             else if (arg == "--gi-self-test") giSelfTest = true;
             else if (arg == "--realtime-gi-self-test") giSelfTest = realtimeGiSelfTest = true;
+            else if (arg == "--metal-reflection-self-test") giSelfTest = metalReflectionSelfTest = true;
             else if (arg == "--raster-gi-self-test") giSelfTest = rasterGiSelfTest = true;
             else if (arg == "--world-gi-self-test") giSelfTest = rasterGiSelfTest = worldGiSelfTest = true;
             else if (arg == "--software-gi-self-test") giSelfTest = rasterGiSelfTest = softwareGiSelfTest = true;
@@ -888,6 +890,8 @@ int wmain(int argc, wchar_t** argv) {
                     "--material-render-state-self-test (depth, face and frustum GPU validation)\n"
                     "--camera-self-test (projection, depth of field, previews and GI validation)\n"
                     "--raster-gi-self-test (SSGI / DDGI scene readback and quality budgets on the selected backend)\n"
+                    "--realtime-gi-self-test (Cornell DXR reconstruction, disocclusion and history validation)\n"
+                    "--metal-reflection-self-test (metal roughness sweep, add --hardware-rt for DXR and path references)\n"
                     "--world-gi-self-test (off-screen world-space diffuse colour transfer and light edits)\n"
                     "--software-gi-self-test (Cornell SSGI / screen-space DDGI image sequence and light-edit response)\n"
                     "--gi-test-resolution 1080p|1440p (software GI capture size; default 1281x721)\n"
@@ -1237,7 +1241,9 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (giSelfTest) {
-            if (realtimeGiSelfTest)
+            if (metalReflectionSelfTest)
+                runMetalReflectionSmoke(renderer, hardwareRtOverride.value_or(false), captureDir);
+            else if (realtimeGiSelfTest)
                 runRealtimeGiSmoke(renderer, settings, editor.world(), editor.assets(), captureDir);
             else if (worldGiSelfTest)
                 runWorldGiSmoke(renderer, settings, editor.world(), editor.assets(), captureDir);

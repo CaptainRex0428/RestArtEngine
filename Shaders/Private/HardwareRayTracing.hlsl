@@ -271,7 +271,8 @@ void ResolveReflection(uint2 pixel)
     float3 rayOrigin = position + geometricNormal * RAY_EPSILON;
     // Limit the lobe near grazing angles so no sample traces through the
     // receiver. Fall back to its geometric reflection at a shading silhouette.
-    if (dot(reflection, geometricNormal) <= 0.0) reflection = reflect(-view, geometricNormal);
+    bool belowSurface = dot(reflection, geometricNormal) <= 0.0;
+    if (belowSurface) reflection = reflect(-view, geometricNormal);
     float alpha = material.roughness * material.roughness;
     float3 f0 = lerp(0.04.xxx, material.albedo, material.metallic);
     float3 fresnel = Fresnel(saturate(dot(view, normal)), f0);
@@ -279,39 +280,60 @@ void ResolveReflection(uint2 pixel)
     float spread = min(lerp(0.3, 0.8, smoothstep(0.3, 0.8, material.roughness)) * alpha,
         0.95 * saturate(dot(reflection, geometricNormal)));
     float coneAlphaSquared = alpha * alpha;
-    float4 incident = 0.0;
-    if (spread <= 0.003)
-        incident = TraceReflectionSample(rayOrigin, reflection, coneAlphaSquared, wide);
-    else
+    bool metal = material.metallic >= 0.5;
+    float blend = MetalGlossBlend(material.roughness);
+    MetalReflectionLobe lobe = MetalLobe(belowSurface ? geometricNormal : normal, view, material.roughness);
+    bool single = metal ? blend == 0.0 : spread <= 0.003;
+    uint rays = single ? 1u : (wide ? 2u : 4u);
+    float3 tangent = PathToWorld(float3(1.0, 0.0, 0.0), reflection);
+    float3 bitangent = cross(reflection, tangent);
+    float3 wideOffset = 0.0;
+    if (wide)
     {
-        float3 tangent = PathToWorld(float3(1.0, 0.0, 0.0), reflection);
-        float3 bitangent = cross(reflection, tangent);
-        if (wide)
+        // Preserve the nine strata and the opposed directions used by the
+        // existing low-Fresnel wall reconstruction.
+        uint stratum = (pixel.x % 3u) + 3u * (pixel.y % 3u);
+        float angle = PI * frac(float(stratum) * 0.61803399 +
+            (float(pixel.x) + 0.5 * float(pixel.y)) / 768.0);
+        float radius = sqrt((float(stratum) + 0.5) / 9.0);
+        wideOffset = (cos(angle) * tangent + sin(angle) * bitangent) * (spread * radius);
+    }
+    float residual = metal ? coneAlphaSquared / float(rays) :
+        max(0.0, coneAlphaSquared - (wide ? 0.5 : 1.0) * spread * spread);
+    // Keep one RayQuery and one material evaluator in the loop even for
+    // graph-enabled pipelines. Only the distribution varies by surface.
+    float4 incident = 0.0;
+    [loop] for (uint tap = 0; tap < rays; ++tap)
+    {
+        float3 ray = reflection;
+        float weight = 1.0;
+        if (!single)
         {
-            // Every 3x3 reconstruction neighborhood covers all nine strata.
-            // The slow, continuous phase avoids stamping one set of reflected
-            // silhouettes across an entire plane. Opposed rays cancel the tilt
-            // of each pixel's estimate even where few neighbors survive.
-            uint stratum = (pixel.x % 3u) + 3u * (pixel.y % 3u);
-            float angle = PI * frac(float(stratum) * 0.61803399 +
-                (float(pixel.x) + 0.5 * float(pixel.y)) / 768.0);
-            float radius = sqrt((float(stratum) + 0.5) / 9.0);
-            float3 offset = (cos(angle) * tangent + sin(angle) * bitangent) * (spread * radius);
-            float residual = max(0.0, coneAlphaSquared - 0.5 * spread * spread);
-            incident = 0.5 * (TraceReflectionSample(rayOrigin, normalize(reflection + offset), residual, true)
-                + TraceReflectionSample(rayOrigin, normalize(reflection - offset), residual, true));
-        }
-        else
-        {
-            [loop] for (uint tap = 0; tap < 4u; ++tap)
+            if (metal)
+            {
+                float3 glossy = MetalGlossRay(lobe, pixel, tap, weight);
+                ray = normalize(lerp(reflection, glossy, blend));
+            }
+            else if (wide)
+                ray = normalize(reflection + (tap == 0u ? wideOffset : -wideOffset));
+            else
             {
                 float3 offset = (tap & 1u) ? bitangent : tangent;
                 if (tap & 2u) offset = -offset;
-                float3 ray = normalize(reflection + spread * offset);
-                incident += 0.25 * TraceReflectionSample(rayOrigin, ray, max(0.0, coneAlphaSquared - spread * spread), false);
+                ray = normalize(reflection + spread * offset);
             }
         }
+        // Rejected rays do not expose the sky through the receiver.
+        if (metal && (dot(ray, lobe.normal) <= 0 || dot(ray, geometricNormal) <= 0))
+        {
+            incident.a += weight;
+            continue;
+        }
+        float4 hitLight = TraceReflectionSample(rayOrigin, ray, single ? coneAlphaSquared : residual, wide);
+        if (metal) hitLight.rgb *= GgxSmithG1(saturate(dot(lobe.normal, ray)), coneAlphaSquared);
+        incident += hitLight * weight;
     }
+    incident /= float(rays);
     // Alpha carries fractional geometry coverage so the composite adds the
     // environment only for the rays that missed the scene.
     indirectLightingOutput[pixel] = clamp(incident, 0.0, 65504.0);

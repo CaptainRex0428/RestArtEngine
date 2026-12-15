@@ -39,12 +39,6 @@ float PathGgxDistribution(float normalHalf, float alphaSquared)
     return alphaSquared / max(PI * denominator * denominator, 1e-12);
 }
 
-float PathSmithG1(float normalDirection, float alphaSquared)
-{
-    return 2.0 * normalDirection / max(normalDirection
-        + sqrt(alphaSquared + (1.0 - alphaSquared) * normalDirection * normalDirection), 1e-8);
-}
-
 float3 PathBrdf(float3 normal, float3 view, float3 incoming, Surface material,
     bool includeDiffuse, bool includeSpecular, float diffuseIntensity, out float specularPdf)
 {
@@ -66,7 +60,7 @@ float3 PathBrdf(float3 normal, float3 view, float3 incoming, Surface material,
     if (!includeDiffuse) diffuse = 0.0;
     diffuse *= diffuseIntensity;
     if (!includeSpecular) return diffuse;
-    float geometry = PathSmithG1(nv, alphaSquared) * PathSmithG1(nl, alphaSquared);
+    float geometry = GgxSmithG1(nv, alphaSquared) * GgxSmithG1(nl, alphaSquared);
     specularPdf = distribution * nh / max(4.0 * vh, 1e-8);
     return diffuse + fresnel * distribution * geometry / max(4.0 * nv * nl, 1e-8);
 }

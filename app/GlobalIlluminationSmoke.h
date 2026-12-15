@@ -14,6 +14,9 @@ namespace rae::renderer { struct SceneSettings; }
 namespace rae::scene { class World; }
 namespace rae::assets { class AssetLibrary; }
 
+void runMetalReflectionSmoke(rae::renderer::SceneRenderer& renderer, bool testHardware,
+    const std::filesystem::path& output);
+
 void runRealtimeGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::SceneSettings settings,
     const rae::scene::World& world, const rae::assets::AssetLibrary& assets,
     const std::filesystem::path& output);
