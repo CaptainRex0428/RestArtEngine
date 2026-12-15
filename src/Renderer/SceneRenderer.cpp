@@ -591,8 +591,7 @@ struct SceneRenderer::Impl {
     bool probeLayoutValid = false;
     std::unordered_map<std::uint64_t, XMMATRIX> previousActorMatrices;
     std::unordered_map<std::uint64_t, XMMATRIX> currentActorMatrices;
-    // Index 7 remains the depth-only shadow pipeline without a pixel stage.
-    // Slot 7 belongs to the depth-only pipeline.
+    // Slot 7 is the depth-only shadow pipeline without a pixel stage.
     static constexpr const char* scenePixelEntries[] = {
         "PSForward", "PSGBuffer", "PSDeferred", "PSBackground", "PSOutlineMask", "PSOutlineComposite",
         "PSDepthOfField", nullptr, "PSFXAA", "PSTAA", "PSAntiAliasingPresent", "PSProbeUpdate",
@@ -603,13 +602,13 @@ struct SceneRenderer::Impl {
     std::array<rhi::ShaderHandle, std::size(scenePixelEntries)> pixelModules;
     rhi::TextureHandle worldProbeSurface, worldProbeRadiance;
     rhi::BufferHandle worldProbeVolumeBuffer;
-    WorldVolumeConstants worldProbeVolume{};
     std::vector<RaySceneInput> worldProbeInputs;
+    WorldVolumeConstants worldProbeVolume{};
+    LightingConstants worldLightInputs{};
     std::vector<std::uint8_t> worldProbeSurfaceBytes;
     std::vector<std::uint32_t> worldProbeMaterialOwners;
     unsigned worldProbeResolution = 0;
     bool worldLightValid = false, worldShadowsEnabled = false;
-    LightingConstants worldLightInputs{};
     std::uint64_t worldLightRevision = 0;
     using PipelineCache = std::map<std::tuple<unsigned, unsigned, unsigned, bool, bool>, rhi::GraphicsPipelineHandle>;
     PipelineCache graphicsPipelines;
@@ -735,8 +734,8 @@ struct SceneRenderer::Impl {
     scene::World defaultWorld;
     ComPtr<ID3D11SamplerState> sampler, shadowSampler, materialSampler;
     struct GraphBinding {
-        assets::MaterialGraph graph;
         MaterialGraphConstants constants{};
+        assets::MaterialGraph graph;
         rhi::BufferHandle buffer;
         std::array<unsigned, assets::MaxMaterialTextures> sampleNodes{};
         unsigned sampleCount = 0;
