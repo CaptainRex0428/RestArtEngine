@@ -2647,6 +2647,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     bool hardwareFrameReady = false;
     bool hardwareReflectionReady = false;
     bool thinLensImage = false;
+    // The allocation survives across frames and is also used by raster
+    // reflections. Only a successful realtime copy publishes it at t9.
+    rhi::TextureHandle realtimeIndirectImage;
     ID3D11ShaderResourceView* indirectView = nullptr;
     const auto bindWorldTraceInputs = [&](rhi::RenderPassDesc& rasterPass, PipelineResource reads) {
         if (primitiveReflections && contains(reads, PipelineResource::ShadowMap))
@@ -2752,6 +2755,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 ? state.diagnosticFrame.frameId : 0;
             frame.lighting = lighting;
             SceneConstants hardwareScene = data;
+            // GI indirect is a display mode of the same lit HDR transport.
+            // Keep the debug selection on the raster consumer only.
+            if (realtimeIndirect) hardwareScene.viewportDebug.z = 0.0f;
             XMStoreFloat4x4(&hardwareScene.viewProjection, unjitteredViewProjection);
             std::memcpy(frame.sceneConstants.data(), &hardwareScene, sizeof(hardwareScene));
             frame.sceneConstants[31] = settings.hardwareRayTracingReflections ? 1.0f : 0.0f;
@@ -2857,6 +2863,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                             state.native12->copyTextureRegion(state.nativeIndirectCopy, imported, 0, 0,
                                 dimensions.first, dimensions.second);
+                            realtimeIndirectImage = state.nativeIndirectCopy;
                         }
                     } else {
                         indirectView = state.hardwareRayTracing->indirectLighting();
@@ -2903,11 +2910,10 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     giData.history.w = 0;
                     state.uploadConstants(state.giBuffer, giData);
                 }
-                if (!state.native12 && indirectView) {
-                    giData.viewport = XMFLOAT4(1.0f, static_cast<float>(viewportWidth),
-                        static_cast<float>(viewportHeight), 0.0f);
+                if (realtimeIndirectImage || indirectView) {
+                    giData.viewport.x = 1.0f;
                     state.uploadConstants(state.giBuffer, giData);
-                    state.context->PSSetShaderResources(9, 1, &indirectView);
+                    if (indirectView) state.context->PSSetShaderResources(9, 1, &indirectView);
                 }
             } else {
                 state.hardwareRuntimeFailed = true;
@@ -2958,8 +2964,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 {state.gbufferImages[2], 2}};
             if (contains(pass.reads, PipelineResource::ShadowMap))
                 rasterPass.reads.push_back({state.shadowImage, 3});
-            if (contains(pass.reads, PipelineResource::IndirectLighting) && state.nativeIndirectCopy)
-                rasterPass.reads.push_back({state.nativeIndirectCopy, 9});
+            if (contains(pass.reads, PipelineResource::IndirectLighting) && realtimeIndirectImage)
+                rasterPass.reads.push_back({realtimeIndirectImage, 9});
             commands.beginRenderPass(rasterPass);
             state.drawRhiFullscreen(2, false);
             commands.endRenderPass();
@@ -3212,8 +3218,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             rasterPass.depth = rhi::DepthAttachment{state.sceneDepthImage, 0, rhi::LoadOp::Clear};
             if (contains(pass.reads, PipelineResource::ShadowMap))
                 rasterPass.reads.push_back({state.shadowImage, 3});
-            if (contains(pass.reads, PipelineResource::IndirectLighting) && state.nativeIndirectCopy)
-                rasterPass.reads.push_back({state.nativeIndirectCopy, 9});
+            if (contains(pass.reads, PipelineResource::IndirectLighting) && realtimeIndirectImage)
+                rasterPass.reads.push_back({realtimeIndirectImage, 9});
             commands.beginRenderPass(rasterPass);
             state.drawRhiFullscreen(3, true);
             break;
@@ -3226,8 +3232,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             rasterPass.depth = rhi::DepthAttachment{state.sceneDepthImage};
             if (contains(pass.reads, PipelineResource::ShadowMap))
                 rasterPass.reads.push_back({state.shadowImage, 3});
-            if (contains(pass.reads, PipelineResource::IndirectLighting) && state.nativeIndirectCopy)
-                rasterPass.reads.push_back({state.nativeIndirectCopy, 9});
+            if (contains(pass.reads, PipelineResource::IndirectLighting) && realtimeIndirectImage)
+                rasterPass.reads.push_back({realtimeIndirectImage, 9});
             commands.beginRenderPass(rasterPass);
             if (!drawMainGeometry(0)) return false;
             commands.endRenderPass();

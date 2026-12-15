@@ -165,7 +165,50 @@ void runCameraSmoke(rae::renderer::SceneRenderer& renderer, const std::filesyste
             settings.globalIllumination.mode=renderer::GlobalIlluminationMode::Realtime;
             const auto realtime=render("orthographic-realtime-gi");
             require(covered(realtime)>100,"Orthographic realtime GI has no visible geometry.");
+            // A successful dispatch or a visible scene does not prove that
+            // the raster lighting shader consumed the current indirect image.
+            const auto checkRealtime = [&](renderer::RenderPath path, const char* label) {
+                settings.path = path;
+                settings.debugView = 0;
+                auto& gi = settings.globalIllumination;
+                gi.indirectDiffuse = gi.indirectSpecular = true;
+                const auto lit = render(nullptr);
+                const auto revision = renderer.globalIlluminationStatus().historyRevision;
+                settings.debugView = 11;
+                const auto indirect = render(nullptr);
+                require(renderer.globalIlluminationStatus().historyRevision == revision && covered(indirect) > 100,
+                    "GI indirect must show the same live transport without resetting its history.");
+                gi.indirectDiffuse = gi.indirectSpecular = false;
+                require(covered(render(nullptr)) == 0, "GI indirect retained light after disabling both contributions.");
+                settings.debugView = 0;
+                const auto direct = render(nullptr);
+                std::size_t changed = 0;
+                for (std::size_t p = 0; p < lit.size(); p += 4)
+                    changed += std::abs(int(lit[p]) - int(direct[p])) > 2;
+                report["realtimeGi"][label] = {{"indirectPixels", covered(indirect)}, {"litChangedPixels", changed}};
+                require(changed > 100, "Realtime indirect light did not contribute to raster lighting.");
+                gi.indirectDiffuse = gi.indirectSpecular = true;
+            };
+            checkRealtime(renderer::RenderPath::Deferred, "deferred");
+            checkRealtime(renderer::RenderPath::Forward, "forward");
+            settings.path = renderer::RenderPath::Deferred;
+            settings.debugView = 11;
+            settings.viewportWidth = 256;
+            settings.viewportHeight = 192;
+            ++settings.viewId;
+            const auto origin = render(nullptr);
+            settings.viewportX = 31;
+            settings.viewportY = 17;
+            ++settings.viewId; // Reset the sample sequence for a like-for-like comparison.
+            const auto inset = render("orthographic-indirect-inset");
+            require(covered(origin) > 100, "The realtime GI inset fixture has no indirect contribution.");
+            for (int y = 0; y < settings.viewportHeight; ++y)
+                require(std::memcmp(&origin[y * width * 4], &inset[((y + settings.viewportY) * width + settings.viewportX) * 4],
+                    settings.viewportWidth * 4) == 0, "GI indirect was shifted by the viewport origin.");
+            settings.hardwareRayTracing = false;
+            require(covered(render(nullptr)) == 0, "Disabling DXR left the previous frame's indirect light active.");
             report["hardwareDispatches"]=renderer.hardwareRayTracingDispatchCount()-startDispatch;
+            pass("Forward and Deferred consume live DXR indirect light, including an inset debug view.");
             pass("Real DXR orthographic GI, lens invalidation, exposure and preview history isolation.");
         } else { report["hardwareSkip"]=renderer.hardwareRayTracingStatus(); std::cout<<"SKIP: camera DXR: "<<renderer.hardwareRayTracingStatus()<<'\n'; }
         runSelectionEffectsSmoke(renderer, directory, report);

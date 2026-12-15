@@ -820,10 +820,22 @@ float3 SurfaceNormal(float3 normal, bool frontFace)
 
 #if !defined(RAE_HARDWARE_RAYTRACING)
 #include "MaterialGraph.hlsli"
+
+float4 DisplayRealtimeIndirect(int2 targetPixel)
+{
+    // DXR exports one viewport-local image. The scene attachments may have
+    // a border or an inset, and the GPU viewport includes that origin.
+    if (giViewport.x < 0.5) return float4(0.0, 0.0, 0.0, 1.0);
+    const int2 localPixel = targetPixel - int2(giTrace.zw);
+    return float4(DisplayColor(indirectLightingBuffer.Load(int3(localPixel, 0)).rgb), 1.0);
+}
 #endif
 
 float4 PSForward(GeometryOutput input, bool frontFace : SV_IsFrontFace) : SV_TARGET
 {
+#if !defined(RAE_HARDWARE_RAYTRACING)
+    if ((int)(viewportDebug.z + 0.5) == 11) return DisplayRealtimeIndirect(int2(input.position.xy));
+#endif
     float3 normal = SurfaceNormal(input.worldNormal, frontFace);
     Surface material = MaterialAtUv(input.worldPosition, normal, objectColor, objectParameters,
         input.uv01, input.uv23, (uint)objectColor.w);
@@ -943,13 +955,8 @@ float4 PSDeferred(FullscreenOutput input) : SV_TARGET
     float4 position = positionBuffer.Load(pixel);
     if (position.w < 0.5) return debugMode == 11 ? float4(0.0, 0.0, 0.0, 1.0) : Background(input.uv);
 #if !defined(RAE_HARDWARE_RAYTRACING)
-    if (debugMode == 11)
-    {
-        if (giViewport.x > 0.5)
-            return float4(DisplayColor(indirectLightingBuffer.Load(pixel).rgb), 1.0);
-        // DDGI and SSGI both produce their indirect-only view at composite.
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
+    // DDGI and SSGI both produce their indirect-only view at composite.
+    if (debugMode == 11) return DisplayRealtimeIndirect(pixel.xy);
 #endif
     float4 albedo = albedoBuffer.Load(pixel);
     float4 normal = normalBuffer.Load(pixel);

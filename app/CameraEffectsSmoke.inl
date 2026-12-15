@@ -152,7 +152,10 @@ void runCameraEffectsSmoke(rae::renderer::SceneRenderer& renderer,
         settings.globalIllumination.samplesPerFrame=1; dof.focusDistance=5; dof.fStop=.7f;
         render(nullptr); render(nullptr);
         const auto realtimeHistory=renderer.globalIlluminationStatus().historyRevision;
-        dof.focusDistance=2; render("dof-realtime");
+        dof.focusDistance=2; const auto realtimeLens = render("dof-realtime");
+        const double transportDelta = delta(realtimeLens, focusNear, 0);
+        report["dofRealtimeIndirectChange"] = transportDelta;
+        require(transportDelta > 1, "Realtime DOF reused a raster image without indirect lighting.");
         require(renderer.renderFeatures().isActive(renderer::RenderFeature::DepthOfField) && hasLensPasses(true),
             "Realtime path tracing must use raster depth of field.");
         require(renderer.globalIlluminationStatus().historyRevision==realtimeHistory,"Realtime postprocess DOF reset GI history.");
