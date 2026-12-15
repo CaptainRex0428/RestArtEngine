@@ -350,6 +350,12 @@ void globalIlluminationRoundTrip() {
         savedSsgi.at("screenSpaceRayCount") == 3 && savedSsgi.at("screenSpaceSteps") == 12 &&
         savedSsgi.at("screenSpaceRadius") == 4.5f && savedSsgi.at("screenSpaceThickness") == 0.35f,
         "SSGI serializes its stable method name and march settings.");
+    requested.globalIllumination.method = renderer::GlobalIlluminationMethod::Hybrid;
+    require(saveProjectRenderingSettings(fixture.manifest, requested, error), error);
+    require(loadProject(fixture.manifest, loaded, error) && loaded.rendering == requested &&
+        Json::parse(bytes(fixture.manifest)).at("rendering").at("globalIllumination").at("method") == "hybrid" &&
+        renderer::resolveGiQuality(loaded.rendering.globalIllumination).screenSpaceRayCount == 8,
+        "Hybrid GI has a stable key and resolves the shared near-field budget without overwriting it.");
     requested.globalIllumination.method = renderer::GlobalIlluminationMethod::ProbeGrid;
     requested.globalIllumination.probeQuality = renderer::GlobalIlluminationQuality::Low;
     requested.globalIllumination.probeGridX = 20;
@@ -747,7 +753,8 @@ void editingDependenciesAndRestart() {
                 !projectAllowsGiMethod(backend, GlobalIlluminationMethod::PathTracing),
             "Strict D3D11 variants block every DXR-only editor entry, including GI method.");
         for (auto method : {GlobalIlluminationMethod::Disabled, GlobalIlluminationMethod::ScreenSpace,
-                GlobalIlluminationMethod::ProbeGrid, GlobalIlluminationMethod::SoftwareWorld}) {
+                GlobalIlluminationMethod::ProbeGrid, GlobalIlluminationMethod::SoftwareWorld,
+                GlobalIlluminationMethod::Hybrid}) {
             draft.globalIllumination.method = method;
             applyProjectRenderingEdit(draft, ProjectRenderingEdit::GiMethod);
             require(projectAllowsGiMethod(backend, method) && draft.globalIllumination.method == method &&

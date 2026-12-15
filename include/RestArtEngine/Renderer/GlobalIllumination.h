@@ -8,7 +8,26 @@ namespace rae::renderer {
 
 // A lighting algorithm, independent of Forward/Deferred organization and API.
 // Backends resolve requests against their capabilities without rewriting them.
-enum class GlobalIlluminationMethod : std::uint32_t { Disabled = 0, PathTracing = 1, ScreenSpace = 2, ProbeGrid = 3, SoftwareWorld = 4 };
+enum class GlobalIlluminationMethod : std::uint32_t {
+    Disabled = 0, PathTracing = 1, ScreenSpace = 2, ProbeGrid = 3, SoftwareWorld = 4, Hybrid = 5
+};
+
+[[nodiscard]] inline constexpr const char* giMethodKey(GlobalIlluminationMethod method) noexcept {
+    using enum GlobalIlluminationMethod;
+    switch (method) {
+    case Disabled: return "disabled";
+    case PathTracing: return "pathTracing";
+    case ScreenSpace: return "screenSpace";
+    case ProbeGrid: return "probeGrid";
+    case SoftwareWorld: return "softwareWorld";
+    case Hybrid: return "hybrid";
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline constexpr bool isScreenTraceGi(GlobalIlluminationMethod method) noexcept {
+    return method == GlobalIlluminationMethod::ScreenSpace || method == GlobalIlluminationMethod::Hybrid;
+}
 
 [[nodiscard]] inline constexpr bool isProbeGi(GlobalIlluminationMethod method) noexcept {
     return method == GlobalIlluminationMethod::ProbeGrid || method == GlobalIlluminationMethod::SoftwareWorld;
@@ -115,7 +134,7 @@ inline constexpr float kGiMaxIndirectDiffuseIntensity = 8.0f;
 // Presets resolve a frame-local copy. Switching back to Custom restores the
 // authored budget, including projects saved before quality presets existed.
 [[nodiscard]] inline constexpr GlobalIlluminationSettings resolveGiQuality(GlobalIlluminationSettings gi) noexcept {
-    if (gi.method == GlobalIlluminationMethod::ScreenSpace) {
+    if (isScreenTraceGi(gi.method)) {
         struct Budget { std::uint32_t rays, steps; };
         constexpr Budget presets[] = {{2, 6}, {4, 12}, {8, 24}};
         if (gi.screenSpaceQuality >= GlobalIlluminationQuality::Low && gi.screenSpaceQuality <= GlobalIlluminationQuality::High) {
@@ -176,6 +195,8 @@ struct GlobalIlluminationStatus {
     std::uint32_t screenProbeUpdatePeriod = 0;
     std::uint32_t screenProbeRayBudget = 0;
     bool usesWorldSpaceProbes = false;
+    bool usesHybridDiffuse = false;
+    bool updatedSurfaceLighting = false;
     bool usesScreenSpaceReflections = false;
     SoftwareReflectionGeometry softwareReflectionGeometry = SoftwareReflectionGeometry::None;
     std::string reason;

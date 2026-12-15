@@ -1520,11 +1520,7 @@ int wmain(int argc, wchar_t** argv) {
         if (validationErrors) throw std::runtime_error(std::string(mainGraphicsApiName(renderer)) + " validation reported errors");
         if (frameLimit > 0 && settings.globalIllumination.method != GlobalIlluminationMethod::Disabled) {
             const auto gi = renderer.globalIlluminationStatus();
-            std::cout << "GI effective: "
-                << (gi.effective == GlobalIlluminationMethod::PathTracing ? "pathTracing"
-                    : gi.effective == GlobalIlluminationMethod::ScreenSpace ? "screenSpace"
-                    : gi.effective == GlobalIlluminationMethod::ProbeGrid ? "probeGrid"
-                    : gi.effective == GlobalIlluminationMethod::SoftwareWorld ? "softwareWorld" : "disabled")
+            std::cout << "GI effective: " << giMethodKey(gi.effective)
                 << "; mode: " << (gi.effectiveMode == GlobalIlluminationMode::Progressive ? "progressive" : "realtime")
                 << "; samples: " << gi.accumulatedSamples << '/' << gi.targetSamples
                 << "; DXR dispatches: " << renderer.hardwareRayTracingDispatchCount() << '\n';

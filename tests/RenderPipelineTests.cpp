@@ -213,6 +213,33 @@ void probeGridInputs() {
         "World lighting edits must override a cached world atlas in the current frame.");
 }
 
+void hybridDiffuseTransport() {
+    PipelineBuildInputs inputs;
+    inputs.screenSpaceGi = inputs.hybridDiffuse = true;
+    for (const bool diffuse : {true, false}) {
+        for (const bool dirty : {true, false}) {
+            inputs.worldProbeLightingDirty = dirty;
+            inputs.screenSpaceDiffuse = diffuse;
+            const auto pipeline = buildScenePipeline(inputs);
+            const auto trace = indexOf(pipeline, RenderPassKind::ScreenSpaceGi);
+            const auto cache = PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
+            require(validatePipeline(pipeline).valid && hasKind(pipeline, RenderPassKind::WorldProbeLighting) == (diffuse && dirty) &&
+                (!diffuse || !dirty || indexOf(pipeline, RenderPassKind::WorldProbeLighting) < trace),
+                "Only dirty hybrid surface lighting runs before the trace.");
+            require(contains(passAt(pipeline, trace).reads, cache) == diffuse &&
+                hasKind(pipeline, RenderPassKind::ScreenSpaceDiffuseFilter) == diffuse &&
+                !hasKind(pipeline, RenderPassKind::ProbeUpdate),
+                "Hybrid GI consumes the surface cache without double-counting a diffuse probe volume.");
+        }
+    }
+    FeatureRequests request;
+    request.globalIllumination = GlobalIlluminationMethod::Hybrid;
+    require(evaluateRenderFeatures(request, {}).isActive(RenderFeature::HybridGI), "Hybrid GI is available without DXR.");
+    request.path = RenderPath::Forward;
+    require(evaluateRenderFeatures(request, {}).at(RenderFeature::HybridGI).state == FeatureState::BlockedByDependency,
+        "Forward reports the hybrid G-buffer dependency.");
+}
+
 void probeGridReflections() {
     auto build = inputs(RenderPath::Deferred);
     build.probeGridGi = true;
@@ -696,6 +723,7 @@ int main() {
         analyticRayInputs();
         screenSpaceGiInputs();
         probeGridInputs();
+        hybridDiffuseTransport();
         probeGridReflections();
         sharedSoftwareReflections();
         hardwareTransport();

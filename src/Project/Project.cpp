@@ -53,11 +53,9 @@ void validateAntiAliasing(const renderer::AntiAliasingSettings& settings) {
 }
 
 void validateGlobalIllumination(const renderer::GlobalIlluminationSettings& settings) {
-    using renderer::GlobalIlluminationMethod;
     using renderer::GlobalIlluminationMode;
-    if (settings.method != GlobalIlluminationMethod::Disabled && settings.method != GlobalIlluminationMethod::PathTracing &&
-        settings.method != GlobalIlluminationMethod::ScreenSpace && !renderer::isProbeGi(settings.method))
-        throw std::runtime_error("rendering.globalIllumination.method must be disabled, pathTracing, screenSpace or probeGrid.");
+    if (!renderer::giMethodKey(settings.method))
+        throw std::runtime_error("Unknown rendering.globalIllumination.method.");
     if (settings.mode != GlobalIlluminationMode::Progressive && settings.mode != GlobalIlluminationMode::Realtime)
         throw std::runtime_error("rendering.globalIllumination.mode must be progressive or realtime.");
     if (settings.denoiser != renderer::GlobalIlluminationDenoiser::Off &&
@@ -171,15 +169,17 @@ RenderingSettings readRenderingSettings(const Json& value) {
         const auto& gi = rendering.at("globalIllumination");
         if (!gi.is_object()) throw std::runtime_error("rendering.globalIllumination must be an object.");
         if (gi.contains("method")) {
-            if (!gi.at("method").is_string())
-                throw std::runtime_error("rendering.globalIllumination.method must be disabled, pathTracing or screenSpace.");
-            const auto& method = gi.at("method").get_ref<const std::string&>();
-            if (method == "disabled") settings.globalIllumination.method = renderer::GlobalIlluminationMethod::Disabled;
-            else if (method == "pathTracing") settings.globalIllumination.method = renderer::GlobalIlluminationMethod::PathTracing;
-            else if (method == "screenSpace") settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ScreenSpace;
-            else if (method == "softwareWorld") settings.globalIllumination.method = renderer::GlobalIlluminationMethod::SoftwareWorld;
-            else if (method == "probeGrid") settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ProbeGrid;
-            else throw std::runtime_error("rendering.globalIllumination.method must be disabled, pathTracing, screenSpace or probeGrid.");
+            using enum renderer::GlobalIlluminationMethod;
+            const auto& method = gi.at("method");
+            bool recognized = false;
+            for (auto option : {Disabled, PathTracing, ScreenSpace, ProbeGrid, SoftwareWorld, Hybrid}) {
+                if (method != renderer::giMethodKey(option)) continue;
+                settings.globalIllumination.method = option;
+                recognized = true;
+                break;
+            }
+            if (!recognized)
+                throw std::runtime_error("rendering.globalIllumination.method must be disabled, pathTracing, screenSpace, probeGrid, softwareWorld or hybrid.");
         }
         if (gi.contains("mode")) {
             if (!gi.at("mode").is_string())
@@ -1064,11 +1064,7 @@ bool saveProjectRenderingSettings(const std::filesystem::path& folderOrManifest,
         rendering["hardwareRayTracingShadows"] = settings.hardwareRayTracingShadows;
         auto& gi = rendering["globalIllumination"];
         if (gi.is_null()) gi = Json::object();
-        gi["method"] = settings.globalIllumination.method == renderer::GlobalIlluminationMethod::PathTracing
-            ? "pathTracing" : settings.globalIllumination.method == renderer::GlobalIlluminationMethod::ScreenSpace
-                ? "screenSpace" : settings.globalIllumination.method == renderer::GlobalIlluminationMethod::ProbeGrid
-                    ? "probeGrid" : settings.globalIllumination.method == renderer::GlobalIlluminationMethod::SoftwareWorld
-                        ? "softwareWorld" : "disabled";
+        gi["method"] = renderer::giMethodKey(settings.globalIllumination.method);
         gi["mode"] = settings.globalIllumination.mode == renderer::GlobalIlluminationMode::Realtime
             ? "realtime" : "progressive";
         gi["indirectDiffuse"] = settings.globalIllumination.indirectDiffuse;

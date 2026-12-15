@@ -4,14 +4,14 @@ GI 描述场景中的间接光照。引擎通过平台无关的 `GlobalIlluminat
 
 | 维度 | 当前选择 | 含义 |
 | --- | --- | --- |
-| GI 算法 `method` | Disabled／Path tracing／Screen space (SSGI)／Probe grid (DDGI)／Software world GI (voxel probes) | 路径追踪采样场景光路。SSGI 从可见表面取样。DDGI 使用 DXR 或屏幕探针射线。Software world GI 在世界体素网格上进行软件追踪，可接收离屏表面反弹。 |
-| 更新模式 `mode` | Progressive accumulation／Realtime | 路径追踪可输出渐进式完整画面，或为光栅提供实时间接光。三种 Deferred 光栅 GI 均实时更新。 |
+| GI 算法 `method` | Disabled／Path tracing／Screen space (SSGI)／Probe grid (DDGI)／Software world GI (voxel probes)／Hybrid GI (screen + world) | 路径追踪采样场景光路。SSGI 从可见表面取样。DDGI 使用 DXR 或屏幕探针射线。Software world GI 在世界体素网格上进行软件追踪，可接收离屏表面反弹。Hybrid GI 对每个漫反射采样方向结合近场屏幕交点与世界表面光照。 |
+| 更新模式 `mode` | Progressive accumulation／Realtime | 路径追踪可输出渐进式完整画面，或为光栅提供实时间接光。四种 Deferred 光栅 GI 均实时更新。 |
 | 间接贡献 | Indirect diffuse／Indirect specular | 路径追踪、SSGI 和 DDGI 均可分别控制漫反射和镜面反射。DDGI 由探针提供低频漫反射，镜面使用独立的软件反射或 DXR。 |
 | SSGI 性能与范围 | 质量档、漫反射方向数、步数、半径、厚度 | 调整采样工作量、世界空间追踪范围与交点容差。 |
 | DDGI 性能与范围 | 质量档、网格尺寸、每探针光线数、SH 阶数、屏幕空间步数、间距、自动拟合、历史权重 | 调整空间覆盖、方向精度、更新成本和收敛速度。 |
 | 路径采样 `sampling` | Uniform／ReSTIR | 实时路径追踪可分别调整直接光与间接光的 reservoir 候选。 |
 
-Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred 主场景支持 SSGI、屏幕空间探针、软件世界空间探针和屏幕空间反射。混合和原生 D3D12 在设备、管线与场景材质兼容 DXR 1.1 时可追踪硬件探针及 SSGI／DDGI 的镜面反射。路径追踪要求 DXR，在 Forward、Deferred 上均有接收端。Vulkan、OpenGL、Linux 和 macOS 尚无上述 GI 执行路径。
+Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred 主场景支持 SSGI、混合 GI、屏幕空间探针、软件世界空间探针和屏幕空间反射。混合和原生 D3D12 在设备、管线与场景材质兼容 DXR 1.1 时可追踪硬件探针及光栅 GI 的镜面反射。路径追踪要求 DXR，在 Forward、Deferred 上均有接收端。Vulkan、OpenGL、Linux 和 macOS 尚无上述 GI 执行路径。
 
 ![GI 关闭与开启对比](images/gi-compare.png)
 
@@ -19,9 +19,9 @@ Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred
 
 ## 配置入口
 
-打开 `Project → Project Settings... → Rendering`（F3），在 `GI method` 选择方法。使用 SSGI、DDGI 或 Software world GI 时选择 Deferred，页面提供 `Use Deferred` 快捷入口。`Active in last scene frame` 显示最近场景帧使用的 GI 或探针来源，`Scene reflections` 显示实际镜面来源（DXR、SSR 配合解析图元或体素、Off）。`Active quality` 显示活动档位，仅启用 DDGI 镜面时省略探针档位。顶部 GI 状态可打开同一页面。
+打开 `Project → Project Settings... → Rendering`（F3），在 `GI method` 选择方法。使用 SSGI、DDGI、Software world GI 或 Hybrid GI 时选择 Deferred，页面提供 `Use Deferred` 快捷入口。`Active in last scene frame` 显示最近场景帧使用的 GI 或探针来源，`Scene reflections` 显示实际镜面来源（DXR、SSR 配合解析图元或体素、Off）。`Active quality` 显示活动档位，仅启用 DDGI 镜面时省略探针档位。顶部 GI 状态可打开同一页面。
 
-选择路径追踪会请求硬件光追，再由 `GI mode` 选择更新方式。显式关闭硬件或选择不提供 DXR 的启动后端时，编辑器关闭硬件反射和阴影，并把路径追踪切至 Disabled。SSGI 或 DDGI 的请求继续保留，按实际能力执行。GI 数值、材质草稿和场景编辑在视口实时更新，`Save project settings`／`Save All` 将项目请求写入 `.raproject`。
+选择路径追踪会请求硬件光追，再由 `GI mode` 选择更新方式。显式关闭硬件或选择不提供 DXR 的启动后端时，编辑器关闭硬件反射和阴影，并把路径追踪切至 Disabled。光栅 GI 的请求继续保留，按实际能力执行。GI 数值、材质草稿和场景编辑在视口实时更新，`Save project settings`／`Save All` 将项目请求写入 `.raproject`。
 
 | 配置 | 默认与范围 | 行为 |
 | --- | --- | --- |
@@ -118,6 +118,14 @@ SSGI 与 DDGI 用于 Deferred 主场景，包括编辑器场景视口和运行�
 | Custom（默认） | 4，可设 1–8 | 8，可设 1–32 | 8×4×8／24／8 |
 
 三个预设的漫反射屏幕步进上限分别是每个低分辨率采样点 12、48、192 步。命中或越出视口可提前结束。表中探针回退仅在未使用 DXR 反射时启用，自动拟合场景并使用 SH-L1。半径（默认 2 个世界单位）控制射程，厚度（默认 0.2）控制交点容差。提高预算可改善可见表面的命中率；转到相机背后的供光物体，需要场景空间的光线才能保留其贡献。
+
+### Hybrid GI (screen + world)
+
+选择 `hybrid` 可在 Deferred 中使用屏幕近场和软件世界空间追踪。三个 Windows 启动后端都能执行漫反射。它与 SSGI 共用射线数、步数、半径和厚度。Low 使用最长轴 32 格的体素缓存，其他档位使用 64 格。独立的探针网格设置不影响混合模式。
+
+每条余弦加权射线先寻找可见表面的局部平面交点，再沿同一方向检查世界空间体素。越接近画面边缘或追踪半径，屏幕结果的权重越低。画外或被更近几何挡住时，使用世界空间交点处缓存的出射漫反射。两种估计按互补权重合成，只在接收端施加一次漫反射增益。该路径跳过屏幕探针和探针 SH 更新，保留半分辨率的空间滤波、重投影和独立镜面反射。
+
+表面光照随几何、材质、灯光、阴影设置和 Shader 变化刷新。仅改变视角可复用缓存。屏幕命中使用当前材质结果，体素缓存使用材质槽的固定漫反射参数，无法完整重现逐像素纹理和任意材质图。极薄或小于一个体素的细节可能缺失。旋转镜头时可用 `GI indirect` 检查边界，使用 `--world-gi-self-test` 在 Cornell Box 对照换色墙、隔墙、移灯和视角扫描。加 `--hardware-rt` 并选择支持 DXR 的后端还会生成同场景渐进参考。
 
 ### Probe grid (DDGI)
 
@@ -252,7 +260,7 @@ SSGI 的重投影只读取独立的线性间接图和深度，DDGI 复用世界�
 }
 ```
 
-缺失 GI 对象或 `method` 使用 `disabled`。方法可选 `disabled`、`pathTracing`、`screenSpace`、`probeGrid`、`softwareWorld`。`screenSpaceQuality` 与 `probeQuality` 分别接受 `custom`、`low`、`medium`、`high`。光栅方法的缺省预算见上表。缺失 `probeSpacing`、`probeHysteresis`、`probeAutoFit` 时使用 1.0、0.95、true。路径追踪的模式、降噪、运动矢量及采样策略分别默认 `progressive`、`spatial`、`automatic`、`uniform`。两个贡献默认开启，间接漫反射强度默认 1。项目加载和保存验证所选值及数值范围，保留已有未知字段。
+缺失 GI 对象或 `method` 使用 `disabled`。方法可选 `disabled`、`pathTracing`、`screenSpace`、`probeGrid`、`softwareWorld`、`hybrid`。`screenSpaceQuality` 与 `probeQuality` 分别接受 `custom`、`low`、`medium`、`high`。光栅方法的缺省预算见上表。缺失 `probeSpacing`、`probeHysteresis`、`probeAutoFit` 时使用 1.0、0.95、true。路径追踪的模式、降噪、运动矢量及采样策略分别默认 `progressive`、`spatial`、`automatic`、`uniform`。两个贡献默认开启，间接漫反射强度默认 1。项目加载和保存验证所选值及数值范围，保留已有未知字段。
 
 在引擎根目录运行光栅 GI 自测，每种后端使用独立的输出目录。以下示例使用 CMake Release 构建，依次覆盖严格 D3D11 的屏幕空间路径、混合和原生 D3D12 的可用硬件路径。
 

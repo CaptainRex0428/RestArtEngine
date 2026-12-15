@@ -45,6 +45,7 @@ enum class RenderFeature : std::uint8_t {
     RealtimeGI,
     DepthOfField,
     SelectionOutline,
+    HybridGI,
     Count,
 };
 

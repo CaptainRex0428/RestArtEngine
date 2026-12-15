@@ -74,7 +74,7 @@ cbuffer GlobalIlluminationConstants : register(b6)
 {
     float4 giViewport; // path-traced realtime GI, local width, local height, SSGI steps
     // diffuse enabled, world-space march radius, hit thickness, artistic intensity
-    float4 giScreenSpace;
+    float4 giScreenSpace; // diffuse trace (0 off, 1 screen, 2 screen + world), radius, thickness, gain
     row_major float4x4 giPreviousViewProjection;
     // history valid, frame index, current-frame weight, specular source (0/off, 1/SSR, 2/DXR)
     float4 giHistory;

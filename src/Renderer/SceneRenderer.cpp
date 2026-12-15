@@ -1949,6 +1949,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.giStatus.usesScreenSpaceProbes = state.giStatus.usesScreenSpaceReflections = false;
         state.giStatus.softwareReflectionGeometry = SoftwareReflectionGeometry::None;
         state.giStatus.usesWorldSpaceProbes = false;
+        state.giStatus.usesHybridDiffuse = state.giStatus.updatedSurfaceLighting = false;
         state.beginGeometryFrame(world, assets);
     }
     if (!state.rhiDevice || !state.swapchainImage) {
@@ -2047,7 +2048,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const XMMATRIX unjitteredViewProjection = view * projection;
     const XMVECTOR eye = XMVectorSet(cameraView.position[0], cameraView.position[1], cameraView.position[2], 1);
     const auto lighting = gatherLighting(world, settings.lightIntensity);
-    const bool rasterGiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace ||
+    const bool rasterGiMethod = isScreenTraceGi(settings.globalIllumination.method) ||
         isProbeGi(settings.globalIllumination.method);
     // A visible material with a raster-only depth state keeps hardware primary
     // visibility and GI inconsistent with the raster receiver. The request is
@@ -2097,7 +2098,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool debugGiProbes = settings.debugView == 12;
     const bool deferredGiView = diagnosticMainScene && settings.path == RenderPath::Deferred;
     const bool rasterGiLightingView = deferredGiView && (settings.debugView == 0 || debugGiIndirect);
-    const bool ssgiMethod = settings.globalIllumination.method == GlobalIlluminationMethod::ScreenSpace;
+    const bool ssgiMethod = isScreenTraceGi(settings.globalIllumination.method);
+    const bool hybridMethod = settings.globalIllumination.method == GlobalIlluminationMethod::Hybrid;
     const bool ddgiMethod = isProbeGi(settings.globalIllumination.method);
     const bool screenSpaceGi = ssgiMethod && rasterGiLightingView &&
         (settings.globalIllumination.indirectDiffuse || settings.globalIllumination.indirectSpecular);
@@ -2291,14 +2293,19 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.hardwareStatus = "DXR 1.1 ready. This frame has no hardware probes or reflection rays to trace.";
     const bool realtimeIndirect = hardwareTransport && realtimeGiRequested &&
         (settings.debugView == 0 || debugGiIndirect);
-    const bool probeFallbackGi = screenSpaceGi && !hardwareReflection;
+    const bool hybridDiffuse = hybridMethod && screenSpaceGi && settings.globalIllumination.indirectDiffuse;
+    const bool probeFallbackGi = screenSpaceGi && !hardwareReflection && !hybridMethod;
     const bool rasterProbeGi = updateProbeGrid && !hardwareProbeGi && !worldProbeGi;
     const bool giDebugProbes = debugGiProbes && updateProbeGrid;
     const bool probeAtlasActive = updateProbeGrid || probeFallbackGi;
     bool worldProbeLightingDirty = false;
-    if (worldProbeGi || worldReflectionFallback) {
+    const bool usesSurfaceCache = worldProbeGi || worldReflectionFallback || hybridDiffuse;
+    if (usesSurfaceCache) {
         const auto& gi = settings.globalIllumination;
-        const unsigned resolution = std::clamp(2u * std::max({gi.probeGridX, gi.probeGridY, gi.probeGridZ}), 16u, 64u);
+        // Hybrid tracing has no probe grid. Its cache must not depend on
+        // an unrelated, hidden DDGI preset.
+        const unsigned resolution = hybridMethod ? (gi.screenSpaceQuality == GlobalIlluminationQuality::Low ? 32u : 64u) :
+            std::clamp(2u * std::max({gi.probeGridX, gi.probeGridY, gi.probeGridZ}), 16u, 64u);
         if (!state.prepareWorldProbeScene(world, assets, materialOverride, resolution, error)) return false;
         const bool shadows = settings.shadowMethod != ShadowMethod::Disabled;
         state.worldProbeVolume.dimensions.w = shadows ? 1.0f : 0.0f;
@@ -2363,13 +2370,15 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     status.reason = "GI is paused in this viewport debug view.";
                 else status.reason = "No supported indirect lobe is enabled.";
             } else {
-                status.reason = ssgiMethod ? (probeFallbackGi ? "SSGI with screen-traced probe fallback." : "SSGI.") :
+                status.reason = hybridMethod ? (hybridDiffuse ?
+                    "Near screen hits blend into cached world-space surface lighting." : "Hybrid GI diffuse is off.") :
+                    ssgiMethod ? (probeFallbackGi ? "SSGI with screen-traced probe fallback." : "SSGI.") :
                     worldProbeGi ? "World-space probes trace voxelized scene geometry in software." :
                     hardwareProbeGi ? "DDGI with DXR probe rays and directional visibility." :
                     rasterProbeGi ? "DDGI with screen-space probe rays. Off-screen geometry is unavailable to probes." :
                     "Diffuse probe update is off.";
                 if (hardwareReflection) status.reason += " DXR reflections.";
-                if (graphMaterial && (worldProbeGi || screenSpaceSpecular))
+                if (graphMaterial && (usesSurfaceCache || screenSpaceSpecular))
                     status.reason += " Screen hits use the material graph; voxel fallback uses fixed material parameters.";
                 if (primitiveReflections) status.reason += " Metals trace scene primitives in software.";
                 if (worldReflectionFallback) status.reason += " Metals use SSR with world voxel fallback.";
@@ -2394,6 +2403,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.worldProbeLightingDirty = worldProbeLightingDirty;
     pipelineInputs.realtimeIndirect = realtimeIndirect;
     pipelineInputs.screenSpaceGi = screenSpaceGi;
+    pipelineInputs.hybridDiffuse = hybridDiffuse;
     pipelineInputs.screenSpaceSpecular = screenSpaceSpecular;
     pipelineInputs.hardwareReflection = hardwareReflection;
     pipelineInputs.probeFallbackGi = probeFallbackGi;
@@ -2423,7 +2433,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     giData.viewport = XMFLOAT4(0.0f, static_cast<float>(viewportWidth),
         static_cast<float>(viewportHeight), (screenSpaceGi || screenSpaceSpecular)
             ? static_cast<float>(settings.globalIllumination.screenSpaceSteps) : 0.0f);
-    giData.screenSpace = XMFLOAT4(screenSpaceGi && settings.globalIllumination.indirectDiffuse ? 1.0f : 0.0f,
+    giData.screenSpace = XMFLOAT4(hybridDiffuse ? 2.0f : screenSpaceGi && settings.globalIllumination.indirectDiffuse ? 1.0f : 0.0f,
         settings.globalIllumination.screenSpaceRadius, settings.globalIllumination.screenSpaceThickness,
         settings.globalIllumination.indirectDiffuseIntensity);
     giData.previousViewProjection = state.ssgiPreviousViewProjection;
@@ -2687,7 +2697,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     }
     state.uploadConstants(state.probeBuffer, probeData);
     commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 9, std::span(&state.probeBuffer, 1));
-    if (worldProbeGi || worldReflectionFallback) {
+    if (usesSurfaceCache) {
         state.uploadConstants(state.worldProbeVolumeBuffer, state.worldProbeVolume);
         commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 10, std::span(&state.worldProbeVolumeBuffer, 1));
     }
@@ -2699,7 +2709,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     bool hardwareReflectionReady = false;
     bool thinLensImage = false;
     ID3D11ShaderResourceView* indirectView = nullptr;
-    const auto bindSoftwareReflectionInputs = [&](rhi::RenderPassDesc& rasterPass, PipelineResource reads) {
+    const auto bindWorldTraceInputs = [&](rhi::RenderPassDesc& rasterPass, PipelineResource reads) {
         if (primitiveReflections && contains(reads, PipelineResource::ShadowMap))
             rasterPass.reads.push_back({state.shadowImage, 3});
         if (contains(reads, PipelineResource::WorldProbeScene)) {
@@ -3039,6 +3049,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             } else {
                 rasterPass.reads.push_back({state.probeLinearImage, 15});
                 if (probeFallbackGi) rasterPass.reads.push_back({state.filteredProbeAtlas, 14});
+                if (hybridDiffuse) bindWorldTraceInputs(rasterPass, pass.reads);
             }
             rasterPass.colors = {{filter ? state.ssgiFilteredImage : state.ssgiRawImage,
                 rhi::LoadOp::Clear, rhi::StoreOp::Store, {}}};
@@ -3046,6 +3057,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.Width * 0.5f),
                 std::ceil(sceneViewport.Height * 0.5f), 0.0f, 1.0f});
             state.drawRhiFullscreen(filter ? 19 : 12, false);
+            if (!filter) state.giStatus.usesHybridDiffuse = hybridDiffuse;
             commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY,
                 sceneViewport.Width, sceneViewport.Height});
             commands.endRenderPass();
@@ -3061,7 +3073,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             if (probeFallbackGi) {
                 rasterPass.reads.push_back({state.filteredProbeAtlas, 14});
             }
-            bindSoftwareReflectionInputs(rasterPass, pass.reads);
+            bindWorldTraceInputs(rasterPass, pass.reads);
             commands.beginRenderPass(rasterPass);
             commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.Width * 0.5f),
                 std::ceil(sceneViewport.Height * 0.5f), 0.0f, 1.0f});
@@ -3084,10 +3096,10 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             rasterPass.reads = {{state.gbufferImages[0], 0}, {state.gbufferImages[1], 1},
                 {state.gbufferImages[2], 2},
                 {state.ssgiDirectCurrentImage, 17}, {state.motionImage, 16},
-                {probeFallbackGi && pipelineInputs.screenSpaceDiffuse ? state.ssgiFilteredImage : state.ssgiRawImage, 18},
+                {(probeFallbackGi || hybridDiffuse) && pipelineInputs.screenSpaceDiffuse ? state.ssgiFilteredImage : state.ssgiRawImage, 18},
                 {state.ssgiIndirectHistoryImage, 19}};
             if (probeFallbackGi) rasterPass.reads.push_back({state.filteredProbeAtlas, 14});
-            bindSoftwareReflectionInputs(rasterPass, pass.reads);
+            bindWorldTraceInputs(rasterPass, pass.reads);
             bindRasterSpecular(rasterPass);
             commands.beginRenderPass(rasterPass);
             state.drawRhiFullscreen(13, false);
@@ -3156,6 +3168,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             state.worldLightRevision = state.revision;
             state.worldShadowsEnabled = settings.shadowMethod != ShadowMethod::Disabled;
             state.worldLightValid = true;
+            state.giStatus.updatedSurfaceLighting = true;
             break;
         }
         case RenderPassKind::ProbeRayTrace: {
@@ -3251,7 +3264,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 rasterPass.reads.push_back({hardwareProbeGi ? state.probeAtlasA : state.filteredProbeAtlas, 14});
             if (state.giStatus.usesHardwareProbeTrace)
                 rasterPass.reads.push_back({state.probeDepthAtlasImage, 20});
-            bindSoftwareReflectionInputs(rasterPass, pass.reads);
+            bindWorldTraceInputs(rasterPass, pass.reads);
             bindRasterSpecular(rasterPass);
             commands.beginRenderPass(rasterPass);
             state.drawRhiFullscreen(14, false);

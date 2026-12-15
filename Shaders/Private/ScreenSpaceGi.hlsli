@@ -213,6 +213,37 @@ float4 PSSsgiDiffuseFilter(FullscreenOutput input) : SV_TARGET
     return float4(sum / weightSum, center.a);
 }
 
+float3 WorldSurfaceRadiance(int2 hit, float3 hitCellPosition);
+
+// Both paths return outgoing diffuse radiance for the same cosine-weighted
+// direction. Use one estimate per ray, including at the viewport/radius seam.
+// Camera-independent surface lighting covers disocclusions and off-screen hits.
+float3 HybridDiffuseRay(float3 position, float3 normal, float3 direction, bool screenHit,
+    int3 hitPixel, float radiusFraction)
+{
+    float pitch = worldVoxelOriginPitch.w;
+    float3 start = position + normal * (0.28 * pitch);
+    int2 voxel;
+    float3 cell;
+    bool worldHit = TraceWorldVoxels(start, direction, 1e20, voxel, cell);
+    float3 world = worldHit ? WorldSurfaceRadiance(voxel, cell) : 0.0;
+    if (!screenHit) return world;
+
+    float2 uv = (float2(hitPixel.xy) + 0.5 - giTrace.zw) / giViewport.yz;
+    float2 edge = min(uv, 1.0 - uv);
+    float confidence = smoothstep(0.0, 0.08, min(edge.x, edge.y))
+        * (1.0 - smoothstep(0.70, 1.0, radiusFraction));
+    if (worldHit)
+    {
+        // A nearer wall may be occluded by the camera-facing receiver. Do
+        // not let the screen ray jump through it to a brighter visible wall.
+        float3 cachedPosition = worldVoxelOriginPitch.xyz + cell * pitch;
+        float ahead = radiusFraction * giScreenSpace.y - dot(cachedPosition - position, direction);
+        confidence *= 1.0 - smoothstep(pitch, 2.0 * pitch, ahead);
+    }
+    return lerp(world, probeColorSource.Load(hitPixel).rgb, confidence);
+}
+
 float4 PSScreenSpaceGi(FullscreenOutput input) : SV_TARGET
 {
     if (giScreenSpace.x < 0.5) return 0.0;
@@ -247,7 +278,15 @@ float4 PSScreenSpaceGi(FullscreenOutput input) : SV_TARGET
         int3 hitPixel;
         float hitRadiusFraction;
         float phase = frac(marchRotation + float(index) * 0.73205081);
-        if (SsgiMarch(position.xyz, normal, direction, phase, hitPixel, hitRadiusFraction))
+        bool screenHit = SsgiMarch(position.xyz, normal, direction, phase, hitPixel, hitRadiusFraction);
+        [branch] if (giScreenSpace.x > 1.5)
+        {
+            float3 radiance = HybridDiffuseRay(position.xyz, normal, direction, screenHit, hitPixel, hitRadiusFraction);
+            sum += radiance;
+            float luminance = dot(radiance, luma);
+            secondMoment += luminance * luminance;
+        }
+        else if (screenHit)
         {
             float weight = 1.0 - smoothstep(0.75, 1.0, hitRadiusFraction);
             screenWeight += weight;
@@ -354,7 +393,7 @@ bool SsrTrace(float3 position, float3 normal, float3 direction, uint steps,
 
 // Reconstruct radiance across the face of a voxelized wall. Only accept
 // neighbouring records for the same material and nearly coplanar surface.
-float3 SsrVoxelRadiance(int2 hit, float3 hitCellPosition)
+float3 WorldSurfaceRadiance(int2 hit, float3 hitCellPosition)
 {
     int2 record = int2(hit.x & ~1, hit.y);
     float4 plane = worldProbeSurface.Load(int3(record + int2(1, 0), 0)) * 2.0 - 1.0;
@@ -398,7 +437,7 @@ float4 SsrCompleteWorldMiss(float3 position, float3 normal, float3 direction, fl
         float3 hitPosition;
         float3 start = position + normal * (0.15 * worldVoxelOriginPitch.w);
         if (TraceWorldVoxels(start, direction, 1e20, voxel, hitPosition))
-            result = float4(SsrVoxelRadiance(voxel, hitPosition), 1.0) * (1.0 - coverage);
+            result = float4(WorldSurfaceRadiance(voxel, hitPosition), 1.0) * (1.0 - coverage);
     }
     return result;
 }

@@ -1734,47 +1734,110 @@ void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Scen
             }
             return scores;
         };
-        const auto checkTransport = [&](bool reference) {
+        const auto checkTransport = [&](GlobalIlluminationMethod method, const std::string& prefix) {
+            const bool reference = method == GlobalIlluminationMethod::PathTracing;
+            gi.method = method;
             if (reference) {
                 settings.hardwareRayTracing = true;
-                gi.method = GlobalIlluminationMethod::PathTracing;
                 gi.mode = GlobalIlluminationMode::Progressive;
                 gi.samplesPerFrame = 16;
                 gi.targetSamples = 256;
                 gi.maxBounces = 4;
                 settings.debugView = 0;
             } else {
-                gi.method = GlobalIlluminationMethod::SoftwareWorld;
                 settings.debugView = 11;
                 settings.giDebugExposureEv = 0;
             }
             const unsigned frames = reference ? 16 : 32;
             blocker->visible = false;
             light.center[0] = -1.35f;
-            const auto nearTint = transfer(reference ? "dxr-near" : "world-near", frames);
+            const auto nearTint = transfer((prefix + "-near").c_str(), frames);
             light.center[0] = 1.35f;
-            const auto farTint = transfer(reference ? "dxr-far" : "world-far", frames);
+            const auto farTint = transfer((prefix + "-far").c_str(), frames);
             light.center[0] = -1.35f;
             blocker->visible = true;
-            const auto blocked = transfer(reference ? "dxr-partition" : "world-partition", frames);
+            const auto blocked = transfer((prefix + "-partition").c_str(), frames);
             const auto status = renderer.globalIlluminationStatus();
             if (reference)
                 require(status.effective == gi.method && status.accumulatedSamples == gi.targetSamples &&
                     renderer.hardwareRayTracingDispatchCount() > initialDispatches, "DXR reference did not converge.");
+            else if (method == GlobalIlluminationMethod::Hybrid)
+                require(status.effective == method && status.usesHybridDiffuse && !status.usesWorldSpaceProbes &&
+                    !status.usesHardwareProbeTrace && !status.updatedSurfaceLighting &&
+                    renderer.hardwareRayTracingDispatchCount() == initialDispatches,
+                    "Hybrid GI did not reuse the surface lighting cache independently of probes and DXR.");
             else
                 require(status.effective == gi.method && status.usesWorldSpaceProbes && !status.usesScreenSpaceProbes &&
                     !status.usesHardwareProbeTrace && renderer.hardwareRayTracingDispatchCount() == initialDispatches,
                     "Software world probe transport did not execute independently.");
             for (unsigned i = 0; i < nearTint.size(); ++i) {
-                const std::string name = i == 0 ? "floor" : "grey sphere";
+                const std::string name = prefix + (i == 0 ? " floor" : " grey sphere");
                 require(nearTint[i] > .001, "Offscreen colour transfer missing on " + name);
                 require(nearTint[i] > farTint[i] + .0003, "Moving the light did not reduce colour transfer onto " + name);
                 require(std::abs(blocked[i]) < nearTint[i] * .5, "Thin partition did not attenuate transfer onto " + name);
             }
         };
-        checkTransport(false);
+        checkTransport(GlobalIlluminationMethod::SoftwareWorld, "world");
+        const auto originalGi = gi;
+        gi.screenSpaceQuality = GlobalIlluminationQuality::High;
+        gi.screenSpaceRadius = 6.0f;
+        checkTransport(GlobalIlluminationMethod::Hybrid, "hybrid");
+        blocker->visible = false;
+        setBlue(false);
+        (void)capture(1);
+        require(renderer.globalIlluminationStatus().updatedSurfaceLighting,
+            "Removing an occluder did not refresh hybrid surface lighting.");
+        // Compare the same world-space floor patch as the donor moves into
+        // the viewport. A small radius isolates the world-space reference.
+        const auto testFloor = erodeMask(receiver, width, height, 3);
+        double previousMean = 0, maxJump = 0, maxGain = 0, maxScreenDifference = 0;
+        for (const auto fov : {17, 21, 26, 32, 40, 48}) {
+            settings.cameraLens.verticalFovDegrees = static_cast<float>(fov);
+            Mask visible(width * height);
+            constexpr double radians = 3.141592653589793 / 360.0;
+            const auto inverseScale = std::tan(fov * radians) / std::tan(17 * radians);
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto sourceX = static_cast<int>(std::floor((x + .5 - width * .5) * inverseScale + width * .5));
+                    const auto sourceY = static_cast<int>(std::floor((y + .5 - height * .5) * inverseScale + height * .5));
+                    if (sourceX >= 0 && sourceY >= 0 && sourceX < int(width) && sourceY < int(height))
+                        visible[y * width + x] = testFloor[sourceY * width + sourceX];
+                }
+            gi.screenSpaceRadius = .05f;
+            const auto cacheOnly = capture(24);
+            gi.screenSpaceRadius = 6.0f;
+            (void)capture(1);
+            require(!renderer.globalIlluminationStatus().updatedSurfaceLighting,
+                "Changing the screen trace radius invalidated view-independent surface lighting.");
+            const auto blended = capture(24);
+            savePixels(output / ("hybrid-fov-" + std::to_string(fov) + ".bmp"), blended, width, height);
+            const auto red = meanColour(blended, visible)[0];
+            const auto worldRed = meanColour(cacheOnly, visible)[0];
+            const auto gain = reconstructedRadianceMean(blended, visible) /
+                std::max(1e-6, reconstructedRadianceMean(cacheOnly, visible));
+            const auto difference = meanError(cacheOnly, blended, visible);
+            report["hybridSweep"].push_back({{"fov", fov}, {"floorPixels", maskCount(visible)},
+                {"red", red}, {"shortRangeRed", worldRed}, {"radianceRatio", gain}, {"screenChange", difference}});
+            require(maskCount(visible) > 50 && worldRed > .02 && red > .02, "Hybrid donor sweep lost floor energy.");
+            if (previousMean > 0) maxJump = std::max(maxJump, std::abs(red / previousMean - 1.0));
+            previousMean = red;
+            maxGain = std::max(maxGain, gain);
+            maxScreenDifference = std::max(maxScreenDifference, difference);
+        }
+        report["hybridMaxRelativeStep"] = maxJump;
+        report["hybridMaxRelativeGain"] = maxGain;
+        require(maxJump < .10 && maxGain < 1.15 && maxScreenDifference > .0001,
+            "Hybrid transition lost its near-field contribution or gained energy at the viewport edge.");
+        settings.debugView = 2;
+        const auto wideRed = capture(1);
+        setBlue(true);
+        const auto wideBlue = capture(1);
+        report["hybridWideDonorPixels"] = changedPixels(wideRed, wideBlue, 0);
+        require(report["hybridWideDonorPixels"] > 100, "Hybrid sweep did not bring the donor on screen.");
+        settings.cameraLens.verticalFovDegrees = 17;
+        gi = originalGi;
         report["dxrReference"] = testDxr;
-        if (testDxr) checkTransport(true);
+        if (testDxr) checkTransport(GlobalIlluminationMethod::PathTracing, "dxr");
         // Trace the right-hand mirror with the ordinary project SSR budget.
         // The wall lies beyond that budget and extends out of the viewport.
         fixture = world;
@@ -2281,7 +2344,8 @@ void runRasterGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Sce
         }
     }
     auto test = [&](GlobalIlluminationMethod method, bool hardware, GlobalIlluminationQuality quality) {
-        const bool screens = method == GlobalIlluminationMethod::ScreenSpace;
+        const bool screens = isScreenTraceGi(method);
+        const bool hybrid = method == GlobalIlluminationMethod::Hybrid;
         gi.method = method;
         gi.screenSpaceQuality = gi.probeQuality = quality;
         settings.hardwareRayTracing = hardware;
@@ -2290,11 +2354,11 @@ void runRasterGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Sce
         gi.indirectDiffuse = true;
         settings.debugView = 0;
         auto first = frame(true);
-        const auto label = std::string(screens ? "ssgi-" : "ddgi-") +
+        const auto label = std::string(hybrid ? "hybrid-" : screens ? "ssgi-" : "ddgi-") +
             (hardware ? "dxr-" : "screen-") + giQualityKey(quality);
         require(changedPixels(first, off) > 100, label + " first frame has no indirect light.");
         const auto status = renderer.globalIlluminationStatus();
-        require(status.effective == method && status.effectiveQuality == quality &&
+        require(status.effective == method && status.effectiveQuality == quality && status.usesHybridDiffuse == hybrid &&
             status.usesHardwareProbeTrace == (hardware && !screens) &&
             status.usesHardwareReflections == (hardware && screens), label + " did not execute the requested path: " + status.reason);
         require(renderer.renderFeatures().isActive(RenderFeature::HardwareRayTracing) == hardware &&
@@ -2413,7 +2477,8 @@ void runRasterGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::Sce
     };
     for (bool hardware : {false, true}) {
         if (hardware && !testHardware) continue;
-        for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::ProbeGrid})
+        for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::ProbeGrid,
+                GlobalIlluminationMethod::Hybrid})
             for (auto quality : {GlobalIlluminationQuality::Low, GlobalIlluminationQuality::Medium, GlobalIlluminationQuality::High})
                 test(method, hardware, quality);
     }

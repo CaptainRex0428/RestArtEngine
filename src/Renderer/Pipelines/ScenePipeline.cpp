@@ -154,7 +154,8 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
                 PipelineResource::ProbeLinearRadiance | PipelineResource::ScreenSpaceDirectCurrent);
         else
             add(RenderPassKind::DeferredLighting, "Deferred lighting / debug", shadingInputs, rasterColor);
-        if ((inputs.worldProbeGi || inputs.worldReflectionFallback) && inputs.worldProbeLightingDirty)
+        const bool hybrid = inputs.screenSpaceGi && inputs.screenSpaceDiffuse && inputs.hybridDiffuse;
+        if ((inputs.worldProbeGi || inputs.worldReflectionFallback || hybrid) && inputs.worldProbeLightingDirty)
             add(RenderPassKind::WorldProbeLighting, "World probe surface lighting",
                 PipelineResource::WorldProbeScene, PipelineResource::WorldProbeRadiance);
         if (inputs.probeFallbackGi || (inputs.probeGridGi && inputs.updateProbeGrid && !inputs.hardwareProbeGi && !cachedWorldProbes)) {
@@ -171,14 +172,15 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
             add(RenderPassKind::ProbeSpatialFilter, inputs.worldProbeGi ? "Filter world probe SH" : "Filter screen probe SH",
                 PipelineResource::ProbeHistory | filterGeometry, PipelineResource::ProbeAtlas);
         }
-        const bool filterDiffuse = inputs.probeFallbackGi && inputs.screenSpaceDiffuse;
+        const bool filterDiffuse = (inputs.probeFallbackGi || hybrid) && inputs.screenSpaceDiffuse;
         if (inputs.screenSpaceGi) {
             PipelineResource traceReads =
                 PipelineResource::SceneDepth | PipelineResource::GBufferNormal |
                 PipelineResource::GBufferPosition | PipelineResource::ProbeLinearRadiance;
             traceReads |= PipelineResource::MotionVectors | PipelineResource::ScreenSpaceHistory;
             if (inputs.probeFallbackGi) traceReads = traceReads | PipelineResource::ProbeAtlas;
-            add(RenderPassKind::ScreenSpaceGi, "SSGI trace",
+            if (hybrid) traceReads |= PipelineResource::WorldProbeScene | PipelineResource::WorldProbeRadiance;
+            add(RenderPassKind::ScreenSpaceGi, hybrid ? "Hybrid GI trace" : "SSGI trace",
                 traceReads,
                 PipelineResource::ScreenSpaceRawIndirect);
             if (filterDiffuse)

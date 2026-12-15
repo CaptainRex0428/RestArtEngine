@@ -16,7 +16,7 @@ bool drawGiMethod(renderer::MainRenderBackend backend, renderer::GlobalIlluminat
     static constexpr std::array options{
         Option{Disabled, "Disabled"}, Option{PathTracing, "Path tracing"},
         Option{ScreenSpace, "Screen space (SSGI)"}, Option{ProbeGrid, "Probe grid (DDGI)"},
-        Option{SoftwareWorld, "Software world GI (voxel probes)"}
+        Option{SoftwareWorld, "Software world GI (voxel probes)"}, Option{Hybrid, "Hybrid GI (screen + world)"}
     };
     const char* preview = giMethodLabel(method);
     for (const auto& option : options)
@@ -190,7 +190,7 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         ImGui::EndDisabled();
         const bool realtimePathGi = gi.method == renderer::GlobalIlluminationMethod::PathTracing &&
             gi.mode == renderer::GlobalIlluminationMode::Realtime;
-        const bool rasterGi = gi.method == renderer::GlobalIlluminationMethod::ScreenSpace ||
+        const bool rasterGi = renderer::isScreenTraceGi(gi.method) ||
             renderer::isProbeGi(gi.method);
         const auto controls = projectRenderingControls(projectRenderingDraft_);
         bool reflections = hardware && settings.hardwareRayTracingReflections;
@@ -222,12 +222,12 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             applyEdit(ProjectRenderingEdit::GiMethod);
         if (!hardwareEditable)
             ImGui::TextWrapped("Path tracing requires D3D12 or D3D11 + D3D12 ray tracing. Raster GI is available in Deferred.");
-        const bool ssgiRequested = gi.method == renderer::GlobalIlluminationMethod::ScreenSpace;
+        const bool ssgiRequested = renderer::isScreenTraceGi(gi.method);
         const bool ddgiRequested = renderer::isProbeGi(gi.method);
         const bool pathRequested = gi.method == renderer::GlobalIlluminationMethod::PathTracing;
         const auto giStatus = renderer.globalIlluminationStatus();
         const bool pathEffective = giStatus.effective == renderer::GlobalIlluminationMethod::PathTracing;
-        const bool rasterGiEffective = giStatus.effective == renderer::GlobalIlluminationMethod::ScreenSpace ||
+        const bool rasterGiEffective = renderer::isScreenTraceGi(giStatus.effective) ||
             renderer::isProbeGi(giStatus.effective);
         if (gi.method != renderer::GlobalIlluminationMethod::Disabled) {
             const bool active = giStatus.effective != renderer::GlobalIlluminationMethod::Disabled;
@@ -274,8 +274,11 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         if (gi.method == renderer::GlobalIlluminationMethod::Disabled)
             ImGui::TextWrapped("GI is disabled. Hardware preview has no diffuse color bleeding.");
         if (ssgiRequested) {
-            ImGui::TextWrapped("SSGI gathers bounced light from visible surfaces in Deferred.");
-            qualityControl("SSGI quality", gi.screenSpaceQuality);
+            const bool hybrid = gi.method == renderer::GlobalIlluminationMethod::Hybrid;
+            ImGui::TextWrapped("%s", hybrid
+                ? "Near hits use the visible surface. Off-screen rays continue through a world-space lighting cache. Shares the SSGI trace budget."
+                : "SSGI gathers bounced light from visible surfaces in Deferred.");
+            qualityControl(hybrid ? "Hybrid quality" : "SSGI quality", gi.screenSpaceQuality);
             const auto budget = renderer::resolveGiQuality(gi);
             if (gi.screenSpaceQuality == renderer::GlobalIlluminationQuality::Custom) {
                 countSlider("SSGI diffuse rays", gi.screenSpaceRayCount, renderer::kGiMaxScreenSpaceRays);

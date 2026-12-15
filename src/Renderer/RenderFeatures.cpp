@@ -22,6 +22,7 @@ const char* toString(RenderFeature feature) noexcept {
     case RenderFeature::HardwareShadows: return "Hardware shadows";
     case RenderFeature::PathTracingGI: return "Path-traced GI";
     case RenderFeature::ScreenSpaceGI: return "Screen-space GI";
+    case RenderFeature::HybridGI: return "Hybrid screen and world GI";
     case RenderFeature::ProbeGridGI: return "Probe-grid GI";
     case RenderFeature::RealtimeGI: return "Realtime GI";
     case RenderFeature::DepthOfField: return "Depth of field";
@@ -129,7 +130,7 @@ RenderFeatureMatrix evaluateRenderFeatures(const FeatureRequests& requests,
     // Hardware ray tracing, checked layer by layer. The first failing layer is
     // reported; later requests inherit the same reason.
     const bool probeGi = isProbeGi(requests.globalIllumination);
-    const bool screenGi = requests.globalIllumination == GlobalIlluminationMethod::ScreenSpace;
+    const bool screenGi = isScreenTraceGi(requests.globalIllumination);
     FeatureState hardwareState = FeatureState::Off;
     std::string hardwareReason = "Hardware ray tracing was not requested.";
     if (requests.hardwareRayTracing) {
@@ -216,14 +217,15 @@ RenderFeatureMatrix evaluateRenderFeatures(const FeatureRequests& requests,
         }
     }
 
-    if (requests.globalIllumination == GlobalIlluminationMethod::ScreenSpace) {
+    if (screenGi) {
+        const auto feature = requests.globalIllumination == GlobalIlluminationMethod::Hybrid ?
+            RenderFeature::HybridGI : RenderFeature::ScreenSpaceGI;
         if (requests.path != RenderPath::Deferred) {
-            set(RenderFeature::ScreenSpaceGI, FeatureState::BlockedByDependency,
-                "SSGI needs the Deferred G-buffer; Forward reports the request as unavailable.");
+            set(feature, FeatureState::BlockedByDependency, "Screen tracing requires the Deferred G-buffer.");
         } else if (!capabilities.rasterGiBlockReason.empty()) {
-            set(RenderFeature::ScreenSpaceGI, FeatureState::BlockedByDependency, capabilities.rasterGiBlockReason);
+            set(feature, FeatureState::BlockedByDependency, capabilities.rasterGiBlockReason);
         } else {
-            set(RenderFeature::ScreenSpaceGI, FeatureState::Active);
+            set(feature, FeatureState::Active);
         }
     }
 

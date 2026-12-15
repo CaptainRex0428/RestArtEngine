@@ -14,6 +14,7 @@ enum class ProjectRenderingEdit { Backend, HardwareRayTracing, GiMethod, GiMode 
     case ScreenSpace: return "SSGI";
     case ProbeGrid: return "DDGI";
     case SoftwareWorld: return "Software world GI";
+    case Hybrid: return "Hybrid GI";
     }
     return "Off";
 }
@@ -31,6 +32,8 @@ enum class ProjectRenderingEdit { Backend, HardwareRayTracing, GiMethod, GiMode 
 
 [[nodiscard]] inline const char* giExecutionLabel(const renderer::GlobalIlluminationStatus& status) noexcept {
     using enum renderer::GlobalIlluminationMethod;
+    if (status.effective == Hybrid)
+        return status.usesHybridDiffuse ? "Hybrid GI (screen + world)" : "Hybrid GI (reflections only)";
     if (status.effective == SoftwareWorld)
         return status.usesWorldSpaceProbes ? "Software world GI (voxel probes)" : "Software world GI (reflections only)";
     if (status.effective == ProbeGrid) {
@@ -53,7 +56,7 @@ enum class ProjectRenderingEdit { Backend, HardwareRayTracing, GiMethod, GiMode 
 }
 
 [[nodiscard]] inline bool hasActiveRasterGiQuality(const renderer::GlobalIlluminationStatus& status) noexcept {
-    return status.effective == renderer::GlobalIlluminationMethod::ScreenSpace ||
+    return renderer::isScreenTraceGi(status.effective) ||
         status.usesHardwareProbeTrace || status.usesScreenSpaceProbes || status.usesWorldSpaceProbes;
 }
 

@@ -3729,7 +3729,7 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
             const auto giStatus = renderer.globalIlluminationStatus();
             const auto& gi = settings.globalIllumination;
             const bool giRequested = gi.method != renderer::GlobalIlluminationMethod::Disabled;
-            const bool ssgiRequested = gi.method == renderer::GlobalIlluminationMethod::ScreenSpace;
+            const bool ssgiRequested = renderer::isScreenTraceGi(gi.method);
             const bool ddgiRequested = renderer::isProbeGi(gi.method);
             const bool realtimeRaster = ssgiRequested || ddgiRequested;
             const bool pathRequested = gi.method == renderer::GlobalIlluminationMethod::PathTracing;
@@ -3743,6 +3743,7 @@ void SceneEditor::draw(renderer::SceneSettings& settings, renderer::SceneRendere
                 if (pathRequested && !hardwareActive) giLabel = "GI: Inactive";
                 else if (settings.debugView != 0 && !indirectView && !probeView) giLabel = "GI: Paused";
                 else if (!giEffective) giLabel = "GI: Inactive";
+                else if (gi.method == renderer::GlobalIlluminationMethod::Hybrid) giLabel = "GI: Hybrid";
                 else if (ssgiRequested) giLabel = giStatus.usesHardwareReflections ? "GI: SSGI + DXR" : "GI: SSGI";
                 else if (ddgiRequested) giLabel = gi.method == renderer::GlobalIlluminationMethod::SoftwareWorld ? "GI: World" : "GI: DDGI";
                 else if (giStatus.effectiveMode == renderer::GlobalIlluminationMode::Realtime) giLabel = "GI: Realtime";

@@ -1115,6 +1115,19 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
             reloaded.rendering.globalIllumination == uiSettings.globalIllumination,
             "Saving the world-GI project settings did not preserve the active method, quality and history.");
         pass("Software world GI selected from Project Settings, rendered immediately and survived save/reload");
+        selectOption("GI method", "Hybrid GI (screen + world)", 5);
+        selectOption("Hybrid quality", "Medium", 2);
+        requireActive(GiMethod::Hybrid, GiQuality::Medium);
+        require(renderer.globalIlluminationStatus().usesHybridDiffuse &&
+            !renderer.globalIlluminationStatus().usesWorldSpaceProbes &&
+            uiText.find("Hybrid GI (screen + world)") != std::string::npos,
+            "Hybrid GI did not run its near-field and surface-cache trace.");
+        uiFrame("project-settings-hybrid.bmp");
+        click(itemRect(findWindow("Project Settings"), "Save project settings").GetCenter());
+        require(project::loadProject(project.manifest, reloaded, error) &&
+            reloaded.rendering.globalIllumination == uiSettings.globalIllumination && !editor.projectSettingsDirty(),
+            "Hybrid GI method or trace budget did not survive reload.");
+        pass("Hybrid GI can be selected, previewed and saved without DXR");
         editor.closeProjectSettings();
         uiFrame();
         require(!editor.projectSettingsOpen(), "Project settings failed to close.");
