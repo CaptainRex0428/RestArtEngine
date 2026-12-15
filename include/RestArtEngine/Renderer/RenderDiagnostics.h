@@ -16,6 +16,8 @@ struct HardwareTransportTiming {
     std::uint64_t frameId = 0;
     double gpuMs = 0;
     bool probeUpdate = false, reflectionOnly = false;
+    bool pathTracing = false, realtime = false;
+    double traceMs = 0, resolveMs = 0;
 };
 
 struct RenderPassTiming {

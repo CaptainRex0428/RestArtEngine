@@ -1883,6 +1883,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.giStatus.softwareReflectionGeometry = SoftwareReflectionGeometry::None;
         state.giStatus.usesWorldSpaceProbes = false;
         state.giStatus.usesHybridDiffuse = state.giStatus.updatedSurfaceLighting = false;
+        state.giStatus.reusedTemporalHistory = state.giStatus.usedObjectMotion = false;
         state.beginGeometryFrame(world, assets);
     }
     if (!state.rhiDevice || !state.swapchainImage) {
@@ -1908,9 +1909,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.giStatus.effective = GlobalIlluminationMethod::Disabled;
         state.giStatus.requestedMode = settings.globalIllumination.mode;
         state.giStatus.effectiveMode = GlobalIlluminationMode::Progressive;
-        state.giStatus.requestedDenoiser = settings.globalIllumination.denoiser;
+        state.giStatus.requestedDenoiser = requested.globalIllumination.denoiser;
         state.giStatus.effectiveDenoiser = GlobalIlluminationDenoiser::Off;
-        state.giStatus.requestedMotionVectors = settings.globalIllumination.motionVectors;
+        state.giStatus.requestedMotionVectors = requested.globalIllumination.motionVectors;
         state.giStatus.effectiveMotionVectors = GlobalIlluminationMotionVectors::CameraOnly;
         state.giStatus.accumulatedSamples = 0;
         state.giStatus.targetSamples = settings.globalIllumination.targetSamples;
@@ -2751,7 +2752,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             state.beginDiagnosticPass(hardwareProbeGi || hardwareReflection ? "DXR handoff / raster queue" :
                 (realtimeGiRequested ? "DXR realtime GI transport / resolve" : "DXR hardware scene"));
             d3d12::Frame frame;
-            frame.timingFrameId = (state.collectingDiagnostics && (hardwareProbeGi || hardwareReflection))
+            frame.timingFrameId = (state.collectingDiagnostics && (hardwareProbeGi || hardwareReflection ||
+                settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing))
                 ? state.diagnosticFrame.frameId : 0;
             frame.lighting = lighting;
             SceneConstants hardwareScene = data;
@@ -2899,7 +2901,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 }
                 state.hardwareActive = true;
                 state.hardwareStatus = state.hardwareRayTracing->status();
-                if (!rasterGiMethod) state.giStatus = state.hardwareRayTracing->globalIlluminationStatus();
+                if (!rasterGiMethod) {
+                    state.giStatus = state.hardwareRayTracing->globalIlluminationStatus();
+                    state.giStatus.requestedDenoiser = requested.globalIllumination.denoiser;
+                    state.giStatus.requestedMotionVectors = requested.globalIllumination.motionVectors;
+                }
                 state.giStatus.usesHardwareReflections = hardwareReflectionReady;
                 state.giStatus.usesHardwareProbeTrace = hardwareProbeGi && state.probeAtlasValid;
                 if (hardwareProbeGi && !state.giStatus.usesHardwareProbeTrace) {

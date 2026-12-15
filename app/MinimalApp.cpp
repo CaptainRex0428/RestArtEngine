@@ -772,7 +772,7 @@ int wmain(int argc, wchar_t** argv) {
     bool native12SelfTest = false, inspectorSelfTest = false, inspectorUiSelfTest = false, aaSelfTest = false, aaUiSelfTest = false;
     bool hardwareRtSelfTest = false, projectSettingsSelfTest = false;
     bool quadView = false;
-    bool giSelfTest = false, rasterGiSelfTest = false, pathTracingOverride = false;
+    bool giSelfTest = false, rasterGiSelfTest = false, realtimeGiSelfTest = false, pathTracingOverride = false;
     bool softwareGiSelfTest = false, worldGiSelfTest = false;
     unsigned giCaptureWidth = 1281, giCaptureHeight = 721;
     bool materialGraphSelfTest = false;
@@ -806,6 +806,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == "--hardware-rt-self-test") hardwareRtSelfTest = true;
             else if (arg == "--project-settings-self-test") hardwareRtSelfTest = projectSettingsSelfTest = true;
             else if (arg == "--gi-self-test") giSelfTest = true;
+            else if (arg == "--realtime-gi-self-test") giSelfTest = realtimeGiSelfTest = true;
             else if (arg == "--raster-gi-self-test") giSelfTest = rasterGiSelfTest = true;
             else if (arg == "--world-gi-self-test") giSelfTest = rasterGiSelfTest = worldGiSelfTest = true;
             else if (arg == "--software-gi-self-test") giSelfTest = rasterGiSelfTest = softwareGiSelfTest = true;
@@ -1141,7 +1142,7 @@ int wmain(int argc, wchar_t** argv) {
         ui.setWindowChrome(&windowState.chrome);
         reportMainBackend(renderer);
         if (renderer.mainBackendSelection().effective == MainRenderBackend::D3D12 &&
-            (editorSelfTest || gcSelfTest || (hardwareRtSelfTest && !projectSettingsSelfTest) || (giSelfTest && !rasterGiSelfTest) || renderScaleTest ||
+            (editorSelfTest || gcSelfTest || (hardwareRtSelfTest && !projectSettingsSelfTest) || renderScaleTest ||
              materialRenderStateTest || lightingSelfTest || meshAttributesSelfTest))
             throw std::runtime_error("This validation suite requires D3D11 native readback. Use --native-d3d12-self-test for native D3D12.");
         if (!interactive && !editor.initialize(project, renderer, error, loadProgress.range(.62f, .94f)))
@@ -1236,7 +1237,9 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (giSelfTest) {
-            if (worldGiSelfTest)
+            if (realtimeGiSelfTest)
+                runRealtimeGiSmoke(renderer, settings, editor.world(), editor.assets(), captureDir);
+            else if (worldGiSelfTest)
                 runWorldGiSmoke(renderer, settings, editor.world(), editor.assets(), captureDir);
             else if (softwareGiSelfTest)
                 runSoftwareGiSmoke(renderer, settings, editor.world(), editor.assets(), captureDir,

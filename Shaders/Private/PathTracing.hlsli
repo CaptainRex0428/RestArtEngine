@@ -335,8 +335,7 @@ float3 PathDirectLight(float3 position, float3 normal, float3 geometricNormal,
 }
 
 float3 PathDirectLightReservoir(float3 position, float3 normal, float3 geometricNormal,
-    float3 view, Surface material, uint candidates, inout uint randomState,
-    uint2 pixel, float3 previousPosition, bool useHistory)
+    float3 view, Surface material, uint candidates, inout uint randomState)
 {
     uint lightCount = min((uint)lightInfo.x, 32u);
     if (lightCount == 0) return 0.0;
@@ -376,49 +375,9 @@ float3 PathDirectLightReservoir(float3 position, float3 normal, float3 geometric
         }
     }
     if (selectedWeight <= 0.0) return 0.0;
-    float3 estimate = selected * (totalWeight / (selectedWeight * max(float(candidates), 1.0)));
-    if (useHistory)
-    {
-        bool directHistory = (((uint)traceOptions.w / 100000u) % 10u) > 0u;
-        if (directHistory)
-        {
-            float4 clip = mul(float4(previousPosition, 1.0), denoisePreviousViewProjection);
-            if (clip.w > 0.0001)
-            {
-                float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, -clip.y / clip.w * 0.5 + 0.5);
-                if (all(uv > 0.0) && all(uv < 1.0))
-                {
-                    float4 previousReservoir = restirPreviousDirect.Load(
-                        int3(int2(uv * float2(outputInfo.xy)), 0));
-                    if (previousReservoir.w > 0.0)
-                        estimate = lerp(previousReservoir.rgb, estimate, 0.2);
-                }
-            }
-        }
-        bool spatialReuse = (((uint)traceOptions.w / 1000000u) % 10u) > 0u;
-        if (spatialReuse)
-        {
-            float3 spatialSum = 0.0;
-            float spatialCount = 0.0;
-            int2 coordinate = int2(pixel);
-            [unroll] for (int y = -1; y <= 1; ++y)
-            [unroll] for (int x = -1; x <= 1; ++x)
-            {
-                if (x == 0 && y == 0) continue;
-                int2 neighbour = coordinate + int2(x, y);
-                if (any(neighbour < 0) || any(neighbour >= int2(outputInfo.xy))) continue;
-                float4 reservoir = restirPreviousDirect.Load(int3(neighbour, 0));
-                if (reservoir.w > 0.0)
-                {
-                    spatialSum += reservoir.rgb;
-                    spatialCount += 1.0;
-                }
-            }
-            if (spatialCount > 0.0) estimate = lerp(estimate, spatialSum / spatialCount, 0.2);
-        }
-        restirDirectReservoir[pixel] = float4(estimate, 1.0);
-    }
-    return estimate;
+    // Primary direct lighting is rasterized. Secondary vertices are not a
+    // stable screen surface, so their light selection stays path-local.
+    return selected * (totalWeight / (selectedWeight * max(float(candidates), 1.0)));
 }
 
 void PathPrimaryRay(uint2 pixel, float2 jitter, out float3 origin,
@@ -440,7 +399,10 @@ float3 TrianglePreviousPosition(RayTriangle tri, float3 position)
     float v = (d11 * d20 - d01 * d21) / denominator;
     float w = (d00 * d21 - d01 * d20) / denominator;
     float u = 1.0 - v - w;
-    return tri.previousPosition0 * u + tri.previousPosition1 * v + tri.previousPosition2 * w;
+    // Interpolate displacement, so stationary geometry remains exactly still
+    // even when another Actor triggered a gather in the same frame.
+    return position + (tri.previousPosition0 - tri.position0) * u
+        + (tri.previousPosition1 - tri.position1) * v + (tri.previousPosition2 - tri.position2) * w;
 }
 
 float3 PathRadiance(uint2 pixel, uint sampleIndex, out float4 primaryGeometry, out float4 primaryMaterial,
@@ -524,22 +486,20 @@ float3 PathRadiance(uint2 pixel, uint sampleIndex, out float4 primaryGeometry, o
         if (depth == 0)
         {
             primaryGeometry = float4(normal, distance);
-            primaryMaterial = float4(material.albedo, material.roughness);
-            primaryPreviousPosition = TrianglePreviousPosition(tri, position);
+            // Preserve roughness in [0,1] and separate metals from diffuse
+            // surfaces with similar albedo in both spatial and temporal guides.
+            primaryMaterial = float4(material.albedo, material.roughness + 2.0 * round(4.0 * material.metallic));
+            primaryPreviousPosition = (giOptions.y & 4u) != 0 ? TrianglePreviousPosition(tri, position) : position;
         }
         // Realtime exports only indirect radiance; the raster lighting pass
         // owns the primary direct light, shadows and background.
         if (depth != 0 || !realtime)
         {
-            uint restirPacked = (uint)traceOptions.w;
-        uint restirCandidates = restirPacked % 100u;
-        bool restirDirect = restirCandidates > 0u && ((restirPacked / 100u) % 10u) > 0u;
-        bool primaryHistory = depth == 0u;
-        radiance += throughput * (restirDirect
-            ? PathDirectLightReservoir(position, normal, geometricNormal, -direction, material,
-                restirCandidates, randomState, pixel,
-                primaryHistory ? TrianglePreviousPosition(tri, position) : position, primaryHistory)
-            : PathDirectLight(position, normal, geometricNormal, -direction, material));
+            uint directCandidates = (uint)traceOptions.w & 31u;
+            radiance += throughput * (directCandidates > 0u
+                ? PathDirectLightReservoir(position, normal, geometricNormal, -direction, material,
+                    directCandidates, randomState)
+                : PathDirectLight(position, normal, geometricNormal, -direction, material));
             radiance += throughput * PathAreaDirect(position, normal, geometricNormal, -direction, material, randomState);
         }
         float3 incoming, weight;

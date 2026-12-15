@@ -352,15 +352,35 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             }
         }
         const bool realtimeRequested = gi.mode == renderer::GlobalIlluminationMode::Realtime;
-        if (pathRequested) {
+        if (pathRequested && realtimeRequested) {
             ImGui::BeginDisabled(!hardwareEditable);
+            qualityControl("Realtime quality", gi.realtimeQuality);
+            ImGui::EndDisabled();
+        }
+        const bool preset = pathRequested && realtimeRequested &&
+            gi.realtimeQuality != renderer::GlobalIlluminationQuality::Custom;
+        if (preset) {
+            const auto budget = renderer::resolveGiQuality(gi);
+            ImGui::TextWrapped("%u samples per frame, %u history samples, %u bounces, %u spatial iterations.",
+                budget.samplesPerFrame, budget.targetSamples, budget.maxBounces, budget.denoiseIterations);
+            ImGui::TextWrapped("Uniform sampling with temporal and spatial denoising. Choose Custom to edit the saved budget and sampling options.");
+        }
+        if (pathRequested && !preset) {
+            ImGui::BeginDisabled(!hardwareEditable);
+            const bool reservoirPaths = realtimeRequested &&
+                gi.sampling == renderer::GlobalIlluminationSampling::Restir && gi.restirIndirect;
+            ImGui::BeginDisabled(reservoirPaths);
             countSlider("Samples per frame", gi.samplesPerFrame, renderer::kGiMaxSamplesPerFrame);
+            ImGui::EndDisabled();
+            if (reservoirPaths)
+                ImGui::TextWrapped("Tracing %u paths per frame from reservoir candidates.",
+                    std::min(gi.restirCandidates, gi.targetSamples));
             countSlider(realtimeRequested ? "History samples" : "Target samples", gi.targetSamples,
                 renderer::kGiMaxTargetSamples);
             countSlider("Max bounces", gi.maxBounces, renderer::kGiMaxBounces);
             ImGui::EndDisabled();
         }
-        if (pathRequested && realtimeRequested) {
+        if (pathRequested && realtimeRequested && !preset) {
             ImGui::BeginDisabled(!hardwareEditable);
             int sampling = static_cast<int>(gi.sampling);
             if (ImGui::Combo("Sampling", &sampling, "Uniform (all lights)\0ReSTIR reservoirs\0")) {
@@ -371,7 +391,7 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 countSlider("Reservoir candidates", gi.restirCandidates, renderer::kGiMaxRestirCandidates);
                 changed |= ImGui::Checkbox("ReSTIR direct", &gi.restirDirect);
                 changed |= ImGui::Checkbox("ReSTIR indirect", &gi.restirIndirect);
-                ImGui::BeginDisabled(!gi.restirDirect && !gi.restirIndirect);
+                ImGui::BeginDisabled(!gi.restirIndirect || gi.targetSamples <= gi.restirCandidates);
                 changed |= ImGui::Checkbox("ReSTIR spatial reuse", &gi.restirSpatialReuse);
                 ImGui::EndDisabled();
             }
@@ -381,7 +401,10 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 changed = true;
             }
             int motionVectors = static_cast<int>(gi.motionVectors);
-            ImGui::BeginDisabled(gi.denoiser != renderer::GlobalIlluminationDenoiser::TemporalSpatial);
+            const bool reservoirPaths = gi.sampling == renderer::GlobalIlluminationSampling::Restir && gi.restirIndirect;
+            const bool noHistory = gi.targetSamples <= (reservoirPaths ? gi.restirCandidates : gi.samplesPerFrame);
+            ImGui::BeginDisabled(noHistory ||
+                (!reservoirPaths && gi.denoiser != renderer::GlobalIlluminationDenoiser::TemporalSpatial));
             if (ImGui::Combo("Motion vectors", &motionVectors, "Camera only\0Per object\0Automatic\0")) {
                 gi.motionVectors = static_cast<renderer::GlobalIlluminationMotionVectors>(motionVectors);
                 changed = true;
@@ -392,12 +415,15 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             ImGui::EndDisabled();
             ImGui::EndDisabled();
             ImGui::TextWrapped("Realtime GI updates continuously. Its history settings control how quickly the lighting responds to changes.");
+            if (noHistory)
+                ImGui::TextWrapped("History fits only one batch. Increase history samples to reuse previous frames.");
         }
         if (pathRequested && pathEffective) {
             const auto target = std::max(1u, giStatus.targetSamples);
             const auto progress = std::min(giStatus.accumulatedSamples, target);
             if (giStatus.effectiveMode == renderer::GlobalIlluminationMode::Realtime) {
                 ImGui::TextUnformatted("GI effective mode: Realtime (continuous updates)");
+                ImGui::Text("Active quality: %s", giQualityLabel(giStatus.effectiveQuality));
                 ImGui::Text("History: %u / %u samples", progress, target);
             } else {
                 ImGui::TextUnformatted("GI effective mode: Progressive accumulation");
@@ -413,8 +439,11 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 ? "Per object" : giStatus.effectiveMotionVectors == renderer::GlobalIlluminationMotionVectors::CameraOnly
                     ? "Camera only" : "Automatic";
             ImGui::Text("GI denoiser: %s", denoiser);
-            if (giStatus.effectiveDenoiser == renderer::GlobalIlluminationDenoiser::TemporalSpatial)
+            if (giStatus.effectiveDenoiser == renderer::GlobalIlluminationDenoiser::TemporalSpatial) {
                 ImGui::Text("GI motion vectors: %s", motion);
+                ImGui::Text("Reprojection: %s", !giStatus.reusedTemporalHistory ? "New history" :
+                    giStatus.usedObjectMotion ? "Camera + object transforms" : "Camera");
+            }
         }
         if (gi.method != renderer::GlobalIlluminationMethod::Disabled) {
             ImGui::BeginDisabled(!pathEffective && !rasterGiEffective);

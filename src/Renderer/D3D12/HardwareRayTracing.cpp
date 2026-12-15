@@ -215,14 +215,14 @@ static_assert(sizeof(RayGraphInstance) == 80);
 struct HardwareConstants {
     std::array<float, 16> inverseViewProjection;
     std::uint32_t outputInfo[4];
-    float traceOptions[4]; // reflections, realtime history cap, indirect diffuse intensity, reserved
+    float traceOptions[4]; // reflections, realtime history cap, diffuse intensity, sampling flags
     std::uint32_t accumulationInfo[4]; // sample offset, batch, bounces, GI method
-    std::uint32_t giOptions[4]; // mode, contribution bits, pass, continuous sample sequence
+    std::uint32_t giOptions[4]; // mode, contribution + object motion bits, pass, continuous sample sequence
     std::array<float, 16> areaLight;
     std::array<float, 4> thinLens;
 };
 static_assert(sizeof(RayTriangle) == 116 && sizeof(HardwareConstants) == 208);
-// Bound as b6 for the resolve/temporal dispatch. Kept out of HardwareConstants
+// Bound as b8 for the resolve/temporal dispatch. Kept out of HardwareConstants
 // so the trace pass keeps its existing 256-byte constant slot.
 struct DenoiseConstants {
     std::array<float, 16> previousViewProjection;
@@ -244,6 +244,10 @@ struct HistoryKey {
     std::uint64_t positions = 0, triangles = 0, normals = 0, uvVertices = 0, uvTriangles = 0;
     std::uint64_t pipelineRevision = 0, materialRevision = 0, epoch = 0, viewId = 1;
     std::uint32_t width = 0, height = 0, maxBounces = 0, method = 0, mode = 0, contributions = 0;
+    // Progressive accumulation is invariant to batch size and raising the cap.
+    std::uint32_t realtimeBatch = 0, historyBudget = 0, sampling = 0, denoiser = 0, filterIterations = 0;
+    GlobalIlluminationQuality quality = GlobalIlluminationQuality::Custom;
+    bool perObject = false;
     float indirectDiffuseIntensity = 1.0f;
     bool shadows = false;
     bool operator==(const HistoryKey&) const = default;
@@ -777,19 +781,25 @@ struct HardwareRayTracing::Impl {
     // Per-object motion: world position of the primary surface in the previous
     // frame. RGBA32F with w=0 for background.
     ComPtr<ID3D12Resource> primaryPreviousPosition;
-    // Realtime temporal reconstruction: fixed read/write history pairs, copied
-    // read<-write after each resolve so descriptors never need swapping.
-    ComPtr<ID3D12Resource> historyIndirectRead, historyIndirectWrite;
-    ComPtr<ID3D12Resource> historyGeometryRead, historyGeometryWrite;
-    // Previous-frame ReSTIR indirect reservoir estimate (rgb, confidence).
-    ComPtr<ID3D12Resource> restirReservoirRead, restirReservoirWrite;
-    ComPtr<ID3D12Resource> restirDirectRead, restirDirectWrite;
+    // Only active temporal consumers allocate history. Read and write images
+    // change roles after submission, and are rebound after the existing fence.
+    struct HistoryPair {
+        ComPtr<ID3D12Resource> read, write;
+        DXGI_FORMAT format;
+        UINT readSlot, writeSlot;
+        bool active = false;
+    };
+    std::array<HistoryPair, 4> histories{{
+        {{}, {}, DXGI_FORMAT_R16G16B16A16_FLOAT, 10, 5}, // indirect + age
+        {{}, {}, DXGI_FORMAT_R32G32B32A32_FLOAT, 11, 6}, // normal + forward depth
+        {{}, {}, DXGI_FORMAT_R32G32B32A32_FLOAT, 12, 8}, // indirect reservoir
+        {{}, {}, DXGI_FORMAT_R16G16B16A16_FLOAT, 13, 9}, // surface material
+    }};
     std::array<float, 16> previousViewProjection{};
     HistoryKey denoiseKey{};
     HistoryKey restirKey{};
     bool denoiseHistoryValid = false;
     bool restirHistoryValid = false;
-    bool restirDirectHistoryValid = false;
     ComPtr<ID3D11Texture2D> sharedOutput, sharedIndirect;
     ComPtr<ID3D11ShaderResourceView> indirectView;
     bool indirectReady = false;
@@ -925,14 +935,18 @@ struct HardwareRayTracing::Impl {
         std::memcpy(ticks.data(), mapped, range.End);
         const D3D12_RANGE noWrites{0, 0};
         timingReadback->Unmap(0, &noWrites);
-        double milliseconds = 0.0;
+        auto timing = pendingTiming;
         for (UINT index = 0; index < count; index += 2) {
             if (ticks[index + 1] < ticks[index]) return;
-            milliseconds += static_cast<double>(ticks[index + 1] - ticks[index]) * 1000.0 /
+            const double milliseconds = static_cast<double>(ticks[index + 1] - ticks[index]) * 1000.0 /
                 static_cast<double>(timingFrequency);
+            timing.gpuMs += milliseconds;
+            if (timing.pathTracing) {
+                if (index == 0) timing.traceMs = milliseconds;
+                else timing.resolveMs = milliseconds;
+            }
         }
-        lastTiming = pendingTiming;
-        lastTiming.gpuMs = milliseconds;
+        lastTiming = timing;
     }
     bool upload(const void* bytes, std::size_t size, ComPtr<ID3D12Resource>& resource, std::string& error) {
         if (!resource || resource->GetDesc().Width < size) {
@@ -991,82 +1005,89 @@ struct HardwareRayTracing::Impl {
             list->ResourceBarrier(1, &barrier);
         }
     }
-    bool prepareDenoiseHistory(std::uint32_t w, std::uint32_t h, std::string& error) {
-        if (historyIndirectRead && historyIndirectWrite && historyGeometryRead && historyGeometryWrite &&
-            restirReservoirRead && restirReservoirWrite && restirDirectRead && restirDirectWrite &&
-            width == w && height == h) return true;
-        const auto properties = heap(D3D12_HEAP_TYPE_DEFAULT);
-        const auto makeImage = [&](DXGI_FORMAT format, D3D12_RESOURCE_STATES initialState,
-            ComPtr<ID3D12Resource>& resource, const char* operation) {
-            D3D12_RESOURCE_DESC description{};
-            description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            description.Width = w; description.Height = h;
-            description.DepthOrArraySize = description.MipLevels = 1;
-            description.Format = format; description.SampleDesc.Count = 1;
-            description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            return !failed(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &description,
-                initialState, nullptr, IID_PPV_ARGS(&resource)), operation, error);
-        };
-        ComPtr<ID3D12Resource> indirectRead, indirectWrite, geometryRead, geometryWrite;
-        if (!makeImage(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                indirectRead, "Create GI history read image") ||
-            !makeImage(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                indirectWrite, "Create GI history write image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                geometryRead, "Create GI history geometry read image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                geometryWrite, "Create GI history geometry write image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                restirReservoirRead, "Create ReSTIR reservoir read image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                restirReservoirWrite, "Create ReSTIR reservoir write image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                restirDirectRead, "Create ReSTIR direct reservoir read image") ||
-            !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                restirDirectWrite, "Create ReSTIR direct reservoir write image")) return false;
+    bool prepareHistories(bool temporal, bool reservoir, std::string& error) {
         const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
-        descriptor.ptr += stride * 5;
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        device->CreateUnorderedAccessView(indirectWrite.Get(), nullptr, &uav, descriptor);
-        descriptor.ptr += stride;
-        uav.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        device->CreateUnorderedAccessView(geometryWrite.Get(), nullptr, &uav, descriptor);
-        descriptor.ptr += stride;
-        // u7 is the primary previous-position image, written by prepareOutput.
-        descriptor.ptr += stride;
-        uav.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        device->CreateUnorderedAccessView(restirReservoirWrite.Get(), nullptr, &uav, descriptor);
-        descriptor.ptr += stride;
-        device->CreateUnorderedAccessView(restirDirectWrite.Get(), nullptr, &uav, descriptor);
-        descriptor.ptr += stride;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(indirectRead.Get(), &srv, descriptor);
-        descriptor.ptr += stride;
-        srv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        device->CreateShaderResourceView(geometryRead.Get(), &srv, descriptor);
-        descriptor.ptr += stride;
-        device->CreateShaderResourceView(restirReservoirRead.Get(), &srv, descriptor);
-        descriptor.ptr += stride;
-        device->CreateShaderResourceView(restirDirectRead.Get(), &srv, descriptor);
-        historyIndirectRead = std::move(indirectRead); historyIndirectWrite = std::move(indirectWrite);
-        historyGeometryRead = std::move(geometryRead); historyGeometryWrite = std::move(geometryWrite);
-        denoiseHistoryValid = false;
-        restirHistoryValid = false;
-        restirDirectHistoryValid = false;
+        const auto slot = [&](UINT index) {
+            auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
+            descriptor.ptr += index * stride;
+            return descriptor;
+        };
+        const auto properties = heap(D3D12_HEAP_TYPE_DEFAULT);
+        for (auto& pair : histories) {
+            const bool needed = pair.writeSlot == 5 ? temporal :
+                pair.writeSlot == 8 ? reservoir : (temporal || reservoir);
+            if (!needed && !pair.active) continue;
+            pair.active = needed;
+            if (!needed) {
+                pair.read.Reset();
+                pair.write.Reset();
+            } else if (!pair.read || pair.read->GetDesc().Width != width || pair.read->GetDesc().Height != height) {
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                desc.Width = width; desc.Height = height;
+                desc.DepthOrArraySize = desc.MipLevels = 1;
+                desc.Format = pair.format; desc.SampleDesc.Count = 1;
+                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ComPtr<ID3D12Resource> read, write;
+                if (failed(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&read)),
+                        "Create DXR history read image", error) ||
+                    failed(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&write)),
+                        "Create DXR history write image", error)) return false;
+                pair.read = std::move(read);
+                pair.write = std::move(write);
+                denoiseHistoryValid = restirHistoryValid = false;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = pair.format;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(pair.read.Get(), &srv, slot(pair.readSlot));
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = pair.format;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(pair.write.Get(), nullptr, &uav, slot(pair.writeSlot));
+        }
         return true;
+    }
+    void transitionHistories() {
+        std::array<D3D12_RESOURCE_BARRIER, 8> barriers{};
+        UINT count = 0;
+        for (const auto& pair : histories) {
+            if (!pair.active) continue;
+            auto& read = barriers[count++];
+            read.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            read.Transition = {pair.read.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            auto& write = barriers[count++];
+            write = read;
+            write.Transition.pResource = pair.write.Get();
+            std::swap(write.Transition.StateBefore, write.Transition.StateAfter);
+        }
+        if (count) list->ResourceBarrier(count, barriers.data());
+    }
+    // Both native and shared images use the exact same UAV layout. In
+    // particular u7 must not be overwritten by the history descriptors at u5/6.
+    void bindOutputImages(ID3D12Resource* output, ID3D12Resource* accumulation, ID3D12Resource* geometry,
+                          ID3D12Resource* indirect, ID3D12Resource* material, ID3D12Resource* previous) {
+        const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto bind = [&](UINT slot, ID3D12Resource* image) {
+            auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
+            descriptor.ptr += stride * slot;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            view.Format = image->GetDesc().Format;
+            device->CreateUnorderedAccessView(image, nullptr, &view, descriptor);
+        };
+        bind(0, output); bind(1, accumulation); bind(2, geometry);
+        bind(3, indirect); bind(4, material); bind(7, previous);
     }
     bool prepareOutput(std::uint32_t w, std::uint32_t h, UINT64 dx11Done, std::string& error) {
         if (native) {
             if (outputTexture && accumulationTexture && normalGuide && indirectTexture && albedoGuide &&
-                primaryPreviousPosition && historyIndirectRead && historyIndirectWrite &&
-                historyGeometryRead && historyGeometryWrite && restirReservoirRead && restirReservoirWrite && restirDirectRead && restirDirectWrite &&
+                primaryPreviousPosition &&
                 width == w && height == h) return true;
             // Native resources are consumed through the shared raster queue; no
             // cross-device ownership is involved, so only the previous native
@@ -1098,19 +1119,8 @@ struct HardwareRayTracing::Impl {
                     D3D12_RESOURCE_STATE_COMMON, indirectCandidate, "Create native HDR indirect lighting image") ||
                 !makeImage(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, previousCandidate, "Create native primary previous-position image")) return false;
-            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
-            const auto descriptorStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            for (auto* resource : {candidateOutput.Get(), accumulationCandidate.Get(), normalCandidate.Get(),
-                     indirectCandidate.Get(), albedoCandidate.Get()}) {
-                view.Format = resource->GetDesc().Format;
-                device->CreateUnorderedAccessView(resource, nullptr, &view, descriptor);
-                descriptor.ptr += descriptorStride;
-            }
-            descriptor.ptr += descriptorStride * 2; // u5/u6 history write slots
-            view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            device->CreateUnorderedAccessView(previousCandidate.Get(), nullptr, &view, descriptor);
+            bindOutputImages(candidateOutput.Get(), accumulationCandidate.Get(), normalCandidate.Get(),
+                indirectCandidate.Get(), albedoCandidate.Get(), previousCandidate.Get());
             outputTexture = std::move(candidateOutput);
             accumulationTexture = std::move(accumulationCandidate);
             normalGuide = std::move(normalCandidate); albedoGuide = std::move(albedoCandidate);
@@ -1120,12 +1130,10 @@ struct HardwareRayTracing::Impl {
             nativeOutputState = nativeIndirectState = D3D12_RESOURCE_STATE_COMMON;
             indirectReady = false;
             historyValid = false; accumulatedSamples = 0; sampleSequence = 0;
-            if (!prepareDenoiseHistory(w, h, error)) return false;
             return true;
         }
         if (outputTexture && accumulationTexture && normalGuide && indirectTexture && albedoGuide &&
-            primaryPreviousPosition && historyIndirectRead && historyIndirectWrite &&
-            historyGeometryRead && historyGeometryWrite && restirReservoirRead && restirReservoirWrite && restirDirectRead && restirDirectWrite &&
+            primaryPreviousPosition &&
             indirectView && width == w && height == h) return true;
         // Previous DX11 reads must finish before replacing a shared allocation
         // or its descriptor. Normal frame reuse remains GPU ordered.
@@ -1185,20 +1193,8 @@ struct HardwareRayTracing::Impl {
         if (failed(device11->CreateShaderResourceView(indirectCandidate11.Get(), nullptr, &indirectViewCandidate),
                 "Create HDR indirect lighting SRV", error)) return false;
         // Every allocation and import exists before any live descriptor changes.
-        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-        view.Format = description.Format; view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
-        device->CreateUnorderedAccessView(candidate.Get(), nullptr, &view, descriptor);
-        const auto descriptorStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        view.Format = hdrDescription.Format;
-        for (auto* resource : {accumulationCandidate.Get(), normalCandidate.Get(), indirectCandidate.Get(), albedoCandidate.Get()}) {
-            descriptor.ptr += descriptorStride;
-            view.Format = resource->GetDesc().Format;
-            device->CreateUnorderedAccessView(resource, nullptr, &view, descriptor);
-        }
-        descriptor.ptr += descriptorStride * 2; // u5/u6 history write slots
-        view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        device->CreateUnorderedAccessView(previousCandidate.Get(), nullptr, &view, descriptor);
+        bindOutputImages(candidate.Get(), accumulationCandidate.Get(), normalCandidate.Get(),
+            indirectCandidate.Get(), albedoCandidate.Get(), previousCandidate.Get());
         outputTexture = std::move(candidate); sharedOutput = std::move(candidate11); width = w; height = h;
         accumulationTexture = std::move(accumulationCandidate);
         normalGuide = std::move(normalCandidate); albedoGuide = std::move(albedoCandidate);
@@ -1206,7 +1202,6 @@ struct HardwareRayTracing::Impl {
         indirectTexture = std::move(indirectCandidate); sharedIndirect = std::move(indirectCandidate11);
         indirectView = std::move(indirectViewCandidate); indirectReady = false;
         historyValid = false; accumulatedSamples = 0; sampleSequence = 0;
-        if (!prepareDenoiseHistory(w, h, error)) return false;
         return true;
     }
 
@@ -1591,7 +1586,7 @@ bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot
     state.probeHistoryValid = false;
     state.historyValid = false; state.accumulatedSamples = 0; state.sampleSequence = 0;
     state.denoiseHistoryValid = false; state.restirHistoryValid = false;
-    state.restirDirectHistoryValid = false; state.previousViewProjection.fill(0.0f);
+    state.previousViewProjection.fill(0.0f);
     state.indirectReady = false;
     state.giStatus.accumulatedSamples = 0;
     state.giStatus.effective = GlobalIlluminationMethod::Disabled;
@@ -1665,7 +1660,6 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         state.historyValid = false; state.accumulatedSamples = 0; state.sampleSequence = 0;
         state.denoiseHistoryValid = false;
         state.restirHistoryValid = false;
-        state.restirDirectHistoryValid = false;
         state.probeHistoryValid = false;
         // Uploads/acceleration structures may already have changed before a
         // later failure. Rebuild their identities on a safe retry as well.
@@ -1790,15 +1784,42 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         nextHistory.mode = static_cast<std::uint32_t>(frame.globalIllumination.mode);
         nextHistory.contributions = contributions; nextHistory.shadows = transportShadows;
         nextHistory.indirectDiffuseIntensity = indirectDiffuseIntensity;
-        const std::uint32_t requestedBatch = std::min(
-            std::clamp(frame.globalIllumination.samplesPerFrame, 1u, kGiMaxSamplesPerFrame), targetSamples);
+        const auto& gi = frame.globalIllumination;
+        const bool restir = realtimeLit && gi.sampling == GlobalIlluminationSampling::Restir;
+        const bool reservoir = restir && gi.restirIndirect;
+        const auto candidates = std::clamp(gi.restirCandidates, 1u, kGiMaxRestirCandidates);
+        // Direct candidates select lights at secondary vertices. Only the
+        // indirect reservoir changes how many complete paths we actually trace.
+        const std::uint32_t requestedBatch = std::min(targetSamples,
+            reservoir ? candidates : std::clamp(gi.samplesPerFrame, 1u, kGiMaxSamplesPerFrame));
+        const bool canReuse = realtimeLit && targetSamples > requestedBatch;
+        const bool temporalDenoise = canReuse && gi.denoiser == GlobalIlluminationDenoiser::TemporalSpatial;
+        const bool reuseReservoir = canReuse && reservoir;
+        const bool perObject = (temporalDenoise || reuseReservoir) &&
+            gi.motionVectors != GlobalIlluminationMotionVectors::CameraOnly;
+        const std::uint32_t denoiseMode = gi.denoiser == GlobalIlluminationDenoiser::Off ? 0u :
+            temporalDenoise ? 2u : 1u;
+        const auto iterations = std::clamp(gi.denoiseIterations, 1u, kGiMaxDenoiseIterations);
+        if (!state.prepareHistories(temporalDenoise, reuseReservoir, error)) return fail();
+        if (realtimeLit) {
+            nextHistory.realtimeBatch = requestedBatch;
+            nextHistory.historyBudget = targetSamples;
+            nextHistory.quality = gi.realtimeQuality;
+            nextHistory.denoiser = denoiseMode;
+            nextHistory.filterIterations = denoiseMode ? iterations : 0u;
+            nextHistory.perObject = perObject;
+            // Low five bits are the direct candidate count. Bit 5 selects
+            // indirect resampling and bit 6 enables its spatial reuse.
+            nextHistory.sampling = (restir && gi.restirDirect ? candidates : 0u) |
+                (reservoir ? 32u : 0u) | (reuseReservoir && gi.restirSpatialReuse ? 64u : 0u);
+        }
+        const bool sequenceOverflow = realtime && state.sampleSequence >
+            std::numeric_limits<std::uint32_t>::max() - requestedBatch;
         const bool restart = pathLit && (!state.historyValid || !(nextHistory == state.historyKey) ||
-            (!realtime && targetSamples < state.accumulatedSamples) ||
-            (realtime && state.sampleSequence > std::numeric_limits<std::uint32_t>::max() - requestedBatch));
+            (!realtime && targetSamples < state.accumulatedSamples) || sequenceOverflow);
         // Progressive counts all samples. Realtime keeps a bounded history
         // weight but advances a separate sequence so convergence never freezes.
         const std::uint32_t sampleOffset = restart ? 0u : std::min(state.accumulatedSamples, targetSamples);
-        const std::uint32_t sequenceOffset = restart ? 0u : realtime ? state.sampleSequence : sampleOffset;
         const std::uint32_t batch = !pathLit ? 0u : realtime ? requestedBatch :
             std::min(requestedBatch, targetSamples - sampleOffset);
         // Null/empty scenes still bind valid upload buffers; the shader guards
@@ -1811,16 +1832,6 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             !state.upload(uvData.vertices.data(), uvData.vertices.size() * sizeof(meshAttributes::PackedUv), state.uvVertexData, error)) return fail();
         if ((!state.uvTriangleData || uvTriangleHash != state.uvTriangleHash) &&
             !state.upload(uvData.triangles.data(), uvData.triangles.size() * sizeof(meshAttributes::UvTriangle), state.uvTriangleData, error)) return fail();
-        // Realtime reconstruction mode: 0 off, 1 spatial, 2 temporal+spatial.
-        const std::uint32_t denoiseMode = frame.globalIllumination.denoiser == GlobalIlluminationDenoiser::Off ? 0u
-            : frame.globalIllumination.denoiser == GlobalIlluminationDenoiser::Spatial ? 1u : 2u;
-        const bool temporalDenoise = realtimeLit && denoiseMode == 2;
-        const bool restirIndirectCopy = realtimeLit &&
-            frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir &&
-            frame.globalIllumination.restirIndirect;
-        const bool restirDirectCopy = realtimeLit &&
-            frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir &&
-            frame.globalIllumination.restirDirect;
         // Camera pose is deliberately excluded from the temporal-history key so
         // reprojection can reuse history across camera motion; geometry,
         // lighting, materials and projection changes still reset it.
@@ -1836,19 +1847,25 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
                 }))) ++denoiseTopology;
         nextDenoiseKey.positions = 0; nextDenoiseKey.normals = 0;
         nextDenoiseKey.triangles = denoiseTopology;
-        std::fill(nextDenoiseKey.sceneConstants.begin(), nextDenoiseKey.sceneConstants.begin() + 16, 0.0f);
-        std::fill(nextDenoiseKey.sceneConstants.begin() + 16, nextDenoiseKey.sceneConstants.begin() + 20, 0.0f);
-        std::fill(nextDenoiseKey.sceneConstants.begin() + 36, nextDenoiseKey.sceneConstants.begin() + 40, 0.0f);
+        std::fill_n(nextDenoiseKey.sceneConstants.begin(), 19, 0.0f);
+        std::fill_n(nextDenoiseKey.sceneConstants.begin() + 36, 3, 0.0f);
         nextDenoiseKey.inverseViewProjection.fill(0.0f);
         nextDenoiseKey.thinLens.fill(0.0f);
-        nextDenoiseKey.viewId = 0;
-        const bool denoiseRestart = !temporalDenoise || !state.denoiseHistoryValid ||
+        const bool denoiseRestart = !temporalDenoise || !state.denoiseHistoryValid || sequenceOverflow ||
             !(nextDenoiseKey == state.denoiseKey);
+        const bool reservoirValid = reuseReservoir && state.restirHistoryValid && !sequenceOverflow &&
+            nextDenoiseKey == state.restirKey;
+        // Cached triangles still contain the previous transform on the first
+        // stationary frame. Use it only for the submission which gathered it.
+        const bool useObjectMotion = perObject && sceneChanged && state.sceneInputsValid &&
+            positionHash != state.positionHash && (!denoiseRestart || reservoirValid);
+        const auto sequenceOffset = !realtime ? sampleOffset :
+            restart && denoiseRestart && !reservoirValid ? 0u : state.sampleSequence;
         std::array<float, 16> currentViewProjection{};
         std::copy_n(frame.sceneConstants.begin(), 16, currentViewProjection.begin());
         const DenoiseConstants denoise{state.previousViewProjection,
-            {static_cast<float>(denoiseMode), 0.1f, denoiseRestart ? 1.0f : 0.0f,
-                static_cast<float>(std::clamp(frame.globalIllumination.denoiseIterations, 1u, kGiMaxDenoiseIterations))}};
+            {static_cast<float>(denoiseMode), static_cast<float>(requestedBatch) / targetSamples,
+                denoiseRestart ? 1.0f : 0.0f, static_cast<float>(iterations)}};
         // Root CBVs are 256-byte aligned. Each recorded dispatch binds its
         // own immutable constants until the allocator's fence completes.
         constexpr std::size_t denoiseOffset = 768;
@@ -1881,21 +1898,15 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         probeConstants[12] = static_cast<float>(probeOrder);
         probeConstants[15] = static_cast<float>(probeFrame);
         std::memcpy(constants.data() + probeOffset, probeConstants.data(), sizeof(probeConstants));
-        std::uint32_t restirPacked = 0;
-        if (frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir) {
-            restirPacked = std::clamp(frame.globalIllumination.restirCandidates, 1u, kGiMaxRestirCandidates);
-            if (frame.globalIllumination.restirDirect) restirPacked += 100u;
-            if (frame.globalIllumination.restirIndirect) restirPacked += 1000u;
-            if (state.restirHistoryValid) restirPacked += 10000u;
-            if (state.restirDirectHistoryValid) restirPacked += 100000u;
-            if (frame.globalIllumination.restirSpatialReuse) restirPacked += 1000000u;
-        }
+        const auto restirPacked = nextHistory.sampling | (reservoirValid ? 128u : 0u) |
+            (reuseReservoir ? 256u : 0u);
         const HardwareConstants hardware{frame.inverseViewProjection,
             {frame.width, frame.height, triangleCount, imageShadows ? 1u : 0u},
             {frame.reflectionOnly ? 2.0f : (frame.reflections ? 1.0f : 0.0f), static_cast<float>(targetSamples), indirectDiffuseIntensity,
                 static_cast<float>(restirPacked)},
             {sampleOffset, batch, maxBounces, pathRequested ? 1u : 0u},
-            {static_cast<std::uint32_t>(frame.globalIllumination.mode), contributions, 0u, sequenceOffset}, frame.areaLight, frame.thinLens};
+            {static_cast<std::uint32_t>(gi.mode), contributions | (useObjectMotion ? 4u : 0u),
+                0u, sequenceOffset}, frame.areaLight, frame.thinLens};
         std::memcpy(constants.data() + 256, &hardware, sizeof(hardware));
         auto secondDispatch = hardware;
         if (frame.probeUpdate) secondDispatch.outputInfo[3] = transportShadows ? 1u : 0u;
@@ -2031,11 +2042,12 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             bindTable(14, probeDescriptors + 16);
         };
         const bool timeDispatches = frame.timingFrameId != 0 && state.prepareGpuTiming();
-        UINT timingCount = 0;
+        UINT timingCount = 0, dispatchCount = 0;
         const auto dispatch = [&](UINT groupsX, UINT groupsY) {
             if (timeDispatches)
                 state.list->EndQuery(state.timingQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timingCount++);
             state.list->Dispatch(groupsX, groupsY, 1);
+            ++dispatchCount;
             if (timeDispatches)
                 state.list->EndQuery(state.timingQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, timingCount++);
         };
@@ -2051,64 +2063,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             dispatch((frame.width + 7) / 8, (frame.height + 7) / 8);
             uavBarrier(state.list.Get(), nullptr);
         }
-        if (temporalDenoise) {
-            D3D12_RESOURCE_BARRIER historyBarriers[4]{};
-            const auto historyTransition = [](D3D12_RESOURCE_BARRIER& barrier, ID3D12Resource* resource,
-                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition.pResource = resource;
-                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrier.Transition.StateBefore = before;
-                barrier.Transition.StateAfter = after;
-            };
-            historyTransition(historyBarriers[0], state.historyIndirectWrite.Get(),
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            historyTransition(historyBarriers[1], state.historyGeometryWrite.Get(),
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            historyTransition(historyBarriers[2], state.historyIndirectRead.Get(),
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            historyTransition(historyBarriers[3], state.historyGeometryRead.Get(),
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            state.list->ResourceBarrier(4, historyBarriers);
-            state.list->CopyResource(state.historyIndirectRead.Get(), state.historyIndirectWrite.Get());
-            state.list->CopyResource(state.historyGeometryRead.Get(), state.historyGeometryWrite.Get());
-            historyTransition(historyBarriers[0], state.historyIndirectWrite.Get(),
-                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            historyTransition(historyBarriers[1], state.historyGeometryWrite.Get(),
-                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            historyTransition(historyBarriers[2], state.historyIndirectRead.Get(),
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            historyTransition(historyBarriers[3], state.historyGeometryRead.Get(),
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            state.list->ResourceBarrier(4, historyBarriers);
-        }
-        const auto copyReservoir = [&](const ComPtr<ID3D12Resource>& readReservoir,
-            const ComPtr<ID3D12Resource>& writeReservoir) {
-            const auto transition = [](D3D12_RESOURCE_BARRIER& barrier, ID3D12Resource* resource,
-                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition.pResource = resource;
-                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrier.Transition.StateBefore = before;
-                barrier.Transition.StateAfter = after;
-            };
-            D3D12_RESOURCE_BARRIER barriers[2]{};
-            transition(barriers[0], writeReservoir.Get(),
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            transition(barriers[1], readReservoir.Get(),
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            state.list->ResourceBarrier(2, barriers);
-            state.list->CopyResource(readReservoir.Get(), writeReservoir.Get());
-            transition(barriers[0], writeReservoir.Get(),
-                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            transition(barriers[1], readReservoir.Get(),
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            state.list->ResourceBarrier(2, barriers);
-        };
-        if (restirIndirectCopy)
-            copyReservoir(state.restirReservoirRead, state.restirReservoirWrite);
-        if (restirDirectCopy)
-            copyReservoir(state.restirDirectRead, state.restirDirectWrite);
+        state.transitionHistories();
         const auto probeDestination = state.native ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
             : D3D12_RESOURCE_STATE_COMMON;
         if (frame.probeUpdate) {
@@ -2165,6 +2120,8 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         const HRESULT closeResult = state.list->Close(); recording = false;
         if (failed(closeResult, "Close DXR command list", error)) { state.geometryReady = false; return fail(); }
         ID3D12CommandList* lists[] = {state.list.Get()}; state.queue->ExecuteCommandLists(1, lists);
+        for (auto& pair : state.histories)
+            if (pair.active) pair.read.Swap(pair.write);
         state.graphUploadSubmitted = graphVariant;
         if (imageDispatch && state.native) {
             state.nativeOutputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -2205,10 +2162,11 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             ? (denoiseMode == 2 ? GlobalIlluminationDenoiser::TemporalSpatial
                 : denoiseMode == 1 ? GlobalIlluminationDenoiser::Spatial : GlobalIlluminationDenoiser::Off)
             : GlobalIlluminationDenoiser::Off;
-        state.giStatus.effectiveMotionVectors = (realtimeLit && denoiseMode == 2)
-            ? (frame.globalIllumination.motionVectors == GlobalIlluminationMotionVectors::CameraOnly
-                ? GlobalIlluminationMotionVectors::CameraOnly : GlobalIlluminationMotionVectors::PerObject)
-            : GlobalIlluminationMotionVectors::CameraOnly;
+        state.giStatus.effectiveMotionVectors = perObject ? GlobalIlluminationMotionVectors::PerObject :
+            GlobalIlluminationMotionVectors::CameraOnly;
+        state.giStatus.effectiveQuality = nextHistory.quality;
+        state.giStatus.reusedTemporalHistory = !denoiseRestart || reservoirValid;
+        state.giStatus.usedObjectMotion = useObjectMotion;
         state.giStatus.accumulatedSamples = state.accumulatedSamples;
         if (frame.probeUpdate) {
             if (!probeHistoryValid) ++state.giStatus.historyRevision;
@@ -2226,7 +2184,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
                 " with directional visibility.";
         }
         state.indirectReady = realtimeLit || frame.reflectionOnly;
-        state.dispatches += frame.probeUpdate && frame.reflectionOnly ? 2u : 1u;
+        state.dispatches += dispatchCount;
         state.message = "D3D12 DXR 1.1 active: " + std::to_string(state.triangleCount) + " triangles. ";
         if (graphVariant) state.message += std::to_string(materials.programs.size()) + " material graph(s), " +
             std::to_string(materials.textures.size()) + " texture(s). ";
@@ -2245,16 +2203,11 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         state.denoiseKey = nextDenoiseKey;
         state.denoiseHistoryValid = temporalDenoise;
         state.restirKey = nextDenoiseKey;
-        state.restirHistoryValid = realtimeLit &&
-            frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir &&
-            frame.globalIllumination.restirIndirect;
-        state.restirDirectHistoryValid = realtimeLit &&
-            frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir &&
-            frame.globalIllumination.restirDirect;
+        state.restirHistoryValid = reuseReservoir;
         if (realtimeLit)
             state.message += std::string(" Denoiser: ") + (denoiseMode == 2 ? "temporal+spatial" :
                 denoiseMode == 1 ? "spatial" : "off") + ".";
-        if (pathRequested && frame.globalIllumination.sampling == GlobalIlluminationSampling::Restir)
+        if (restir)
             state.message += std::string(" Sampling: ReSTIR (direct ") +
                 (frame.globalIllumination.restirDirect ? "on, " : "off, ") + "indirect " +
                 (frame.globalIllumination.restirIndirect ? "on, " : "off, ") + "candidates " +
@@ -2266,7 +2219,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
                 std::string(frame.globalIllumination.probeShOrder > 1 ? "SH-L2" : "SH-L1") +
                 " RGBA16F).";
         if (timingCount) {
-            state.pendingTiming = {frame.timingFrameId, 0.0, frame.probeUpdate, frame.reflectionOnly};
+            state.pendingTiming = {frame.timingFrameId, 0.0, frame.probeUpdate, frame.reflectionOnly, pathLit, realtimeLit};
             state.pendingTimingQueries = timingCount;
         }
         return true;

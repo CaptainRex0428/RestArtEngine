@@ -90,9 +90,20 @@ Windows 的严格 D3D11、D3D11 + D3D12 混合后端和原生 D3D12 在 Deferred
 
 `--camera-self-test` 在支持 DXR 的后端比较两个间接贡献开关对 Forward 和 Deferred 实际像素的影响，检查偏移视口、历史连续性、关闭 DXR 后的残留及景深输入。报告中的 `realtimeGi` 记录可见间接光像素数与 Lit 的变化像素数。
 
-`History samples` 限制路径样本的累积权重。达到窗口上限后样本序列仍继续前进，历史通过有界权重持续更新，不进入“已收敛并停止”的状态。场景／光照／材质变化会使路径样本历史失效；相机运动通过单独的时域重建历史复用上一帧间接光。
+在 `GI mode → Realtime` 下选择 `Realtime quality`。预设只替换本帧的执行参数，切回 Custom 即恢复手工设置。渐进模式一直使用手工参数。
 
-实时解析默认使用 5×5 空间滤波，按法线、表面平面距离、albedo 和粗糙度抑制跨几何／材质边缘混合。粗糙度小于 0.12 的近镜面接收表面跳过空间模糊，以保留反射清晰度。`Denoise iterations` 以多尺度 5×5 抽样扩展滤波半径（1–4 轮，粗尺度权重衰减），而不是简单重复同一像素核。选择 `Temporal + spatial` 后，另行用上一帧 viewProjection 和主表面的上一帧世界位置做重投影（相机与逐物体运动均支持），以法线／深度／平面距离和当前邻域 clamp 拒绝失效历史，并按当前帧权重与历史混合；历史键只排除相机位姿与 Actor 世界矩阵，拓扑／材质／光照变化仍会重置。移动物体仍可能因遮挡/深度边界产生轻微拖影。
+| 档位 | 每帧路径数 | 历史样本上限 | 最多着色表面数 | 空间滤波尺度数 |
+|---|---:|---:|---:|---:|
+| Low | 1 | 12 | 3 | 1 |
+| Medium | 1 | 24 | 4 | 2 |
+| High | 2 | 48 | 6 | 3 |
+| Custom（默认） | 1–16 | 1–65536 | 1–12 | 1–4 |
+
+三个预设都使用 Uniform、Temporal + spatial 及 Automatic。历史上限按样本数计算。达到上限后，路径序列继续前进，按当前批次与上限的比值更新 HDR 均值。上限只能容纳一批时，时间复用关闭，时空降噪只做空间滤波。单帧成本取决于分辨率、路径长度、材质和光源，预设不保证帧率。
+
+`Shaders/Private/RealtimeGi.hlsli` 用法线、平面距离、底色、粗糙度及金属度分组限制 5×5 多尺度滤波。粗糙度小于 0.12 时跳过空间模糊。时空模式还会抑制粗糙表面上孤立的高能样本，对真实的微小亮斑也可能有影响。
+
+相机或 Actor 移动会重新开始当前像素的原始路径均值。独立的重建历史可重投影至上一帧。`Camera only` 使用当前世界点，`Per object` 和 `Automatic` 对刚移动的三角形使用前一帧的世界点。物体停下后立即恢复当前坐标。透视和正交投影都在前一视图的前向深度下比较距离，逐个验证双线性四个采样点的视口、深度、法线和材质。有效覆盖、像素位移、粗糙度和有效帧龄控制混合权重，移动时用当前同表面邻域约束历史。视图身份、投影、尺寸、光照、材质、拓扑、采样策略或重建预算变化会使旧历史失效。仅改变曝光保留线性历史。
 
 ![Sandbox 实时间接光](images/sandbox.png)
 
@@ -208,15 +219,11 @@ DDGI 的 `SSR distance`、`SSR steps`、`SSR thickness` 默认分别为 2 m、8 
 
 ## 路径追踪的 ReSTIR sampling
 
-`sampling = restir` 是 Path tracing 实时模式的**采样层**，不改变 GI 算法本身：
+在实时路径追踪的 Custom 档可以选择 `sampling = restir`。当前实现按亮度加权选择候选，历史复用混合的是辐亮度估计，存在偏差。默认 Uniform 逐灯计算，渐进参考始终使用 Uniform。
 
-- `ReSTIR direct`：每个 shading point 从场景非矩形灯中采样 `restirCandidates` 个候选，按亮度做加权 reservoir 选择，再乘灯数校正后作为直接光估计；矩形灯继续走独立面积光估计器。
-- `ReSTIR indirect`：trace pass 对每像素的若干路径候选（数量同 `restirCandidates`）做加权 reservoir 选择，结果写入路径累积；上一帧 reservoir 通过 u7 上一帧世界位置 + 上一帧 ViewProjection 重投影到 t14，按 20% 当前帧权重混合，再回读到下一帧（u8）。
-- `ReSTIR direct`：主表面直接光候选 reservoir 同样通过 t15/u9 做 20% 时域重投影；后续反弹只做当前帧空间 reservoir。
-- `ReSTIR spatial reuse` 开启时，direct/indirect 还会平均上一帧 reservoir 的 3×3 邻域（20% 混合），降低单像素 reservoir 噪声。
-- 直接光估计仍乘灯数并做 reservoir 校正，indirect 仍按亮度选样本，因此不是严格无偏 ReSTIR。
-
-Uniform 是默认值，保持旧的逐灯精确直接光；ReSTIR 只影响 Path tracing 的实时模式，SSGI/DDGI 不受影响。实现位于 `PathTracing.hlsli`（直接光 reservoir）与 `HardwareRayTracing.hlsl` 的 trace batch（间接路径 reservoir）。
+- `ReSTIR direct` 在次级表面选择直接光候选，按灯数和候选权重校正。矩形灯保留独立面积光估计，主表面的直接光仍由光栅绘制。此项单独启用时，每帧路径数仍取 `Samples per frame`。
+- `ReSTIR indirect` 每像素实际追踪 `min(restirCandidates, targetSamples)` 条路径。采样序列、累计数量和本批权重采用同一个值。历史有效时，重投影到上一帧的主表面，检查几何和材质后再混合估计。改变视图、光照、采样或手动重启都会使复用失效。
+- `ReSTIR spatial reuse` 在间接历史有效时使用重投影点周边 3×3 的同表面估计。镜面和没有有效中心采样的像素跳过该步骤。
 
 ## 历史与资源
 
@@ -238,6 +245,7 @@ SSGI 的重投影只读取独立的线性间接图和深度，DDGI 复用世界�
   "samplesPerFrame": 1,
   "targetSamples": 256,
   "maxBounces": 4,
+  "realtimeQuality": "custom",
   "denoiser": "temporalSpatial",
   "motionVectors": "cameraOnly",
   "denoiseIterations": 2,
@@ -264,7 +272,7 @@ SSGI 的重投影只读取独立的线性间接图和深度，DDGI 复用世界�
 }
 ```
 
-缺失 GI 对象或 `method` 使用 `disabled`。方法可选 `disabled`、`pathTracing`、`screenSpace`、`probeGrid`、`softwareWorld`、`hybrid`。`screenSpaceQuality` 与 `probeQuality` 分别接受 `custom`、`low`、`medium`、`high`。光栅方法的缺省预算见上表。缺失 `probeSpacing`、`probeHysteresis`、`probeAutoFit` 时使用 1.0、0.95、true。路径追踪的模式、降噪、运动矢量及采样策略分别默认 `progressive`、`spatial`、`automatic`、`uniform`。两个贡献默认开启，间接漫反射强度默认 1。项目加载和保存验证所选值及数值范围，保留已有未知字段。
+缺失 GI 对象或 `method` 使用 `disabled`。方法可选 `disabled`、`pathTracing`、`screenSpace`、`probeGrid`、`softwareWorld`、`hybrid`。`screenSpaceQuality`、`probeQuality` 和 `realtimeQuality` 分别接受 `custom`、`low`、`medium`、`high`。光栅方法的缺省预算见上表。缺失 `probeSpacing`、`probeHysteresis`、`probeAutoFit` 时使用 1.0、0.95、true。路径追踪的模式、降噪、运动矢量及采样策略分别默认 `progressive`、`spatial`、`automatic`、`uniform`。两个贡献默认开启，间接漫反射强度默认 1。项目加载和保存验证所选值及数值范围，保留已有未知字段。
 
 在引擎根目录运行光栅 GI 自测，每种后端使用独立的输出目录。以下示例使用 CMake Release 构建，依次覆盖严格 D3D11 的屏幕空间路径、混合和原生 D3D12 的可用硬件路径。
 
@@ -276,6 +284,13 @@ $cornell = '.\Projects\PathTracing_CornellBox\PathTracing_CornellBox.raproject'
 & $engine --raster-gi-self-test --project $cornell --backend d3d12 --hardware-rt --capture-dir artifacts/gi-d3d12
 ./scripts/Test-DdgiImageQuality.ps1 -CaptureDirectory artifacts/gi-d3d12
 ./scripts/Test-SsgiCeilingImageQuality.ps1 -CaptureDirectory artifacts/gi-d3d12 -RequireDxr
+```
+
+实时路径追踪专项使用同一 Cornell 机位，保存渐进 Lit 与实时未滤波的 256 样本参考图。对照同预算未滤波结果，`realtime-gi.json` 记录间接光的地板均值、参考误差、相邻帧波动、移动物体露出的墙面、换灯／换视图／调整尺寸及重建历史检查。Profiler 和报告中的 Trace、Resolve 为各自 Dispatch 的 GPU 时间，不含加速结构、同步、光栅与 UI。Lit 中直接光和阴影的算法不同，画质比较以同路径的 GI indirect 为准。
+
+```powershell
+RestArtEngine.exe --project Projects/PathTracing_CornellBox --backend d3d12 --no-backend-fallback --path-tracing --realtime-gi-self-test --capture-dir artifacts/realtime-native
+RestArtEngine.exe --project Projects/PathTracing_CornellBox --backend d3d11Dxr --no-backend-fallback --path-tracing --realtime-gi-self-test --capture-dir artifacts/realtime-hybrid
 ```
 
 世界空间探针自测先用 G-buffer 核实供光墙在相机外，再对比供光墙红／蓝换色、移动矩形灯、加入薄隔墙时的中性地板颜色。输出包括同曝光截图和 `world-gi.json` 中的接收面通道均值。第一条命令在严格 D3D11 上验证纯软件路径。第二条命令在支持 DXR 的原生 D3D12 机器上先测软件路径，再生成渐进路径追踪参照。

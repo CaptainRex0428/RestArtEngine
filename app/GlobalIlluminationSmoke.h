@@ -14,6 +14,10 @@ namespace rae::renderer { struct SceneSettings; }
 namespace rae::scene { class World; }
 namespace rae::assets { class AssetLibrary; }
 
+void runRealtimeGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::SceneSettings settings,
+    const rae::scene::World& world, const rae::assets::AssetLibrary& assets,
+    const std::filesystem::path& output);
+
 void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::SceneSettings settings,
     const rae::scene::World& world, const rae::assets::AssetLibrary& assets,
     const std::filesystem::path& output);

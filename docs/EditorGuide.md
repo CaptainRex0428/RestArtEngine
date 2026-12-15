@@ -326,7 +326,7 @@ F2 切换 Forward / Deferred；F3 打开项目配置；F1 隐藏 / 显示面板�
 
 同页 `Anti-aliasing` 提供 Off、FXAA、TAA，旧工程默认 FXAA。FXAA 在当前图像上平滑边缘，TAA 结合投影抖动与历史帧改善细小轮廓的稳定性。TAA 的 `Current frame weight` 越低越偏向稳定，越高越快响应运动和光照变化；拖动后实时生效。界面显示请求方案、实际方案、TAA 历史帧数及降级原因，保存与其他工程渲染配置一致。配置格式见 [工程管理](ProjectManagement.md#抗锯齿配置)。
 
-同页 `GI method` 提供 Disabled、Path tracing、Screen space (SSGI)、Probe grid (DDGI)、Software world GI 和 Hybrid GI。Path tracing 可选渐进累积或实时模式，实时模式的降噪迭代只在启用降噪时可调，运动矢量选项用于时空降噪。四种光栅 GI 使用 Deferred，可在 Low、Medium、High、Custom 间实时切换。切换预设保留自定义参数，保存项目设置可带到下次启动。
+同页 `GI method` 提供 Disabled、Path tracing、Screen space (SSGI)、Probe grid (DDGI)、Software world GI 和 Hybrid GI。Path tracing 可选渐进累积或实时模式。后者的 `Realtime quality` 提供 Low、Medium、High 和 Custom，前三档每像素每帧分别追踪 1、1、2 条路径。Custom 可调降噪、采样和历史长度。选用间接 reservoir 后，候选数会接管每帧路径数。运动矢量用于时空降噪或间接历史复用。若历史窗口只能容纳一个批次，控件会说明无法沿用旧帧。Profiler 分列追踪和重建的 GPU 时间。四种光栅 GI 使用 Deferred，可在 Low、Medium、High、Custom 间实时切换。切换预设保留自定义参数，保存项目设置可带到下次启动。
 
 在 F3 的 Rendering 页选 `Probe grid (DDGI)`，开启 `Indirect diffuse (color bleeding)` 和 `Indirect specular (reflections)` 可同时看到探针互染和金属倒影。支持 DXR 时，打开 `Hardware ray tracing` 与 `Ray-traced reflections` 可反射屏幕外的物体。只关闭 `Ray-traced reflections` 时，探针仍可使用 DXR，镜面改用 SSR。SSR 参数 `SSR distance`、`SSR steps` 和 `SSR thickness` 分别默认 2 m、8 步和 0.2 m。
 

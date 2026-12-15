@@ -34,7 +34,7 @@
 }
 ```
 
-硬件总开关、预览效果与 GI 贡献字段必须为布尔值。GI 算法为 `disabled`／`pathTracing`／`screenSpace`／`probeGrid`，路径追踪模式为 `progressive`／`realtime`，采样和反弹数为范围内整数。旧 GI 对象缺少模式及贡献字段时按渐进、两项贡献均开启读取。保存只更新对应键，保留其他项目字段和未知嵌套键，经同目录临时文件完整写入后原子替换；失败保留原 manifest。保存的是用户意图，不能根据当前 GPU 自动改写。
+硬件总开关、预览效果与 GI 贡献字段必须为布尔值。GI 算法为 `disabled`／`pathTracing`／`screenSpace`／`probeGrid`／`softwareWorld`／`hybrid`，路径追踪模式为 `progressive`／`realtime`，采样和反弹数为范围内整数。旧 GI 对象缺少模式及贡献字段时按渐进、两项贡献均开启读取。保存只更新对应键，保留其他项目字段和未知嵌套键，经同目录临时文件完整写入后原子替换；失败保留原 manifest。保存的是用户意图，不能根据当前 GPU 自动改写。
 
 ## 渲染实现与边界
 
@@ -52,7 +52,7 @@ Windows 实现位于 `src/Renderer/D3D12/HardwareRayTracing.*`，在现有 DX11 
 
 DXR 通道可在 Windows 的原生 D3D12 和 D3D11 + DXR 混合后端运行。硬件追踪覆盖不透明静态网格及其 Actor 变换。Vulkan、OpenGL、Linux、macOS 的硬件光追尚未实现。
 
-Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到上限仍继续更新；场景或相机变化使历史整体重置。实时解析采用 5×5 几何／材质边缘感知空间滤波，粗糙度小于 0.12 的近镜面表面不做空间模糊。Progressive 仍按目标样本停止，当前没有该模式的降噪器。
+Realtime 每帧持续采样，以 `History samples` 限制历史权重。当前视线或表面变化后原始路径均值重新开始，独立的时域重建可按几何和材质复用旧帧。Low／Medium／High 每像素每帧分别追踪 1／1／2 条路径。Custom 可以独立调整采样、滤波与运动矢量。Progressive 仍按目标样本停止，无时域降噪。
 
 `Ray-traced reflections` 控制硬件预览，也会在 SSGI 或 DDGI 开启 `Indirect specular` 时把镜面后端选为 DXR。DDGI 可同时执行 DXR 探针与 DXR 镜面，关闭该反射选项可继续使用 DXR 探针，倒影切回软件路径。普通表面使用 SSR，金属表面可通过解析图元或世界体素获取画外几何。DDGI 仅启用镜面时只提交反射 dispatch；两个阶段同时启用时共用场景加速结构和提交，分别写入 HDR 镜面结果与探针 SH、距离矩。Deferred 合成读取启用的输出。
 
@@ -73,10 +73,10 @@ Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到�
 | t8 | 每个三角形三个世界空间平滑顶点法线，float3。 |
 | t10 | 可选 UV 顶点属性，两个 float4 打包 UV0–3，由同一网格的实例共享。 |
 | t11 | 仅有 UV 三角形的 uint4：三个 UV 顶点索引与通道存在 mask。 |
-| t12 | 上一帧间接光历史（RGBA16_FLOAT）。 |
-| t13 | 上一帧主表面几何历史：法线与射线距离（RGBA32_FLOAT）。 |
+| t12 | 上一帧间接光和有效帧龄（RGBA16_FLOAT）。 |
+| t13 | 上一帧法线与相机前向深度（RGBA32_FLOAT）。 |
 | t14 | ReSTIR 上一帧间接 reservoir 估计（RGBA32_FLOAT；w=0 表示无历史）。 |
-| t15 | ReSTIR 上一帧直接光 reservoir 估计（RGBA32_FLOAT）。 |
+| t15 | 上一帧的底色、粗糙度与金属度分组（RGBA16_FLOAT）。 |
 | u0 | RGBA8 硬件输出。 |
 | u1 | 非共享 RGBA32_FLOAT 线性 HDR 样本均值。 |
 | u2 | 非共享 RGBA32_FLOAT 主表面法线与射线距离引导。 |
@@ -86,7 +86,7 @@ Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到�
 | u6 | 时域重建几何写入历史（RGBA32_FLOAT）。 |
 | u7 | 主表面上一帧世界位置（RGBA32_FLOAT；w=0 表示背景），用于逐物体重投影。 |
 | u8 | 当前帧 ReSTIR 间接 reservoir 写入（RGBA32_FLOAT）。 |
-| u9 | 当前帧 ReSTIR 直接光 reservoir 写入（RGBA32_FLOAT）。 |
+| u9 | 本帧的材质引导写入历史（RGBA16_FLOAT）。 |
 | b9 | DXR 探针布局、起点、单元尺寸及更新参数。 |
 | t16／t17 | 上一帧的探针 SH 与距离矩。 |
 | u10／u11 | 当前帧的探针 SH 与距离矩。 |
@@ -95,7 +95,11 @@ Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到�
 
 Deferred 镜面合成在 PS t21 读取 u3 的反射副本，依据 alpha 补充未命中的环境光。探针合成在 PS t14、t20 分别读取 SH 和方向距离矩。这样组合两条 DXR 路径时能保留同帧的镜面与探针结果。
 
-DX11 光照入口另使用 b6 的 16 字节 `GlobalIlluminationConstants` 和 t9 的共享间接光 SRV。实时采样完成后执行独立解析 Dispatch，使空间滤波只读取已完成的历史与引导；UAV barrier 及共享 fence 保护阶段和 API 之间的依赖。`Temporal + spatial` 在同一解析 Dispatch 内用上一帧 ViewProjection 与 u7 的主表面上一帧世界位置做相机/逐物体重投影，读取 t12/t13，写 u3 与 u5/u6，随后在 DXR 队列内 `CopyResource` 到固定读取历史，避免每帧换 descriptor；重建历史键不包含相机位姿和 Actor 世界矩阵，拓扑／材质／光照变化才重置。ReSTIR 间接 reservoir 使用 t14 读取上一帧估计、u8 写入当前估计；直接光 reservoir 使用 t15/u9；trace pass 后用同一 `CopyResource` 模式回读。两者都通过主表面上一帧世界位置与上一帧 ViewProjection 做时域重投影，仍无空间 reuse。
+光栅光照入口使用 b6 的 128 字节 `GlobalIlluminationConstants` 和 t9 的间接光 SRV。实时模式先追踪再解析，两个 Dispatch 之间有 UAV barrier。内部计时分别记录追踪与解析的 GPU 时长，计数也按实际提交的 Dispatch 累加。
+
+重建历史按需分配。时域降噪需要间接光、几何和材质三对纹理，间接 reservoir 复用需要估计、几何及材质三对纹理。两者同时开启时共用几何和材质。每对在计算可读和 UAV 写入状态之间交替，提交后交换读写对象，等现有 fence 完成才更新描述符。尺寸依据纹理本身检查。切换到不使用相应历史的 DXR 路径时释放对应分配。
+
+b5 的 `giOptions.y` 低两位控制漫反射和镜面，位 2 只在该帧需要前一物体变换时置位。`traceOptions.w` 低五位为次级表面直接光候选数，位 5–8 依次控制间接候选、空间邻域、上一帧有效及写入新历史。主表面使用光栅直接光。时域降噪和间接采样都通过相同的前向深度、法线和材质判定拒绝遮挡及不兼容历史，具体规则见[实时路径追踪](GlobalIllumination.md#realtime)。
 
 开启硬件模式时，Shader Apply／Reload 将全部光栅阶段与硬件计算管线视为一次候选，编译、反射或管线创建失败保留上一版。关闭硬件模式时，合法像素 Shader 材质仍可使用 `ddx`／`ddy`／`fwidth`；若该源码不兼容计算 Shader，光栅更新正常生效，硬件管线被明确标为不可用，不能使用旧硬件源码渲染新材质。修复并重新 Apply 后恢复。运行时数值和材质草稿不重新编译 Shader。
 

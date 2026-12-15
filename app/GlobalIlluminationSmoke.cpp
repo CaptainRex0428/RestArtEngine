@@ -3,8 +3,6 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
 #include <RestArtEngine/Assets/AssetFile.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
@@ -26,7 +24,6 @@
 #include <vector>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 using Json = nlohmann::json;
 using Pixels = std::vector<std::uint8_t>;
 using Mask = std::vector<std::uint8_t>;
@@ -43,30 +40,14 @@ void write(const std::filesystem::path& path, const std::string& value) {
 }
 Pixels readScene(rae::renderer::SceneRenderer& renderer,
                  std::uint32_t* actualWidth = nullptr, std::uint32_t* actualHeight = nullptr) {
-    auto* view = static_cast<ID3D11ShaderResourceView*>(renderer.sceneTexture());
-    require(view != nullptr, "Scene image is unavailable.");
-    ComPtr<ID3D11Resource> resource;
-    view->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> texture, staging;
-    require(SUCCEEDED(resource.As(&texture)), "Scene image is not a texture.");
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Unexpected scene format.");
-    if (actualWidth) *actualWidth = desc.Width;
-    if (actualHeight) *actualHeight = desc.Height;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = desc.MiscFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    require(SUCCEEDED(renderer.device()->CreateTexture2D(&desc, nullptr, &staging)), "Cannot allocate readback.");
-    Pixels pixels(static_cast<std::size_t>(desc.Width) * desc.Height * 4);
-    renderer.context()->CopyResource(staging.Get(), texture.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Cannot map scene readback.");
-    for (UINT row = 0; row < desc.Height; ++row)
-        std::memcpy(pixels.data() + static_cast<std::size_t>(row) * desc.Width * 4,
-            static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch,
-            static_cast<std::size_t>(desc.Width) * 4);
-    renderer.context()->Unmap(staging.Get(), 0);
+    Pixels pixels;
+    std::uint32_t width = 0, height = 0;
+    std::string error;
+    require(renderer.readScenePixels(pixels, width, height, error), error);
+    require(width && height && pixels.size() == static_cast<std::size_t>(width) * height * 4,
+        "Unexpected scene readback layout.");
+    if (actualWidth) *actualWidth = width;
+    if (actualHeight) *actualHeight = height;
     return pixels;
 }
 Pixels readSceneRegion(rae::renderer::SceneRenderer& renderer, std::uint32_t x, std::uint32_t y,
@@ -1581,6 +1562,8 @@ void runGlobalIlluminationSmoke(rae::renderer::SceneRenderer& renderer,
         throw;
     }
 }
+
+#include "RealtimeGiSmoke.inl"
 
 void runWorldGiSmoke(rae::renderer::SceneRenderer& renderer, rae::renderer::SceneSettings settings,
     const rae::scene::World& world, const rae::assets::AssetLibrary& assets,

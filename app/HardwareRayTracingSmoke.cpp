@@ -833,6 +833,22 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
             uiText.find("Realtime GI updates continuously") != std::string::npos,
             "Realtime configuration did not expose its rolling history controls.");
 
+        const auto customBudget = uiSettings.globalIllumination;
+        selectOption("Realtime quality", "Medium", 2);
+        uiFrame("project-settings-realtime-preset.bmp");
+        const auto presetBudget = renderer::resolveGiQuality(uiSettings.globalIllumination);
+        require(presetBudget.samplesPerFrame == 1 && presetBudget.targetSamples == 24 &&
+            uiSettings.globalIllumination.samplesPerFrame == customBudget.samplesPerFrame &&
+            uiSettings.globalIllumination.targetSamples == customBudget.targetSamples &&
+            uiText.find("24 history samples") != std::string::npos, "Realtime preset overwrote the authored budget.");
+        if (renderer.hardwareRayTracingSupported() && uiSettings.viewportVisible) {
+            const auto live = renderer.globalIlluminationStatus();
+            require(live.effectiveQuality == renderer::GlobalIlluminationQuality::Medium &&
+                live.targetSamples == 24 && live.effectiveDenoiser == renderer::GlobalIlluminationDenoiser::TemporalSpatial,
+                "Realtime quality did not reach the transport and reconstruction passes.");
+        }
+        selectOption("Realtime quality", "Custom", 0);
+        require(uiSettings.globalIllumination == customBudget, "Realtime Custom did not restore the original request.");
         const bool legacyReflections = uiSettings.hardwareRayTracingReflections;
         const bool firstDiffuse = uiSettings.globalIllumination.indirectDiffuse;
         const bool firstSpecular = uiSettings.globalIllumination.indirectSpecular;

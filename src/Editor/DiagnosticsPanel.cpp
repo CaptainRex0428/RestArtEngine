@@ -595,7 +595,14 @@ void DiagnosticsPanel::drawProfiler(renderer::SceneRenderer& renderer) {
     }
     const auto gi = renderer.globalIlluminationStatus();
     const auto dxr = renderer.hardwareTransportTiming();
-    if (dxr.frameId && ((dxr.probeUpdate && gi.usesHardwareProbeTrace) ||
+    if (dxr.frameId && dxr.pathTracing && gi.effective == renderer::GlobalIlluminationMethod::PathTracing &&
+        dxr.realtime == (gi.effectiveMode == renderer::GlobalIlluminationMode::Realtime)) {
+        ImGui::TextWrapped("DXR %s | %.3f ms | GPU frame %llu",
+            dxr.realtime ? "realtime GI" : "progressive path tracing", dxr.gpuMs,
+            static_cast<unsigned long long>(dxr.frameId));
+        if (dxr.realtime)
+            ImGui::Text("Trace %.3f ms / Resolve %.3f ms", dxr.traceMs, dxr.resolveMs);
+    } else if (dxr.frameId && ((dxr.probeUpdate && gi.usesHardwareProbeTrace) ||
         (dxr.reflectionOnly && gi.usesHardwareReflections))) {
         const char* work = dxr.probeUpdate && dxr.reflectionOnly ? "probes + reflections" :
             dxr.probeUpdate ? "probes" : "reflections";

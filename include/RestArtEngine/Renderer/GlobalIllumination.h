@@ -108,6 +108,7 @@ struct GlobalIlluminationSettings {
     // 2 = L2 (9 coefficients). Both paths evaluate clamped-cosine irradiance.
     std::uint32_t probeShOrder = 1;
     // Realtime reconstruction. Defaults preserve the legacy spatial resolve.
+    GlobalIlluminationQuality realtimeQuality = GlobalIlluminationQuality::Custom;
     GlobalIlluminationDenoiser denoiser = GlobalIlluminationDenoiser::Spatial;
     GlobalIlluminationMotionVectors motionVectors = GlobalIlluminationMotionVectors::Automatic;
     std::uint32_t denoiseIterations = 2;
@@ -134,7 +135,22 @@ inline constexpr float kGiMaxIndirectDiffuseIntensity = 8.0f;
 // Presets resolve a frame-local copy. Switching back to Custom restores the
 // authored budget, including projects saved before quality presets existed.
 [[nodiscard]] inline constexpr GlobalIlluminationSettings resolveGiQuality(GlobalIlluminationSettings gi) noexcept {
-    if (isScreenTraceGi(gi.method)) {
+    if (gi.method == GlobalIlluminationMethod::PathTracing && gi.mode == GlobalIlluminationMode::Realtime) {
+        struct Budget { std::uint32_t samples, history, bounces, iterations; };
+        constexpr Budget presets[] = {{1, 12, 3, 1}, {1, 24, 4, 2}, {2, 48, 6, 3}};
+        if (gi.realtimeQuality >= GlobalIlluminationQuality::Low && gi.realtimeQuality <= GlobalIlluminationQuality::High) {
+            const auto budget = presets[static_cast<unsigned>(gi.realtimeQuality) - 1];
+            gi.samplesPerFrame = budget.samples;
+            gi.targetSamples = budget.history;
+            gi.maxBounces = budget.bounces;
+            gi.denoiseIterations = budget.iterations;
+            gi.denoiser = GlobalIlluminationDenoiser::TemporalSpatial;
+            gi.motionVectors = GlobalIlluminationMotionVectors::Automatic;
+            gi.sampling = GlobalIlluminationSampling::Uniform;
+        } else {
+            gi.realtimeQuality = GlobalIlluminationQuality::Custom;
+        }
+    } else if (isScreenTraceGi(gi.method)) {
         struct Budget { std::uint32_t rays, steps; };
         constexpr Budget presets[] = {{2, 6}, {4, 12}, {8, 24}};
         if (gi.screenSpaceQuality >= GlobalIlluminationQuality::Low && gi.screenSpaceQuality <= GlobalIlluminationQuality::High) {
@@ -197,6 +213,8 @@ struct GlobalIlluminationStatus {
     bool usesWorldSpaceProbes = false;
     bool usesHybridDiffuse = false;
     bool updatedSurfaceLighting = false;
+    bool reusedTemporalHistory = false;
+    bool usedObjectMotion = false;
     bool usesScreenSpaceReflections = false;
     SoftwareReflectionGeometry softwareReflectionGeometry = SoftwareReflectionGeometry::None;
     std::string reason;

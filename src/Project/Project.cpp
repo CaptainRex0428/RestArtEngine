@@ -73,6 +73,8 @@ void validateGlobalIllumination(const renderer::GlobalIlluminationSettings& sett
         throw std::runtime_error("rendering.globalIllumination.screenSpaceQuality must be custom, low, medium or high.");
     if (!renderer::giQualityKey(settings.probeQuality))
         throw std::runtime_error("rendering.globalIllumination.probeQuality must be custom, low, medium or high.");
+    if (!renderer::giQualityKey(settings.realtimeQuality))
+        throw std::runtime_error("rendering.globalIllumination.realtimeQuality must be custom, low, medium or high.");
     if (!std::isfinite(settings.indirectDiffuseIntensity) || settings.indirectDiffuseIntensity < 0.0f ||
         settings.indirectDiffuseIntensity > renderer::kGiMaxIndirectDiffuseIntensity)
         throw std::runtime_error("rendering.globalIllumination.indirectDiffuseIntensity must be a finite number from 0 to 8.");
@@ -245,6 +247,7 @@ RenderingSettings readRenderingSettings(const Json& value) {
         };
         readQuality("screenSpaceQuality", settings.globalIllumination.screenSpaceQuality);
         readQuality("probeQuality", settings.globalIllumination.probeQuality);
+        readQuality("realtimeQuality", settings.globalIllumination.realtimeQuality);
         const auto readPositiveFloat = [&gi](const char* key, float& target, float maximum) {
             if (!gi.contains(key)) return;
             const auto& encoded = gi.at(key);
@@ -1088,6 +1091,7 @@ bool saveProjectRenderingSettings(const std::filesystem::path& folderOrManifest,
         gi["screenSpaceRadius"] = settings.globalIllumination.screenSpaceRadius;
         gi["screenSpaceThickness"] = settings.globalIllumination.screenSpaceThickness;
         gi["probeQuality"] = renderer::giQualityKey(settings.globalIllumination.probeQuality);
+        gi["realtimeQuality"] = renderer::giQualityKey(settings.globalIllumination.realtimeQuality);
         gi["probeGridX"] = settings.globalIllumination.probeGridX;
         gi["probeGridY"] = settings.globalIllumination.probeGridY;
         gi["probeGridZ"] = settings.globalIllumination.probeGridZ;

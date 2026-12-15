@@ -319,6 +319,7 @@ void globalIlluminationRoundTrip() {
     requested.globalIllumination.samplesPerFrame = 4;
     requested.globalIllumination.targetSamples = 512;
     requested.globalIllumination.maxBounces = 6;
+    requested.globalIllumination.realtimeQuality = renderer::GlobalIlluminationQuality::Medium;
     requested.globalIllumination.denoiser = renderer::GlobalIlluminationDenoiser::TemporalSpatial;
     requested.globalIllumination.motionVectors = renderer::GlobalIlluminationMotionVectors::PerObject;
     requested.globalIllumination.denoiseIterations = 3;
@@ -331,7 +332,7 @@ void globalIlluminationRoundTrip() {
         gi.at("indirectDiffuse") == false && gi.at("indirectSpecular") == true && gi.at("samplesPerFrame") == 4 &&
         gi.at("targetSamples") == 512 && gi.at("maxBounces") == 6 && gi.at("indirectDiffuseIntensity") == 2.75f &&
         gi.at("denoiser") == "temporalSpatial" && gi.at("motionVectors") == "perObject" &&
-        gi.at("denoiseIterations") == 3,
+        gi.at("denoiseIterations") == 3 && gi.at("realtimeQuality") == "medium",
         "GI serializes independent algorithm, update mode, contributions, reconstruction and quality controls.");
     require(gi.at("extension") == value.at("rendering").at("globalIllumination").at("extension") &&
         saved.at("customExtension") == fixture.original.at("customExtension"),
@@ -436,12 +437,34 @@ void globalIlluminationQualityBudgets() {
     std::string error;
     require(loadProject(fixture.manifest, loaded, error), error);
     auto request = loaded.rendering.globalIllumination;
-    require(request.screenSpaceQuality == Custom && request.probeQuality == Custom &&
+    require(request.screenSpaceQuality == Custom && request.probeQuality == Custom && request.realtimeQuality == Custom &&
         resolveGiQuality(request).screenSpaceSteps == 19,
         "Old projects keep their authored budgets and select Custom.");
 
-    std::uint32_t previousScreenWork = 0, previousProbeWork = 0, previousScreenProbeWork = 0;
+    std::uint32_t previousScreenWork = 0, previousProbeWork = 0, previousScreenProbeWork = 0, previousPathWork = 0;
     for (const auto quality : {Low, Medium, High}) {
+        auto path = request;
+        path.method = GlobalIlluminationMethod::PathTracing;
+        path.mode = GlobalIlluminationMode::Realtime;
+        path.samplesPerFrame = 9;
+        path.targetSamples = 120;
+        path.sampling = GlobalIlluminationSampling::Restir;
+        path.motionVectors = GlobalIlluminationMotionVectors::CameraOnly;
+        const auto authored = path;
+        path.realtimeQuality = quality;
+        const auto resolved = resolveGiQuality(path);
+        const auto work = resolved.samplesPerFrame * resolved.maxBounces;
+        require(work > previousPathWork && resolved.samplesPerFrame <= 2 && resolved.targetSamples >= 12 &&
+            resolved.targetSamples <= 48 && resolved.denoiseIterations == static_cast<unsigned>(quality) &&
+            resolved.denoiser == GlobalIlluminationDenoiser::TemporalSpatial &&
+            resolved.motionVectors == GlobalIlluminationMotionVectors::Automatic &&
+            resolved.sampling == GlobalIlluminationSampling::Uniform, "Realtime budgets increase work at 1-2 spp.");
+        previousPathWork = work;
+        path.mode = GlobalIlluminationMode::Progressive;
+        require(resolveGiQuality(path) == path, "Realtime quality must not alter progressive reference renders.");
+        path.mode = GlobalIlluminationMode::Realtime;
+        path.realtimeQuality = Custom;
+        require(resolveGiQuality(path) == authored, "Custom restores the realtime sampling and motion settings.");
         request.method = GlobalIlluminationMethod::ScreenSpace;
         request.screenSpaceQuality = quality;
         const auto ssgi = resolveGiQuality(request);
@@ -527,7 +550,7 @@ void globalIlluminationValidation() {
             reject(Json{{restirBool, invalid}}, restirBool);
     for (const auto& invalid : {Json(nullptr), Json(0), Json(1), Json("true"), Json::array(), Json::object()})
         reject(Json{{"probeAutoFit", invalid}}, "probeAutoFit");
-    for (const char* key : {"screenSpaceQuality", "probeQuality"})
+    for (const char* key : {"screenSpaceQuality", "probeQuality", "realtimeQuality"})
         for (const auto& invalid : {Json(nullptr), Json(0), Json(true), Json("Low"), Json("ultra"), Json::object()})
             reject(Json{{key, invalid}}, key);
     for (const char* contribution : {"indirectDiffuse", "indirectSpecular"})
@@ -624,6 +647,9 @@ void globalIlluminationValidation() {
     invalidRequest(invalid);
     invalid = {};
     invalid.globalIllumination.probeQuality = static_cast<renderer::GlobalIlluminationQuality>(99);
+    invalidRequest(invalid);
+    invalid = {};
+    invalid.globalIllumination.realtimeQuality = static_cast<renderer::GlobalIlluminationQuality>(99);
     invalidRequest(invalid);
     invalid = {};
     invalid.globalIllumination.screenSpaceRayCount = 0;
