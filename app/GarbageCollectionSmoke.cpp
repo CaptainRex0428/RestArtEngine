@@ -112,6 +112,9 @@ void runGarbageCollectionSmoke(rae::renderer::SceneRenderer& renderer, rae::imgu
     require(bytes(output / "active-before.bmp") == bytes(output / "active-after.bmp"),
         "GC changed the active scene or Chinese font output.");
 
+    // Compare the same frame on either side of eviction. In particular the
+    // default shadow filter may differ from the two-by-two ShadowMap mode.
+    const auto activeSettings = settings;
     for (auto& actor : world.actors) actor.visible = false;
     settings.rayTracing = false;
     settings.shadowMethod = renderer::ShadowMethod::Disabled;
@@ -120,11 +123,13 @@ void runGarbageCollectionSmoke(rae::renderer::SceneRenderer& renderer, rae::imgu
     require(retired.gpuBytesReleasedEstimate > 0 && renderer.cacheStats().meshCount == 0 &&
         renderer.cacheStats().rayGpuBytesEstimate == 0, "Idle GPU resources were not released.");
     for (auto& actor : world.actors) actor.visible = true;
-    settings.rayTracing = true;
-    settings.shadowMethod = renderer::ShadowMethod::ShadowMap;
+    settings = activeSettings;
     sceneFrame("restored");
-    require(renderer.cacheStats().rayGpuBytesEstimate > 0 && renderer.cacheStats().meshCount == alive.meshCount &&
-        bytes(output / "active-before.bmp") == bytes(output / "restored.bmp"), "Released resources did not reconstruct identically.");
+    const auto restored = renderer.cacheStats();
+    require(restored.rayGpuBytesEstimate == alive.rayGpuBytesEstimate && restored.meshCount == alive.meshCount,
+        "Released mesh and ray resources did not return to their original size.");
+    require(bytes(output / "active-before.bmp") == bytes(output / "restored.bmp"),
+        "Restored resources did not reproduce the pre-collection pixels.");
     settings.rayTracing = false;
     settings.shadowMethod = renderer::ShadowMethod::AnalyticRay;
     sceneFrame(nullptr);
