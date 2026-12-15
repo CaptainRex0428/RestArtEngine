@@ -218,4 +218,4 @@ Shader 作者语言与后端编译目标分开设计。当前 DX11 使用 HLSL/S
 
 光栅透视插值 UV。软件三角光追、DXR 和 GI 用命中重心坐标插值同一数据。射线的 UV 顶点流由同一网格的实例共享，仅有 UV 的三角形保存引用。`RayTriangle` 包括当前与上一帧顶点，共 116 字节。带自定义分区／UV 的网格使用通用三角求交，原无属性内置图元继续使用解析优化。普通数值和连线无需重新编译 Shader。Slot 变化若引入新的 Custom HLSL 组合，DXR 会准备对应的计算管线。UV／分区原位修改遵守 `markGeometryModified()`，射线场景缓存和 GI 历史相应失效。
 
-验证入口 `--mesh-attributes-self-test` 覆盖多 Slot 与四 UV 的真实 GPU 输出；CPU 导入／资产格式与场景绑定测试独立运行。新增数据契约不代表纹理资产、纹理采样绑定、切线空间法线或其他图形后端已经实现。
+`--mesh-attributes-self-test` 在两种光栅后端回读多 Slot 和 UV0–3 的 GPU 输出。设备支持 DXR 时另测重心插值、同尺寸 UV 修改和 GI 历史失效。D3D11 还检查画外软件三角射线，原生 12 检查旧解析预览不可用的原因和光栅结果。`--material-graph-self-test` 覆盖图材质的贴图采样。CPU 导入、资产格式与场景绑定另有独立测试。

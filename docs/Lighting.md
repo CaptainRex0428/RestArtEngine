@@ -32,7 +32,7 @@ Sky 是现有程序化环境的颜色与能量控制，不包含 HDRI 导入、�
 
 ## 阴影
 
-首个可见、强度大于零且请求投影的方向光可使用现有方向光阴影贴图及 PCF／PCSS／CSM。其他方向光和局部灯在普通光栅与 Realtime GI 下需选择 Analytic rays 才有直接光阴影；硬件预览（GI Disabled）及 Progressive PathTracing 使用硬件射线投影。Realtime 的硬件通道只提供间接光，不为光栅主画面生成局部直接光阴影图。矩形阴影在普通射线路径使用四个采样点。
+首个可见、强度大于零且请求投影的方向光可使用现有方向光阴影贴图及 PCF／PCSS／CSM。在 D3D11 主后端，其他方向光和局部灯在普通光栅与 Realtime GI 下需要选择 Analytic rays 才能产生直接光阴影。原生 D3D12 暂无该解析路径。硬件预览（GI Disabled）及 Progressive PathTracing 支持硬件射线投影。Realtime 的硬件通道只提供间接光，不为光栅主画面生成局部直接光阴影图。矩形阴影在普通射线路径使用四个采样点。
 
 每灯 `Cast shadows` 控制请求，Scene 的 `Shadow Disabled` 关闭全部灯的投影；硬件路径还遵循项目硬件阴影开关。Sky 不提供该开关，其遮蔽来自 GI 光传输。局部灯可见性测试只到发光位置，灯后方物体不会挡住该灯。大场景使用软件三角形射线的成本可能较高。
 
@@ -42,7 +42,7 @@ Sky 是现有程序化环境的颜色与能量控制，不包含 HDRI 导入、�
 
 GPU 契约为独立 `LightingConstants`（b7），包含计数与模式、Sky 累加值和 32 个 96 字节光源，总计 3104 字节。Shader 热编译校验布局，普通参数通过常量更新。硬件 GI 历史键包含完整灯光数据；改变颜色、强度、方向、位置或可见性会失效累积，不需要重建不变的网格几何。
 
-当前运行后端是 Windows D3D11 及其 DX12/DXR 通道；平台无关场景数据不表示 Vulkan、OpenGL、Linux 或 macOS 已实现。验证入口为 `--lighting-self-test`、`--gi-self-test` 与 `--editor-self-test`，均应使用隔离工程。
+当前在 Windows 上支持严格 D3D11、D3D11 搭配 D3D12/DXR 和[原生 D3D12](RenderBackends.md)。Vulkan、OpenGL、Linux 和 macOS 尚未接入。用隔离工程在 D3D11 主后端执行 `--lighting-self-test` 与 `--editor-self-test`。混合及原生模式下分别执行 `--hardware-rt-self-test` 与 `--gi-self-test`，核对实际派发和光照响应。
 
 ## 扩展与迭代
 

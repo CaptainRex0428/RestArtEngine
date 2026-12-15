@@ -109,7 +109,7 @@ D3D11 没有 DXR 接口；DXR 是 D3D12 的光追 API。混合模式中的硬件
 
 `--native-d3d12-self-test --project <隔离示例路径> --capture-dir <输出目录>` 强制原生 D3D12 且禁止回退，验证场景和预览像素、参数变化、景深与遮挡描边、热编译失败保留、resize、GC、独立 UI 窗口与主窗最小化提交。DXR 1.1 可用时还会开启原生硬件预览与 Realtime GI，断言 HardwareTransport 实际执行并输出 BMP。副窗口 GUI 仍需单独验收。
 
-`--camera-self-test` 通过公共读回接口验证 D3D11 和 D3D12 的景深及描边组合，具体范围见[相机](Camera.md#验证入口)。旧 `--editor-self-test` 和部分材质专项仍依赖 D3D11 原生读回。D3D11 场景回归使用 `scripts/Validate-Render.ps1`，启动策略使用后端矩阵，见[渲染开发规范](RenderingDevelopment.md)。各后端结果分别记录。
+`--camera-self-test` 通过公共读回接口验证 D3D11 和 D3D12 的景深及描边组合，具体范围见[相机](Camera.md#验证入口)。`--hardware-rt-self-test`、`--mesh-attributes-self-test` 和 `--material-graph-self-test` 可分别在混合与原生模式运行。`--editor-self-test`、`--gc-self-test`、`--material-render-state-self-test` 和 `--lighting-self-test` 等旧专项仍依赖 D3D11 原生接口。D3D11 场景回归使用 `scripts/Validate-Render.ps1`，启动策略使用后端矩阵，见[渲染开发规范](RenderingDevelopment.md)。各后端结果分别记录。
 
 `--inspector-self-test --backend <d3d11|d3d12> --project <隔离示例路径> --capture-dir <输出目录>` 面向所选后端的详细捕获、离线载荷、Pass 前后/阴影层、冻结与失败保留、实际 GPU 计时。它使用公共读回接口，不将 D3D12 descriptor 强转为 D3D11 SRV。该专项的实际执行结果、原生 UI 视觉验收和 RenderDoc 外部抓帧分别判断。
 

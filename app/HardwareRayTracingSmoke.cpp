@@ -3,8 +3,6 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <imgui_internal.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
 #include <RestArtEngine/Editor/SceneEditor.h>
@@ -16,7 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -26,7 +23,6 @@
 #include <vector>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 using Json = nlohmann::json;
 using Pixels = std::vector<std::uint8_t>;
 
@@ -47,30 +43,13 @@ void write(const std::filesystem::path& path, const std::string& value) {
 
 // Read the actual final scene image, independently of the UI and CPU settings.
 Pixels readScene(rae::renderer::SceneRenderer& renderer) {
-    auto* view = static_cast<ID3D11ShaderResourceView*>(renderer.sceneTexture());
-    require(view != nullptr, "Scene output SRV is missing.");
-    ComPtr<ID3D11Resource> resource;
-    view->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> texture, staging;
-    require(SUCCEEDED(resource.As(&texture)), "Scene output is not a texture.");
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    require(desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Unexpected scene output format.");
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = desc.MiscFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    require(SUCCEEDED(renderer.device()->CreateTexture2D(&desc, nullptr, &staging)),
-        "Cannot create scene readback.");
-    renderer.context()->CopyResource(staging.Get(), texture.Get());
-    Pixels pixels(static_cast<std::size_t>(desc.Width) * desc.Height * 4);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
-        "Scene readback failed.");
-    for (UINT row = 0; row != desc.Height; ++row)
-        std::memcpy(pixels.data() + static_cast<std::size_t>(row) * desc.Width * 4,
-            static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch,
-            static_cast<std::size_t>(desc.Width) * 4);
-    renderer.context()->Unmap(staging.Get(), 0);
+    std::uint32_t w = 0, h = 0;
+    Pixels pixels;
+    std::string error;
+    require(renderer.readScenePixels(pixels, w, h, error), error);
+    require(w && h && w == renderer.sceneTextureWidth() && h == renderer.sceneTextureHeight() &&
+        pixels.size() == static_cast<std::size_t>(w) * h * 4,
+        "Unexpected RGBA8 scene readback dimensions.");
     return pixels;
 }
 
@@ -199,6 +178,8 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
     } restore{renderer, editor, oldSource, oldManifest, project.manifest, oldWidth, oldHeight};
 
     Json report{{"format", "RestArtEngine.HardwareRayTracingSmoke"}, {"version", 1},
+        {"backend", renderer::mainRenderBackendKey(renderer.mainBackendSelection().effective)},
+        {"requestedBackend", renderer::mainRenderBackendKey(renderer.mainBackendSelection().requested.preference)},
         {"adapter", renderer.adapterName()}, {"hardwareSupported", renderer.hardwareRayTracingSupported()},
         {"checks", Json::array()}, {"pixelChanges", Json::object()}, {"projectSettingsOnly", projectSettingsOnly}, {"passed", false}};
     const auto saveReport = [&] { write(output / "hardware-rt-report.json", report.dump(2) + '\n'); };

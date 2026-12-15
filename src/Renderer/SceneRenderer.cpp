@@ -3685,6 +3685,10 @@ bool SceneRenderer::readScenePixels(std::vector<std::uint8_t>& pixels, std::uint
     error.clear(); pixels.clear(); width=height=0;
     auto& state=*impl_;
     if (!state.sceneColorImage) { error="Scene target is unavailable."; return false; }
+    if (state.sceneColorImage->description().format != rhi::Format::RGBA8Unorm) {
+        error = "Scene readback requires an RGBA8 target.";
+        return false;
+    }
     try {
         if (state.native12) {
             const auto result=state.native12->readTexture(state.sceneColorImage);

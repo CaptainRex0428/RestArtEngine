@@ -124,7 +124,8 @@ Custom HLSL 需要同时适用于像素着色器和 `cs_6_5`。例如依赖屏�
 ## 验证入口
 
 ```powershell
-RestArtEngine.exe --hardware-rt-self-test --capture-dir artifacts/hardware-rt
+RestArtEngine.exe --project Projects/PathTracing_CornellBox --backend d3d11Dxr --no-backend-fallback --hardware-rt-self-test --capture-dir artifacts/hardware-hybrid
+RestArtEngine.exe --project Projects/PathTracing_CornellBox --backend d3d12 --no-backend-fallback --hardware-rt-self-test --capture-dir artifacts/hardware-native
 RestArtEngine.exe --gi-self-test --capture-dir artifacts/gi
 RestArtEngine.exe --project Projects/Sandbox --path-tracing
 RestArtEngine.exe --project Projects/Sandbox --hardware-rt
@@ -135,8 +136,9 @@ RestArtEngine.exe --project Projects/Sandbox --backend d3d11Dxr --no-backend-fal
 RestArtEngine.exe --project Projects/Sandbox --no-hardware-rt
 ```
 
-命令行总开关仅覆盖本次启动值；需要持久化时从配置页保存。自测使用临时工程副本，报告实际 dispatch 数、GPU 像素变化、Shader 成功／失败恢复和配置交互；`--native-d3d12-self-test` 在 DXR 1.1 可用时额外执行原生 HardwareTransport 与 Realtime GI。设备不满足条件时明确记录硬件执行跳过原因，不能把跳过当作实际 DXR 验证。
+命令行总开关仅覆盖本次启动值。需要持久化时从配置页保存。自测使用临时工程副本。`--hardware-rt-self-test` 通过共同的场景读回接口验证 GPU 像素、热编译失败恢复和配置交互。`hardware-rt-report.json` 里的 `requestedBackend` 和 `backend` 分别表示请求与实际光栅后端。混合模式应为 `d3d11Dxr` 和 `d3d11`，原生模式应均为 `d3d12`。需同时核对硬件支持、实际派发次数、像素变化和验证错误。设备不支持时会记录跳过原因。
 
+`--native-d3d12-self-test` 在 DXR 1.1 可用时额外执行原生 HardwareTransport 与 Realtime GI。配合 `--mesh-attributes-self-test` 和 `--material-graph-self-test` 检查同一网格在主命中、次级命中和实时 GI 中的材质响应。
 
 多材质网格按 section 的 Slot 填入有效材质，Actor override 和只读草稿同样参与。`RayTriangle.color.w` 为 UV 查询索引的位模式（零表示无 UV），不是 alpha；CPU/HLSL 必须用位转换保持一致。四套 UV 在命中点重心插值后进入 `Surface.uv0..uv3` 与 `uvMask`，工程 `EvaluateMaterial` 入口不变。UV 资源上传、反射、根签名和历史签名随整套候选一起更新；Shader 失败仍保留上次有效管线。
 

@@ -3,8 +3,6 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Assets/MeshQuery.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
@@ -16,7 +14,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -26,7 +23,6 @@
 #include <vector>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 using Json = nlohmann::json;
 using Pixels = std::vector<std::uint8_t>;
 constexpr std::uint32_t width = 192, height = 144;
@@ -36,28 +32,12 @@ void require(bool value, const std::string& message) {
 }
 
 Pixels readScene(rae::renderer::SceneRenderer& renderer) {
-    auto* view = static_cast<ID3D11ShaderResourceView*>(renderer.sceneTexture());
-    require(view != nullptr, "Missing scene output.");
-    ComPtr<ID3D11Resource> resource;
-    view->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> source, staging;
-    require(SUCCEEDED(resource.As(&source)), "Scene output is not a texture.");
-    D3D11_TEXTURE2D_DESC description{};
-    source->GetDesc(&description);
-    require(description.Width == width && description.Height == height &&
-        description.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Unexpected scene output dimensions or format.");
-    description.Usage = D3D11_USAGE_STAGING;
-    description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    description.BindFlags = description.MiscFlags = 0;
-    require(SUCCEEDED(renderer.device()->CreateTexture2D(&description, nullptr, &staging)), "Create readback failed.");
-    renderer.context()->CopyResource(staging.Get(), source.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "GPU readback failed.");
-    Pixels pixels(static_cast<std::size_t>(width) * height * 4);
-    for (UINT y = 0; y < height; ++y)
-        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * width * 4,
-            static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch, width * 4);
-    renderer.context()->Unmap(staging.Get(), 0);
+    std::uint32_t w = 0, h = 0;
+    Pixels pixels;
+    std::string error;
+    require(renderer.readScenePixels(pixels, w, h, error), error);
+    require(w == width && h == height && pixels.size() == static_cast<std::size_t>(w) * h * 4,
+        "Unexpected RGBA8 scene readback dimensions.");
     return pixels;
 }
 
@@ -144,6 +124,8 @@ void runMeshAttributesSmoke(rae::renderer::SceneRenderer& renderer, const std::f
         }
     } restore{renderer, source, oldWidth, oldHeight};
     Json report{{"format", "RestArtEngine.MeshAttributesSmoke"}, {"version", 1},
+        {"backend", renderer::mainRenderBackendKey(renderer.mainBackendSelection().effective)},
+        {"requestedBackend", renderer::mainRenderBackendKey(renderer.mainBackendSelection().requested.preference)},
         {"adapter", renderer.adapterName()}, {"checks", Json::array()}, {"passed", false}};
     const auto save = [&] { std::ofstream file(output / "mesh-attributes.json"); file << report.dump(2) << '\n'; };
     const auto pass = [&](const char* text) { report["checks"].push_back(text); std::cout << "PASS: mesh attributes: " << text << '\n'; };
@@ -259,37 +241,49 @@ void runMeshAttributesSmoke(rae::renderer::SceneRenderer& renderer, const std::f
         // Query offscreen geometry from a project material. This observes the
         // software ray buffers through actual raster pixels, without recursive
         // material evaluation or assuming a reflection lighting threshold.
-        settings.hardwareRayTracing = false; settings.rayTracing = true;
-        auto remote = splitQuads(); remote.id = 1002;
-        library.meshes.push_back(remote);
-        const auto remoteActor = world.createActor("Offscreen UV donor", 1002, 101);
-        world.findActor(remoteActor)->transform.position[0] = 10;
-        compile("bool TraceScene(float3 o,float3 d,out float t,out float3 n,out int obj,bool shadow);\n"
-            "Surface EvaluateMaterial(float3 p,float3 n,Surface m) { float t; float3 hn; int obj;"
-            "bool hit=TraceScene(float3(p.x<0?9:11,0,3),float3(0,0,-1),t,hn,obj,false);"
-            "m.albedo=0; if(hit && obj < -1) m.albedo=rayTriangles[-obj-2].color.rgb; return m; }");
-        const auto raySlots = render();
-        require(pixel(raySlots,72,72)[0] > 180 && pixel(raySlots,120,72)[2] > 180,
-            "Software rays did not resolve the two donor section materials independently.");
-        world.findActor(remoteActor)->mesh.materialOverrides = {102,101};
-        const auto raySwapped = render();
-        require(pixel(raySwapped,72,72)[2] > 180 && pixel(raySwapped,120,72)[0] > 180,
-            "Software ray slot material overrides did not invalidate the scene cache.");
-        world.findActor(remoteActor)->mesh.materialOverrides.clear();
-        require(changed(render(), raySlots, 0) == 0, "Software ray slot override restore changed the donor image.");
-        pass("Software rays resolve both offscreen section materials and update Actor slot overrides");
-        compile("bool TraceScene(float3 o,float3 d,out float t,out float3 n,out int obj,bool shadow);\n"
-            "Surface EvaluateMaterial(float3 p,float3 n,Surface m) { float t; float3 hn; int obj;"
-            "bool hit=TraceScene(float3(9,0,3),float3(0,0,-1),t,hn,obj,false);"
-            "m.albedo=0; if(hit && obj < -1) { RayTriangle tri=rayTriangles[-obj-2]; uint token=asuint(tri.color.w);"
-            "if(token>0) { uint4 a=rayUvTriangles[token-1]; m.albedo=float3(rayUvVertices[a.x*2+1].zw, a.w==15?0.5:0); }} return m; }");
-        const auto rayUv = render();
-        require(pixel(rayUv,72,72)[2] > 180, "Software triangle rays did not provide UV3 / mask.");
-        library.meshes.back().uvChannels[3][0][0] += .25f;
-        library.meshes.back().markGeometryModified();
-        require(changed(render(), rayUv, 2) > 1000, "Software ray UV data stayed stale after editing the donor.");
-        world.removeActor(remoteActor); library.meshes.pop_back(); settings.rayTracing = false;
-        pass("Software triangle rays carry UV3 and the channel mask; offscreen UV edits invalidate their GPU stream");
+        settings.hardwareRayTracing = false;
+        settings.rayTracing = true;
+        if (renderer.mainBackendSelection().effective == renderer::MainRenderBackend::D3D12) {
+            const auto raster = render();
+            const auto& status = renderer.renderFeatures().at(renderer::RenderFeature::AnalyticRayTracing);
+            require(status.state == renderer::FeatureState::UnavailableInBuild && !status.reason.empty(),
+                "Native D3D12 should explain the unavailable D3D11 analytic path.");
+            report["analyticSkipped"] = status.reason;
+            settings.rayTracing = false;
+            require(changed(render(), raster, 0) == 0, "Unavailable analytic rays changed native UV shading.");
+            pass("Native D3D12 reports the unsupported analytic request and retains the raster UV result");
+        } else {
+            auto remote = splitQuads(); remote.id = 1002;
+            library.meshes.push_back(remote);
+            const auto remoteActor = world.createActor("Offscreen UV donor", 1002, 101);
+            world.findActor(remoteActor)->transform.position[0] = 10;
+            compile("bool TraceScene(float3 o,float3 d,out float t,out float3 n,out int obj,bool shadow);\n"
+                "Surface EvaluateMaterial(float3 p,float3 n,Surface m) { float t; float3 hn; int obj;"
+                "bool hit=TraceScene(float3(p.x<0?9:11,0,3),float3(0,0,-1),t,hn,obj,false);"
+                "m.albedo=0; if(hit && obj < -1) m.albedo=rayTriangles[-obj-2].color.rgb; return m; }");
+            const auto raySlots = render();
+            require(pixel(raySlots,72,72)[0] > 180 && pixel(raySlots,120,72)[2] > 180,
+                "Software rays did not resolve the two donor section materials independently.");
+            world.findActor(remoteActor)->mesh.materialOverrides = {102,101};
+            const auto raySwapped = render();
+            require(pixel(raySwapped,72,72)[2] > 180 && pixel(raySwapped,120,72)[0] > 180,
+                "Software ray slot material overrides did not invalidate the scene cache.");
+            world.findActor(remoteActor)->mesh.materialOverrides.clear();
+            require(changed(render(), raySlots, 0) == 0, "Software ray slot override restore changed the donor image.");
+            pass("Software rays resolve both offscreen section materials and update Actor slot overrides");
+            compile("bool TraceScene(float3 o,float3 d,out float t,out float3 n,out int obj,bool shadow);\n"
+                "Surface EvaluateMaterial(float3 p,float3 n,Surface m) { float t; float3 hn; int obj;"
+                "bool hit=TraceScene(float3(9,0,3),float3(0,0,-1),t,hn,obj,false);"
+                "m.albedo=0; if(hit && obj < -1) { RayTriangle tri=rayTriangles[-obj-2]; uint token=asuint(tri.color.w);"
+                "if(token>0) { uint4 a=rayUvTriangles[token-1]; m.albedo=float3(rayUvVertices[a.x*2+1].zw, a.w==15?0.5:0); }} return m; }");
+            const auto rayUv = render();
+            require(pixel(rayUv,72,72)[2] > 180, "Software triangle rays did not provide UV3 / mask.");
+            library.meshes.back().uvChannels[3][0][0] += .25f;
+            library.meshes.back().markGeometryModified();
+            require(changed(render(), rayUv, 2) > 1000, "Software ray UV data stayed stale after editing the donor.");
+            world.removeActor(remoteActor); library.meshes.pop_back(); settings.rayTracing = false;
+            pass("Software triangle rays carry UV3 and the channel mask; offscreen UV edits invalidate their GPU stream");
+        }
 
         compile("Surface EvaluateMaterial(float3 p,float3 n,Surface m) { m.albedo=float3(m.uv3,0.3); return m; }");
         settings.hardwareRayTracing = renderer.hardwareRayTracingSupported();
