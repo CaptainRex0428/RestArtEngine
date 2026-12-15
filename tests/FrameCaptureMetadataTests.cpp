@@ -141,6 +141,81 @@ void rejects(Change change, const char* context) {
     failedLoadPreserves(input.dump(), context);
 }
 
+void graphRoundtripAndRejection() {
+    auto sample = fixture();
+    sample.droppedEvents = 0;
+    PipelineBuildInputs inputs;
+    inputs.frameCapture = inputs.capturePassBoundary = inputs.selectionOutline = true;
+    inputs.antiAliasing = inputs.temporalAntiAliasing = true;
+    sample.graph = compileRenderGraph(buildScenePipeline(inputs));
+    require(sample.graph.valid(), "The graph metadata fixture failed to compile.");
+    sample.passes.clear();
+    for (const auto& node : sample.graph.pipeline.passes) {
+        if (node.kind == RenderPassKind::FrameCapture) continue;
+        RenderPassTiming pass;
+        pass.name = node.name;
+        pass.reads.push_back(describePipelineResources(node.reads));
+        pass.writes.push_back(describePipelineResources(node.writes));
+        if (node.kind == RenderPassKind::GBuffer) {
+            pass.firstEventId = 1; pass.lastEventId = pass.drawCalls = 2;
+        }
+        sample.passes.push_back(pass);
+    }
+    sample.gpuPasses = sample.passes;
+    sample.events[0].bindings.push_back({"Output", "Color attachment", "Albedo", "RGBA16F", 0, 16, 16, 0, 0, 0, 2048,
+        {PipelineResource::GBufferAlbedo, false, std::nullopt, 1}});
+    sample.resources.clear();
+    sample.resources.push_back({"SceneColor before", "RGBA8_UNORM", 16, 16, 1024, "Selection composite", "Before", 0, 0, 2,
+        PipelineResource::SceneColor, 1});
+    sample.resources.push_back({"SceneColor after", "RGBA8_UNORM", 16, 16, 1024, "Selection composite", "After", 0, 0, 2,
+        PipelineResource::SceneColor, 2});
+    const auto encoded = encodeCaptureMetadata(sample);
+    const auto data = Json::parse(encoded);
+    require(data.at("version") == 3 && !data.at("supportsReplay").get<bool>() &&
+        !data.at("renderGraph").at("dependencies").empty(), "New captures must include the graph without claiming replay.");
+    RenderFrameCapture decoded;
+    std::string error;
+    require(decodeCaptureMetadata(encoded, decoded, error), error);
+    require(decoded.graph.valid() && decoded.graph.versions.size() == sample.graph.versions.size() &&
+        encodeCaptureMetadata(decoded) == encoded, "Graph metadata failed a lossless roundtrip.");
+    const auto* before = capturedVersion(decoded.graph, decoded.resources[0]);
+    const auto* after = capturedVersion(decoded.graph, decoded.resources[1]);
+    require(before && after && before->version == 1 && after->version == 2 &&
+        before->readBy(after->producer), "Lost an overwrite boundary or its producer.");
+    require(decoded.events[0].bindings.back().graph == sample.events[0].bindings.back().graph,
+        "Draw attachment version did not survive metadata decoding.");
+    const auto reject = [&](const auto& change, const char* message) {
+        auto corrupted = data;
+        change(corrupted);
+        failedLoadPreserves(corrupted.dump(), message);
+    };
+    reject([](Json& d) { d["renderGraph"]["nodes"][0]["kind"] = 300; }, "Out-of-range graph stage");
+    reject([](Json& d) { d["renderGraph"]["nodes"][0]["reads"] = 1ull << 63; }, "Unmapped resource bit");
+    reject([](Json& d) { d["renderGraph"]["nodes"][0]["after"] = 3; }, "Dependency cycle");
+    reject([](Json& d) { d["renderGraph"]["nodes"][0]["skipped"] = true; }, "Skipped stage with outputs");
+    reject([](Json& d) { d["renderGraph"]["versions"][0]["producer"] = 500; }, "Impossible resource producer");
+    reject([](Json& d) { d["renderGraph"]["versions"][0]["consumers"] = {1.0}; }, "Floating-point consumer index");
+    reject([](Json& d) { d["renderGraph"]["versions"][0]["lastUse"] = 255; }, "Invalid lifetime");
+    reject([](Json& d) { d["renderGraph"]["dependencies"][0]["from"] = 5; }, "Modified edge");
+    reject([](Json& d) { d["resources"][0]["version"] = 2; }, "Future Before image");
+    reject([](Json& d) { d["resources"][1]["boundary"] = "Final"; }, "Invented final image");
+    reject([](Json& d) { d["resources"][0]["eventId"] = 1; }, "Image event not on its boundary");
+    reject([](Json& d) { d["resources"][0] = d["resources"][1]; }, "Duplicate graph image");
+    reject([](Json& d) {
+        d["resources"][0]["pass"] = "TAA present";
+        d["resources"][0]["boundary"] = "After";
+    }, "Mixed capture targets for the same version");
+    reject([](Json& d) { d["passes"][0]["reads"] = {"Fake"}; }, "Forged pass reads");
+    reject([](Json& d) { d["gpuPasses"][0]["name"] = "Fake"; }, "GPU timing from a different stage");
+    reject([](Json& d) { d["gpuPasses"].clear(); }, "Missing ready GPU timings");
+    reject([](Json& d) { d["droppedEvents"] = 1; }, "Invented dropped Draw");
+    reject([](Json& d) { d["passes"][0]["drawCalls"] = 3; }, "Inconsistent Draw count");
+    reject([](Json& d) { d["events"][0]["passIndex"] = 3; }, "Orphaned Draw");
+    reject([](Json& d) { d["events"][0]["bindings"][2]["graph"]["write"] = 9; }, "Impossible Draw write version");
+    reject([](Json& d) { d["events"][0]["bindings"][2]["graph"]["read"] = 0; }, "Read on a cleared target");
+    reject([](Json& d) { d["renderGraph"]["resetInputs"] = 1; }, "Invalid temporal reset");
+}
+
 void malformedAndBudgets() {
     failedLoadPreserves("", "Empty input");
     const auto valid = encodeCaptureMetadata(fixture());
@@ -149,7 +224,8 @@ void malformedAndBudgets() {
     failedLoadPreserves("{\"version\":2," + valid.substr(1), "Duplicate schema keys");
     failedLoadPreserves(std::string(34, '[') + "0" + std::string(34, ']'), "Excessive nesting");
     rejects([](Json& data) { data["format"] = "ForeignCapture"; }, "Foreign schema");
-    rejects([](Json& data) { data["version"] = 3; }, "Future version");
+    rejects([](Json& data) { data["version"] = 4; }, "Future version");
+    rejects([](Json& data) { data["version"] = 3; }, "Missing graph in version 3");
     rejects([](Json& data) { data["version"] = 2.0; }, "Floating point schema version");
     rejects([](Json& data) { data["supportsReplay"] = true; }, "Unsupported replay claim");
     rejects([](Json& data) { data["containsImagePayloads"] = false; }, "Metadata-only payload declaration");
@@ -219,7 +295,7 @@ void malformedAndBudgets() {
 
 int main() {
     try {
-        roundtrip(); malformedAndBudgets();
+        roundtrip(); graphRoundtripAndRejection(); malformedAndBudgets();
         std::cout << "Frame capture metadata tests passed (" << checks << " checks).\n";
         return 0;
     } catch (const std::exception& error) {

@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
@@ -21,11 +22,13 @@ constexpr std::string_view schema = "RestArtEngine.FrameInspector.Capture";
 
 [[noreturn]] void fail(const std::string& reason) { throw std::runtime_error(reason); }
 void require(bool condition, const std::string& reason) { if (!condition) fail(reason); }
-void fields(const Json& object, std::initializer_list<const char*> names, const char* context) {
+void fields(const Json& object, std::initializer_list<const char*> names, const char* context,
+            std::initializer_list<const char*> extra = {}) {
     require(object.is_object(), std::string(context) + " must be an object.");
-    for (const auto* name : names)
-        require(object.contains(name), std::string(context) + " is missing field '" + name + "'.");
-    require(object.size() == names.size(), std::string(context) + " contains unrecognized fields.");
+    for (const auto& group : {names, extra})
+        for (const auto* name : group)
+            require(object.contains(name), std::string(context) + " is missing field '" + name + "'.");
+    require(object.size() == names.size() + extra.size(), std::string(context) + " contains unrecognized fields.");
 }
 const Json& array(const Json& value, std::size_t maximum, const char* name) {
     require(value.is_array(), std::string(name) + " must be an array.");
@@ -144,12 +147,21 @@ RenderPassTiming decodePass(const Json& value) {
     return result;
 }
 Json encodeBinding(const RenderResourceBinding& binding) {
-    return {{"stage", binding.stage}, {"kind", binding.kind}, {"name", binding.name}, {"format", binding.format},
+    Json data{{"stage", binding.stage}, {"kind", binding.kind}, {"name", binding.name}, {"format", binding.format},
         {"slot", binding.slot}, {"width", binding.width}, {"height", binding.height}, {"layer", binding.layer},
         {"stride", binding.stride}, {"offset", binding.offset}, {"bytes", binding.bytes}};
+    const auto& link = binding.graph;
+    if (link.resource != PipelineResource::None)
+        data["graph"] = {{"resource", link.resource}, {"load", link.load},
+            {"read", link.read ? Json(*link.read) : Json(nullptr)},
+            {"write", link.write ? Json(*link.write) : Json(nullptr)}};
+    return data;
 }
-RenderResourceBinding decodeBinding(const Json& value) {
-    fields(value, {"stage", "kind", "name", "format", "slot", "width", "height", "layer", "stride", "offset", "bytes"}, "Resource binding");
+RenderResourceBinding decodeBinding(const Json& value, bool withGraph) {
+    using Keys = std::initializer_list<const char*>;
+    const bool linked = withGraph && value.contains("graph");
+    fields(value, {"stage", "kind", "name", "format", "slot", "width", "height", "layer", "stride", "offset", "bytes"},
+        "Resource binding", linked ? Keys{"graph"} : Keys{});
     RenderResourceBinding result;
     result.stage = string(value.at("stage"), "Binding.stage");
     result.kind = string(value.at("kind"), "Binding.kind");
@@ -162,6 +174,15 @@ RenderResourceBinding decodeBinding(const Json& value) {
     result.stride = u32(value.at("stride"), "Binding.stride");
     result.offset = u32(value.at("offset"), "Binding.offset");
     result.bytes = u64(value.at("bytes"), "Binding.bytes");
+    if (linked) {
+        const auto& link = value.at("graph");
+        fields(link, {"resource", "load", "read", "write"}, "Binding.graph");
+        result.graph.resource = static_cast<PipelineResource>(u64(link.at("resource"), "Binding.graph.resource"));
+        require(result.graph.resource != PipelineResource::None, "Empty graph binding.");
+        result.graph.load = boolean(link.at("load"), "Binding.graph.load");
+        if (!link.at("read").is_null()) result.graph.read = u32(link.at("read"), "Binding.graph.read");
+        if (!link.at("write").is_null()) result.graph.write = u32(link.at("write"), "Binding.graph.write");
+    }
     return result;
 }
 Json encodeDraw(const RenderDrawEvent& event, std::size_t& constantBytes) {
@@ -181,7 +202,7 @@ Json encodeDraw(const RenderDrawEvent& event, std::size_t& constantBytes) {
         {"pipelineState", event.pipelineState}, {"viewport", event.viewport}, {"bindings", std::move(bindings)},
         {"constants", std::move(constants)}, {"detailedState", event.detailedState}};
 }
-RenderDrawEvent decodeDraw(const Json& value, std::size_t& constantBytes) {
+RenderDrawEvent decodeDraw(const Json& value, std::size_t& constantBytes, bool withGraph) {
     fields(value, {"pass", "actorId", "meshId", "materialId", "indexCount", "vertexCount", "shaderRevision", "eventId", "passIndex",
         "firstIndex", "materialSlot", "baseVertex", "command", "actorName", "meshName", "materialName", "vertexShader", "pixelShader",
         "pipelineState", "viewport", "bindings", "constants", "detailedState"}, "Draw event");
@@ -208,7 +229,8 @@ RenderDrawEvent decodeDraw(const Json& value, std::size_t& constantBytes) {
     const auto& viewport = array(value.at("viewport"), 6, "Draw.viewport");
     require(viewport.size() == 6, "Draw.viewport must contain exactly six values.");
     for (std::size_t index = 0; index < 6; ++index) result.viewport[index] = scalar(viewport[index], "Draw.viewport");
-    for (const auto& binding : array(value.at("bindings"), 256, "Draw.bindings")) result.bindings.push_back(decodeBinding(binding));
+    for (const auto& binding : array(value.at("bindings"), 256, "Draw.bindings"))
+        result.bindings.push_back(decodeBinding(binding, withGraph));
     for (const auto& constant : array(value.at("constants"), 128, "Draw.constants")) {
         fields(constant, {"stage", "name", "slot", "version", "bytes"}, "Constant binding");
         RenderConstantBinding binding;
@@ -321,6 +343,8 @@ public:
         std::size_t limit = maxEvents;
         if (name == "resources" || name == "reads" || name == "writes") limit = maxResources;
         else if (name == "passes" || name == "gpuPasses" || name == "constants") limit = maxPasses;
+        else if (name == "nodes" || name == "consumers") limit = maxGraphPasses;
+        else if (name == "versions") limit = maxResources;
         else if (name == "frames") limit = 120;
         else if (name == "bindings") limit = 256;
         else if (name == "viewport") limit = 6;
@@ -352,14 +376,125 @@ private:
     std::vector<Frame> stack_;
 };
 
+Json encodeGraph(const RenderGraph& graph) {
+    Json nodes = Json::array(), versions = Json::array(), dependencies = Json::array();
+    for (const auto& pass : graph.pipeline.passes) {
+        nodes.push_back({{"kind", pass.kind}, {"name", pass.name}, {"reads", pass.reads}, {"writes", pass.writes},
+            {"after", pass.after ? Json(*pass.after) : Json(nullptr)},
+            {"skipped", pass.skipped}, {"reason", pass.reason}});
+    }
+    for (const auto& version : graph.versions) {
+        Json consumers = Json::array();
+        for (std::uint32_t i = 0; i < graph.pipeline.passes.size(); ++i)
+            if (version.readBy(i)) consumers.push_back(i);
+        versions.push_back({{"resource", version.resource}, {"name", describePipelineResources(version.resource)},
+            {"version", version.version}, {"producer", version.producer == noGraphPass ? Json(nullptr) : Json(version.producer)},
+            {"consumers", std::move(consumers)}, {"firstUse", version.firstUse}, {"lastUse", version.lastUse},
+            {"export", toString(version.exported)}, {"initialized", version.initialized}});
+    }
+    for (const auto& edge : graph.dependencies) {
+        dependencies.push_back({{"from", edge.from}, {"to", edge.to}, {"kind", toString(edge.kind)},
+            {"resource", edge.resource}, {"version", edge.version}});
+    }
+    return {{"nodes", std::move(nodes)}, {"versions", std::move(versions)}, {"dependencies", std::move(dependencies)},
+        {"resetInputs", graph.pipeline.resetInputs}};
+}
+
+RenderGraph decodeGraph(const Json& value, const RenderFrameCapture& capture) {
+    fields(value, {"nodes", "versions", "dependencies", "resetInputs"}, "Render graph");
+    require(capture.renderPath == "Forward" || capture.renderPath == "Deferred", "Invalid graph render path.");
+    RenderPipeline pipeline;
+    pipeline.resetInputs = static_cast<PipelineResource>(u64(value.at("resetInputs"), "Graph.resetInputs"));
+    pipeline.path = capture.renderPath == "Forward" ? RenderPath::Forward : RenderPath::Deferred;
+    for (const auto& node : array(value.at("nodes"), maxGraphPasses, "Graph.nodes")) {
+        fields(node, {"kind", "name", "reads", "writes", "after", "skipped", "reason"}, "Graph node");
+        RenderPassDeclaration pass;
+        pass.kind = static_cast<RenderPassKind>(natural(node.at("kind"), UINT8_MAX, "Graph.kind"));
+        pass.name = string(node.at("name"), "Graph.name");
+        pass.reads = static_cast<PipelineResource>(u64(node.at("reads"), "Graph.reads"));
+        pass.writes = static_cast<PipelineResource>(u64(node.at("writes"), "Graph.writes"));
+        if (!node.at("after").is_null())
+            pass.after = static_cast<RenderPassKind>(natural(node.at("after"), UINT8_MAX, "Graph.after"));
+        pass.skipped = boolean(node.at("skipped"), "Graph.skipped");
+        pass.reason = string(node.at("reason"), "Graph.reason");
+        require(pass.name.size() <= 256 && pass.reason.size() <= 1024, "Graph label or reason exceeds its budget.");
+        pipeline.passes.push_back(std::move(pass));
+    }
+    auto graph = compileRenderGraph(std::move(pipeline));
+    require(graph.valid(), "Invalid render graph: " + graph.error);
+    // Rebuild every version, producer, lifetime and dependency from the
+    // bounded node list. Never use an index supplied by the file as a link.
+    // Compare canonical JSON to reject type changes such as 1.0 for an ID.
+    require(encodeGraph(graph).dump() == value.dump(), "Graph ordering, versions or dependencies disagree with its nodes.");
+    const auto& nodes = graph.pipeline.passes;
+    require(nodes.back().kind == RenderPassKind::FrameCapture, "Missing terminal capture graph node.");
+    const bool ready = capture.gpuStatus == GpuTimingStatus::Ready;
+    require(capture.gpuPasses.size() == (ready ? capture.passes.size() : 0),
+        "GPU timings do not match the recorded graph.");
+    auto remainingDropped = capture.droppedEvents;
+    std::size_t timing = 0, event = 0;
+    for (std::uint32_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        if (node.skipped || node.kind == RenderPassKind::FrameCapture) continue;
+        require(timing < capture.passes.size(), "Graph stage has no corresponding CPU pass.");
+        const auto& pass = capture.passes[timing];
+        if (ready) require(capture.gpuPasses[timing].name == node.name, "GPU timing belongs to a different graph stage.");
+        require(pass.name == node.name && pass.reads.size() == 1 && pass.writes.size() == 1 &&
+            pass.reads[0] == describePipelineResources(node.reads) && pass.writes[0] == describePipelineResources(node.writes),
+            "Graph stage and pass timing disagree.");
+        const auto begin = event;
+        while (event < capture.events.size() && capture.events[event].passIndex == timing) {
+            const auto& draw = capture.events[event++];
+            require(draw.eventId == event && draw.pass == node.name, "Draw does not belong to the recorded graph stage.");
+            for (const auto& binding : draw.bindings) {
+                if (binding.graph.resource == PipelineResource::None) continue;
+                require(binding.graph == graphBindingVersions(graph, i, binding),
+                    "Draw binding does not match its graph version.");
+            }
+        }
+        const auto count = event - begin;
+        require(count <= pass.drawCalls && pass.firstEventId == (count ? begin + 1 : 0) &&
+            pass.lastEventId == (count ? event : 0), "Invalid graph pass Draw range.");
+        const auto dropped = pass.drawCalls - count;
+        require(dropped <= remainingDropped && (!dropped || event == maxEvents), "Invalid dropped Draw count.");
+        remainingDropped -= dropped;
+        ++timing;
+    }
+    require(timing == capture.passes.size() && event == capture.events.size() && remainingDropped == 0,
+        "Orphaned graph timing or Draw.");
+    const bool finalOutputs = nodes.back().reads != PipelineResource::None;
+    std::array<std::array<PipelineResource, 2>, 2> copied{}; // Before/After (or Final), layer.
+    for (const auto& image : capture.resources) {
+        require((image.boundary == "Final") == finalOutputs && image.pass == capture.resources.front().pass,
+            "Frozen images belong to different capture targets.");
+        const auto* version = capturedVersion(graph, image);
+        require(version && version->version == image.version, "Frozen image refers to an unavailable graph version.");
+        require(image.layer == 0 || (image.logicalResource == PipelineResource::ShadowMap && image.layer == 1),
+            "Invalid graph image array layer.");
+        auto& seen = copied[image.boundary == "Before" ? 0 : 1][image.layer];
+        require(!contains(seen, image.logicalResource), "Duplicate graph image at the same copy boundary.");
+        seen |= image.logicalResource;
+        std::uint64_t boundaryEvent = 0;
+        for (const auto& pass : capture.passes) {
+            if (image.pass == pass.name && image.boundary == "Before") break;
+            if (pass.lastEventId) boundaryEvent = pass.lastEventId;
+            if (image.pass == pass.name && image.boundary == "After") break;
+        }
+        require(boundaryEvent == image.eventId, "Frozen image refers to an inconsistent event boundary.");
+    }
+    return graph;
+}
+
 RenderFrameCapture decode(const Json& value) {
+    using Keys = std::initializer_list<const char*>;
+    const auto version = u32(value.at("version"), "Capture.version");
+    require(version == 2 || version == 3, "Unsupported capture metadata version; expected version 2 or 3.");
     fields(value, {"format", "version", "supportsReplay", "containsImagePayloads", "valid", "frameId", "shaderRevision", "renderPath",
         "cpuSubmitMs", "resources", "events", "status", "metadataOnlyExport", "backend", "width", "height", "nearPlane", "farPlane",
         "orthographic", "offline", "passes", "cpuTrace", "droppedEvents", "materialShaderSource", "pipelineShaderSource",
-        "gpuFrameId", "gpuStatus", "gpuTotalMs", "gpuPasses"}, "Capture metadata");
+        "gpuFrameId", "gpuStatus", "gpuTotalMs", "gpuPasses"}, "Capture metadata",
+        version == 3 ? Keys{"renderGraph"} : Keys{});
     require(string(value.at("format"), "Capture.format") == schema, "Unrecognized capture metadata schema.");
-    require(natural(value.at("version"), std::numeric_limits<std::uint32_t>::max(), "Capture.version") == 2,
-        "Unsupported capture metadata version; expected version 2.");
     require(!boolean(value.at("supportsReplay"), "Capture.supportsReplay"), "Replay captures are not supported.");
     require(boolean(value.at("containsImagePayloads"), "Capture.containsImagePayloads"), "Capture bundle payload declaration is required.");
     require(!boolean(value.at("metadataOnlyExport"), "Capture.metadataOnlyExport"), "Metadata-only exports are not capture bundles.");
@@ -394,7 +529,8 @@ RenderFrameCapture decode(const Json& value) {
     for (const auto& pass : array(value.at("gpuPasses"), maxPasses, "Capture.gpuPasses")) result.gpuPasses.push_back(decodePass(pass));
     std::uint64_t resourceBytes = 0;
     for (const auto& resource : array(value.at("resources"), maxResources, "Capture.resources")) {
-        fields(resource, {"name", "format", "width", "height", "bytes", "pass", "boundary", "layer", "displayKind", "eventId"}, "Captured resource");
+        fields(resource, {"name", "format", "width", "height", "bytes", "pass", "boundary", "layer", "displayKind", "eventId"},
+            "Captured resource", version == 3 ? Keys{"logicalResource", "version"} : Keys{});
         CapturedRenderResource item;
         item.name = string(resource.at("name"), "Resource.name");
         item.format = string(resource.at("format"), "Resource.format");
@@ -412,6 +548,10 @@ RenderFrameCapture decode(const Json& value) {
         item.layer = u32(resource.at("layer"), "Resource.layer");
         item.displayKind = static_cast<std::uint32_t>(natural(resource.at("displayKind"), 5, "Resource.displayKind"));
         item.eventId = u64(resource.at("eventId"), "Resource.eventId");
+        if (version == 3) {
+            item.logicalResource = static_cast<PipelineResource>(u64(resource.at("logicalResource"), "Resource.logicalResource"));
+            item.version = u32(resource.at("version"), "Resource.version");
+        }
         result.resources.push_back(std::move(item));
     }
     if (!result.resources.empty()) {
@@ -420,9 +560,11 @@ RenderFrameCapture decode(const Json& value) {
     }
     for (const auto& pass : array(value.at("passes"), maxPasses, "Capture.passes")) result.passes.push_back(decodePass(pass));
     std::size_t constantBytes = 0;
-    for (const auto& event : array(value.at("events"), maxEvents, "Capture.events")) result.events.push_back(decodeDraw(event, constantBytes));
+    for (const auto& event : array(value.at("events"), maxEvents, "Capture.events"))
+        result.events.push_back(decodeDraw(event, constantBytes, version == 3));
     result.cpuTrace = decodeTrace(value.at("cpuTrace"));
     result.droppedEvents = u64(value.at("droppedEvents"), "Capture.droppedEvents");
+    if (version == 3) result.graph = decodeGraph(value.at("renderGraph"), result);
     return result;
 }
 } // namespace
@@ -434,15 +576,23 @@ std::string encodeCaptureMetadata(const RenderFrameCapture& capture) {
     require(capture.cpuTrace.events.size() <= maxEvents && capture.cpuTrace.frames.size() <= 120,
         "CPU trace exceeds its element budget.");
     Json resources = Json::array(), events = Json::array(), passes = Json::array(), gpuPasses = Json::array();
-    for (const auto& resource : capture.resources)
+    const bool withGraph = capture.graph.valid();
+    require(withGraph || (capture.graph.error.empty() && capture.graph.pipeline.passes.empty()),
+        "Cannot save a failed render graph.");
+    for (const auto& resource : capture.resources) {
         resources.push_back({{"name", resource.name}, {"format", resource.format}, {"width", resource.width},
             {"height", resource.height}, {"bytes", resource.bytes}, {"pass", resource.pass}, {"boundary", resource.boundary},
             {"layer", resource.layer}, {"displayKind", resource.displayKind}, {"eventId", resource.eventId}});
+        if (withGraph) {
+            resources.back()["logicalResource"] = resource.logicalResource;
+            resources.back()["version"] = resource.version;
+        }
+    }
     std::size_t constantBytes = 0;
     for (const auto& event : capture.events) events.push_back(encodeDraw(event, constantBytes));
     for (const auto& pass : capture.passes) passes.push_back(encodePass(pass));
     for (const auto& pass : capture.gpuPasses) gpuPasses.push_back(encodePass(pass));
-    Json data{{"format", std::string(schema)}, {"version", 2}, {"supportsReplay", false}, {"containsImagePayloads", true},
+    Json data{{"format", std::string(schema)}, {"version", withGraph ? 3 : 2}, {"supportsReplay", false}, {"containsImagePayloads", true},
         {"valid", capture.valid}, {"frameId", capture.frameId}, {"shaderRevision", capture.shaderRevision},
         {"renderPath", capture.renderPath}, {"cpuSubmitMs", capture.cpuSubmitMs}, {"resources", std::move(resources)},
         {"events", std::move(events)}, {"status", capture.status}, {"metadataOnlyExport", false}, {"backend", capture.backend},
@@ -452,6 +602,7 @@ std::string encodeCaptureMetadata(const RenderFrameCapture& capture) {
         {"materialShaderSource", capture.materialShaderSource}, {"pipelineShaderSource", capture.pipelineShaderSource},
         {"gpuFrameId", capture.gpuFrameId}, {"gpuStatus", encodeGpuStatus(capture.gpuStatus)}, {"gpuTotalMs", capture.gpuTotalMs},
         {"gpuPasses", std::move(gpuPasses)}};
+    if (withGraph) data["renderGraph"] = encodeGraph(capture.graph);
     (void)decode(data); // Apply the same strict value/range rules before serialization.
     auto result = data.dump();
     require(result.size() <= maxJsonBytes, "Capture metadata exceeds the 16 MiB JSON budget.");

@@ -288,7 +288,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME TraceProfilerTests COMMAND TraceProfilerTests)
     add_executable(FrameCaptureArchiveTests tests/FrameCaptureArchiveTests.cpp src/Renderer/FrameCaptureArchive.cpp)
-    add_executable(FrameCaptureMetadataTests tests/FrameCaptureMetadataTests.cpp src/Renderer/FrameCaptureMetadata.cpp)
+    add_executable(FrameCaptureMetadataTests tests/FrameCaptureMetadataTests.cpp src/Renderer/FrameCaptureMetadata.cpp
+        src/Renderer/Pipelines/ScenePipeline.cpp)
     add_executable(RuntimeDiagnosticsTests tests/RuntimeDiagnosticsTests.cpp src/Core/RuntimeDiagnostics.cpp
         src/Core/TraceProfiler.cpp src/Editor/EditorConsole.cpp)
     add_executable(RhiInspectionTests tests/RhiInspectionTests.cpp)

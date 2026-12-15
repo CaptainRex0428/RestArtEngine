@@ -1,6 +1,7 @@
 #include "RestArtEngine/Renderer/RenderFeatures.h"
 #include "RestArtEngine/Renderer/RenderPipeline.h"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -370,11 +371,14 @@ void hardwareTransport() {
     const auto transport = indexOf(pipeline, RenderPassKind::HardwareTransport);
     require(transport < pipeline.passes.size(), "Hardware transport pass missing.");
     require(transport < indexOf(pipeline, RenderPassKind::GBuffer), "Transport must precede raster shading.");
-    require(contains(passAt(pipeline, transport).writes, PipelineResource::IndirectLighting),
-        "Realtime transport must declare the indirect image it publishes.");
+    require(passAt(pipeline, transport).writes == PipelineResource::IndirectLighting,
+        "Realtime transport must declare only the indirect image it publishes.");
     require(contains(passAt(pipeline, transport + 2).reads, PipelineResource::IndirectLighting),
         "Raster lighting must declare the indirect image it consumes.");
     require(hasKind(pipeline, RenderPassKind::HardwareResolve), "Hardware resolve pass missing.");
+    require(passAt(pipeline, indexOf(pipeline, RenderPassKind::HardwareResolve)).skipped &&
+        !compileRenderGraph(pipeline).versionAt(PipelineResource::HardwareImage, static_cast<std::uint32_t>(transport), false),
+        "Realtime GI must not invent a whole-frame DXR output.");
     require(validatePipeline(pipeline).valid, "Hardware pipeline is inconsistent.");
     build.hardwareProbeGi = true;
     build.probeGridGi = true;
@@ -494,6 +498,119 @@ void antiAliasingChain() {
             } else require(!hasKind(pipeline,RenderPassKind::AntiAliasingPresent),"FXAA writes final scene directly.");
         }
     }
+}
+
+void graphScheduleAndLifetimes() {
+    using R = PipelineResource;
+    using P = RenderPassKind;
+    using D = RenderDependencyKind;
+    auto build = inputs(RenderPath::Deferred);
+    build.probeGridGi = true;
+    build.antiAliasing = build.temporalAntiAliasing = true;
+    build.selectionOutline = build.giDebugProbes = build.frameCapture = true;
+    auto graph = compileRenderGraph(buildScenePipeline(build));
+    require(graph.valid(), "Failed to compile DDGI, TAA and editor overlays: " + graph.error);
+    const auto index = [&](P kind) { return static_cast<std::uint32_t>(indexOf(graph.pipeline, kind)); };
+    const auto depends = [&](P source, P destination, D kind, R resource) {
+        return std::any_of(graph.dependencies.begin(), graph.dependencies.end(), [&](const RenderDependency& edge) {
+            return edge.kind == kind && edge.resource == resource &&
+                edge.from == index(source) && edge.to == index(destination);
+        });
+    };
+    const auto* history = graph.versionAt(R::ProbeHistory, index(P::ProbeUpdate), true);
+    const auto* next = graph.versionAt(R::ProbeHistory, index(P::ProbeUpdate), false);
+    require(history && history->version == 0 && history->producer == noGraphPass &&
+        history->firstUse == index(P::ProbeRayTrace) && history->lastUse == index(P::ProbeUpdate) &&
+        history->readBy(index(P::ProbeRayTrace)) && history->readBy(index(P::ProbeUpdate)),
+        "Probe history must be imported once and retain both readers before the update.");
+    require(next && next->version == 1 && next->producer == index(P::ProbeUpdate) &&
+        next->readBy(index(P::ProbeSpatialFilter)) && !next->readBy(index(P::ProbeUpdate)) &&
+        next->exported == RenderGraphExport::History, "Probe updates must produce a separate exported version.");
+    require(depends(P::ProbeRayTrace, P::ProbeUpdate, D::WriteAfterRead, R::ProbeHistory) &&
+        depends(P::ProbeRayTrace, P::ProbeUpdate, D::ReadAfterWrite, R::ProbeRayRadiance) &&
+        depends(P::ProbeUpdate, P::ProbeSpatialFilter, D::ReadAfterWrite, R::ProbeHistory),
+        "DDGI must order the old history reads before replacing it and filtering its new version.");
+    const auto* initial = graph.versionAt(R::SceneColor, index(P::SelectionComposite), true);
+    const auto* outlined = graph.versionAt(R::SceneColor, index(P::SelectionComposite), false);
+    const auto* final = graph.versionAt(R::SceneColor, index(P::FrameCapture), true);
+    require(initial && initial->version == 1 && initial->producer == index(P::AntiAliasingPresent) &&
+        initial->lastUse == index(P::SelectionComposite) && initial->exported == RenderGraphExport::None &&
+        outlined && outlined->version == 2 && outlined->readBy(index(P::GiDebugOverlay)) &&
+        final && final->version == 3 && final->producer == index(P::GiDebugOverlay) &&
+        final->readBy(index(P::FrameCapture)) && final->exported == RenderGraphExport::Display,
+        "Present, outline, overlay and capture must reference distinct ordered SceneColor versions.");
+    require(depends(P::AntiAliasingPresent, P::SelectionComposite, D::WriteAfterWrite, R::SceneColor) &&
+        depends(P::SelectionComposite, P::GiDebugOverlay, D::ReadAfterWrite, R::SceneColor) &&
+        depends(P::GiDebugOverlay, P::FrameCapture, D::ReadAfterWrite, R::SceneColor),
+        "Missing SceneColor read or overwrite ordering constraint.");
+    require(!graph.versionAt(R::SceneColor, index(P::AntiAliasingPresent), true) &&
+        !graph.versionAt(R::HardwareImage, 0, true) && !graph.versionAt(R::SceneDepth, noGraphPass, false),
+        "Never expose uninitialized versions or invalid graph indices.");
+    for (const auto& edge : graph.dependencies)
+        require(edge.from < edge.to && edge.to < graph.pipeline.passes.size(), "Self-edge or non-topological edge.");
+
+    // Reordering the independent shadow and G-buffer jobs also has to remap
+    // their version lifetimes and dependent lighting stage.
+    auto pipeline = buildScenePipeline(inputs(RenderPath::Deferred));
+    pipeline.passes[0].after = P::GBuffer;
+    graph = compileRenderGraph(pipeline);
+    require(graph.valid() && index(P::GBuffer) == 0 && index(P::ShadowMap) == 1 &&
+        depends(P::GBuffer, P::ShadowMap, D::Order, R::None) &&
+        depends(P::ShadowMap, P::DeferredLighting, D::ReadAfterWrite, R::ShadowMap) &&
+        graph.versionAt(R::GBufferAlbedo, 2, true)->producer == 0,
+        "Independent stages with an explicit dependency must be scheduled in executable order.");
+    pipeline.passes[0].after = P::DeferredLighting;
+    graph = compileRenderGraph(pipeline);
+    require(!graph.valid() && graph.pipeline.passes.empty() && graph.error.find("cycle") != std::string::npos &&
+        graph.error.find("Shadow map") != std::string::npos && graph.error.find("Deferred lighting") != std::string::npos,
+        "Reject a resource/order cycle with actionable stage names and no partial schedule.");
+    pipeline.passes[0].after.reset();
+    pipeline.passes.back().after = P::ProbeUpdate;
+    graph = compileRenderGraph(pipeline);
+    require(!graph.valid() && graph.pipeline.passes.empty() && graph.versions.empty() &&
+        graph.dependencies.empty() && graph.error.find("missing pass") != std::string::npos,
+        "A missing explicit prerequisite must discard even previously resolved versions.");
+    pipeline.passes.back().after.reset();
+    pipeline.passes[0].writes |= static_cast<R>(1ull << 63);
+    require(!validatePipeline(pipeline).valid, "Unmapped resource bits must be rejected.");
+}
+
+void graphFallbackAndLimits() {
+    using R = PipelineResource;
+    using P = RenderPassKind;
+    auto build = inputs(RenderPath::Forward);
+    build.hardwareTransport = build.frameCapture = true;
+    auto pipeline = buildScenePipeline(build);
+    auto& transport = pipeline.passes[indexOf(pipeline, P::HardwareTransport)];
+    transport.writes = R::None;
+    transport.reason = "Injected transport failure.";
+    require(!compileRenderGraph(pipeline).valid(), "A dependent resolve cannot read a failed producer.");
+    auto& resolve = pipeline.passes[indexOf(pipeline, P::HardwareResolve)];
+    resolve.skipped = true;
+    require(!compileRenderGraph(pipeline).valid(), "Skipped nodes cannot retain stale inputs or outputs.");
+    resolve.reads = resolve.writes = R::None;
+    resolve.reason = "Raster retained.";
+    auto graph = compileRenderGraph(pipeline);
+    const auto capture = static_cast<std::uint32_t>(indexOf(pipeline, P::FrameCapture));
+    require(graph.valid() && !graph.versionAt(R::HardwareImage, capture, true) &&
+        graph.versionAt(R::SceneColor, capture, true)->producer == indexOf(pipeline, P::ForwardGeometry) &&
+        graph.versionAt(R::SceneDepth, capture, true)->version == 2,
+        "An unavailable resolve must retain the raster color and Forward's cleared-then-loaded depth.");
+    build.capturePassBoundary = true;
+    graph = compileRenderGraph(buildScenePipeline(build));
+    require(graph.valid() && graph.pipeline.passes.back().reads == R::None &&
+        graph.versions.back().exported == RenderGraphExport::Capture,
+        "Publishing a selected boundary must not manufacture reads of final images.");
+    pipeline = buildScenePipeline(inputs(RenderPath::Deferred));
+    while (pipeline.passes.size() < maxGraphPasses) {
+        pipeline.passes.push_back({P::SelectionComposite, "Overlay " + std::to_string(pipeline.passes.size()),
+            R::SceneColor, R::SceneColor});
+    }
+    graph = compileRenderGraph(pipeline);
+    require(graph.valid() && graph.versionAt(R::SceneColor, maxGraphPasses - 1, true)->readBy(maxGraphPasses - 1),
+        "The last representable graph reader must survive full-capacity scheduling.");
+    pipeline.passes.push_back({P::SelectionComposite, "Overflow", R::SceneColor, R::SceneColor});
+    require(!compileRenderGraph(pipeline).valid(), "Reject excess stages instead of dropping timers or readers.");
 }
 
 FeatureRequests featureRequests(RenderPath path = RenderPath::Deferred) {
@@ -761,6 +878,8 @@ int main() {
         postChain();
         antiAliasingChain();
         rejectsBrokenDeclarations();
+        graphScheduleAndLifetimes();
+        graphFallbackAndLimits();
         pathAndShadowFeatures();
         hardwareFeatureLayers();
         postAndEditorFeatures();

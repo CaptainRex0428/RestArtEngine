@@ -17,7 +17,7 @@
         pendingCapture.pipelineShaderSource = sceneSource;
     }
 
-    void appendCaptureImage(const rhi::TextureHandle& source, const std::string& name,
+    void appendCaptureImage(PipelineResource logicalResource, const rhi::TextureHandle& source, const std::string& name,
         unsigned kind, const std::string& pass, const char* boundary, std::uint32_t layer = 0) {
         if (!pendingCaptureError.empty()) return;
         try {
@@ -37,6 +37,7 @@
                     : desc.format == rhi::Format::Depth32Float ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM;
             }
             CapturedRenderResource resource;
+            resource.logicalResource = logicalResource;
             resource.name = name; resource.format = desc.format == rhi::Format::RGBA16Float ? "RGBA16F"
                 : desc.format == rhi::Format::Depth32Float ? "R32_FLOAT" : "RGBA8_UNORM";
             resource.width = desc.width; resource.height = desc.height; resource.bytes = size;
@@ -52,27 +53,63 @@
         const rhi::TextureHandle& color, std::uint32_t shadowLayers) {
         if (!captureRequested || captureOptions.pass.empty() || captureOptions.pass != pass.name ||
             (before && !captureOptions.beforeAfter)) return;
-        auto resources = before ? (pass.reads | pass.writes) & captureProduced : pass.writes;
+        auto initialized = captureProduced;
+        if (aaHistoryValid) initialized |= PipelineResource::PreviousAntiAliasingHistory;
+        if (ssgiHistoryValid) initialized |= PipelineResource::ScreenSpaceHistory;
+        if (probeAtlasValid) initialized |= PipelineResource::ProbeHistory | PipelineResource::CachedWorldProbeAtlas;
+        if (worldProbeSurface) initialized |= PipelineResource::WorldProbeScene;
+        if (worldProbeRadiance && contains(pass.reads, PipelineResource::WorldProbeRadiance))
+            initialized |= PipelineResource::WorldProbeRadiance;
+        const auto resources = before ? (pass.reads | pass.writes) & initialized : pass.writes;
         const char* boundary = before ? "Before" : "After";
         const auto add = [&](PipelineResource bit, const rhi::TextureHandle& image, const char* name, unsigned kind) {
-            if (contains(resources, bit)) appendCaptureImage(image, std::string(pass.name) + " / " + boundary + " / " + name,
-                kind, std::string(pass.name), boundary);
+            if (contains(resources, bit)) appendCaptureImage(bit, image, pass.name + " / " + boundary + " / " + name,
+                kind, pass.name, boundary);
         };
         add(PipelineResource::SceneColor, color, "SceneColor", 0);
         add(PipelineResource::DepthOfFieldSource, dofSourceImage, "DepthOfFieldSource", 0);
         add(PipelineResource::SelectionMask, outline.mask(), "SelectionMask (R visible / G occluded)", 0);
         add(PipelineResource::AntiAliasingSource,aaSourceImage,"AntiAliasingSource",0);
         add(PipelineResource::AntiAliasingHistory,aaResolvedImage,"AntiAliasingHistory RGB / linear depth",0);
-        if (before && aaHistoryValid && contains(pass.reads,PipelineResource::PreviousAntiAliasingHistory))
-            appendCaptureImage(aaHistoryImages[aaHistoryRead],std::string(pass.name)+" / Before / PreviousAntiAliasingHistory",
-                0,std::string(pass.name),boundary);
+        add(PipelineResource::PreviousAntiAliasingHistory, aaHistoryImages[aaHistoryRead], "PreviousAntiAliasingHistory", 0);
         add(PipelineResource::SceneDepth, sceneDepthImage, "Depth", 4);
         add(PipelineResource::GBufferAlbedo, gbufferImages[0], "GBuffer0 Albedo / Roughness", 1);
         add(PipelineResource::GBufferNormal, gbufferImages[1], "GBuffer1 WorldNormal / Metallic", 2);
         add(PipelineResource::GBufferPosition, gbufferImages[2], "GBuffer2 WorldPosition / Valid", 3);
+        add(PipelineResource::MotionVectors, motionImage, "Previous world position / valid", 3);
+        add(PipelineResource::ScreenSpaceDirectCurrent, ssgiDirectCurrentImage, "GI linear raster base", 0);
+        add(PipelineResource::ScreenSpaceRawIndirect, ssgiRawImage, "SSGI raw indirect", 0);
+        add(PipelineResource::ScreenSpaceFilteredIndirect, ssgiFilteredImage, "SSGI filtered diffuse", 0);
+        add(PipelineResource::ScreenSpaceHistory, ssgiIndirectHistoryImage, "SSGI history", 0);
+        add(PipelineResource::ScreenSpaceRawSpecular, giStatus.usesHardwareReflections ?
+            (native12 ? nativeIndirectCopy : hardwareReflectionImage) : ssgiSpecularRawImage, "Indirect specular", 0);
+        add(PipelineResource::WorldProbeScene, worldProbeSurface, "World probe surface", 0);
+        add(PipelineResource::WorldProbeRadiance, worldProbeRadiance, "World probe radiance", 0);
+        add(PipelineResource::ProbeLinearRadiance, probeLinearImage, "Diffuse bounce source", 0);
+        add(PipelineResource::ProbeRayRadiance, probeRayImage, "Probe ray radiance", 0);
+        add(PipelineResource::ProbeHistory, probeAtlasA, "Raw probe history", 0);
+        add(PipelineResource::ProbeAtlas, giStatus.usesHardwareProbeTrace ? probeAtlasA : filteredProbeAtlas, "Probe atlas", 0);
+        add(PipelineResource::CachedWorldProbeAtlas, filteredProbeAtlas, "Cached world probe atlas", 0);
+        add(PipelineResource::ProbeDepthMoments, probeDepthAtlasImage, "Probe depth moments", 0);
         if (contains(resources, PipelineResource::ShadowMap)) for (std::uint32_t i = 0; i < shadowLayers; ++i)
-            appendCaptureImage(shadowImage, std::string(pass.name) + " / " + boundary + " / Shadow Depth layer " + std::to_string(i),
-                5, std::string(pass.name), boundary, i);
+            appendCaptureImage(PipelineResource::ShadowMap, shadowImage, pass.name + " / " + boundary + " / Shadow Depth layer " + std::to_string(i),
+                5, pass.name, boundary, i);
+        // Import the DXR image only when requested. Never retain a borrowed
+        // transport attachment in the snapshot, even on the native queue.
+        try {
+            if (contains(resources, PipelineResource::HardwareImage)) {
+                const auto size = hardwareRayTracing->nativeOutputSize();
+                auto image = native12 ? native12->importTexture(hardwareRayTracing->nativeOutput(),
+                    {size.first, size.second, 1, rhi::Format::RGBA8Unorm, false, "DXR output"},
+                    D3D12_RESOURCE_STATE_COPY_SOURCE) :
+                    d3d11::importTexture(*rhiDevice, hardwareRayTracing->output(), "DXR output");
+                add(PipelineResource::HardwareImage, image, "DXR output", 0);
+            }
+            if (contains(resources, PipelineResource::IndirectLighting)) {
+                add(PipelineResource::IndirectLighting, native12 ? nativeIndirectCopy : hybridIndirectImage,
+                    "DXR indirect lighting", 0);
+            }
+        } catch (const std::exception& e) { pendingCaptureError = e.what(); }
     }
 
     bool copyFrameCapture(const SceneSettings& settings, std::string& error) {
@@ -80,18 +117,28 @@
         rae::diagnostics::TraceScope trace("Frame capture copy", "Renderer CPU");
         if (captureOptions.pass.empty()) {
             const auto color = settings.editorViewport || settings.offscreenTarget ? sceneColorImage : swapchainImage;
-            appendCaptureImage(color, "SceneColor (after viewport debug / outline)", 0, "Final outputs", "Final");
+            appendCaptureImage(PipelineResource::SceneColor, color, "SceneColor (after viewport debug / outline)", 0, "Final outputs", "Final");
             if (settings.path == RenderPath::Deferred) {
                 const char* names[] = {"GBuffer0: Albedo.rgb / Roughness.a", "GBuffer1: WorldNormal.xyz / Metallic.a", "GBuffer2: WorldPosition.xyz / Valid.a"};
-                for (std::size_t i = 0; i < 3; ++i) appendCaptureImage(gbufferImages[i], names[i], static_cast<unsigned>(i + 1), "Final outputs", "Final");
+                constexpr PipelineResource bits[] = {PipelineResource::GBufferAlbedo, PipelineResource::GBufferNormal, PipelineResource::GBufferPosition};
+                for (std::size_t i = 0; i < 3; ++i) appendCaptureImage(bits[i], gbufferImages[i], names[i], static_cast<unsigned>(i + 1), "Final outputs", "Final");
             }
-            appendCaptureImage(sceneDepthImage, "Depth (raw device depth; preview linear 0..100m)", 4, "Final outputs", "Final");
+            appendCaptureImage(PipelineResource::SceneDepth, sceneDepthImage, "Depth (raw device depth; preview linear 0..100m)", 4, "Final outputs", "Final");
+        }
+        if (pendingCaptureError.empty()) for (auto& image : pendingCapture.resources) {
+            const auto* version = capturedVersion(diagnosticFrame.graph, image);
+            if (!version) {
+                pendingCaptureError = "No graph version for " + image.name;
+                break;
+            }
+            image.version = version->version;
         }
         if (pendingCaptureError.empty() && pendingTextures.empty()) pendingCaptureError = "Selected pass did not produce any supported attachment in this frame.";
         if (!pendingCaptureError.empty()) { error = pendingCaptureError; pendingTextures.clear(); return false; }
         pendingCapture.cpuSubmitMs = diagnosticFrame.cpuSubmitMs;
         pendingCapture.events = diagnosticFrame.events;
         pendingCapture.passes = diagnosticFrame.passes;
+        pendingCapture.graph = diagnosticFrame.graph;
         pendingCapture.droppedEvents = diagnosticFrame.droppedEvents;
         pendingCapture.gpuStatus = gpuQueriesUnavailable ? GpuTimingStatus::Unavailable : GpuTimingStatus::Pending;
         pendingCapture.gpuFrameId = gpuQueriesUnavailable ? 0 : pendingCapture.frameId;
@@ -99,7 +146,7 @@
         pendingCapture.valid = true;
         pendingCapture.status = captureOptions.pass.empty()
             ? "Captured final pass outputs. Select a draw to inspect its recorded state; images are not per-draw replay."
-            : "Captured selected pass boundaries. Before images include only resources initialized earlier in this frame. No event replay.";
+            : "Captured selected pass boundaries. Before images include initialized inputs and earlier outputs. No event replay.";
         retireCapturedTextures();
         capture = std::move(pendingCapture); capturedTextures = std::move(pendingTextures);
         captureBytes = pendingCaptureBytes;

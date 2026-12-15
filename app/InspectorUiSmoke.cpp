@@ -259,6 +259,12 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         frame("profiler_timeline_interaction");
         require(renderedText.find("CPU thread timeline") != std::string::npos,
             "Real timeline header expansion did not show CPU tracks.");
+        clickControl("Live render graph");
+        locate(diagnosticWindow(), ImHashStr("##Graph stage", 0, tabSeed()));
+        frame("profiler_live_graph");
+        require(renderedText.find("resource versions") != std::string::npos && renderer.diagnosticsFrame().graph.valid(),
+            "The live graph did not describe the active main scene.");
+        clickControl("Live render graph");
 
         diagnostics::runtimeDiagnostics().log(diagnostics::MessageSeverity::Info, "Inspector UI fixture", "INSPECTOR_INFO_ONLY_TOKEN");
         diagnostics::runtimeDiagnostics().log(diagnostics::MessageSeverity::Error, "Inspector UI fixture",
@@ -281,6 +287,26 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
                 frame("inspector_pixel_" + suffix + "_" + width);
                 require(renderedText.find("RGBA =") != std::string::npos,
                     "The actual captured-pixel control did not display a GPU numeric sample.");
+                clickControl("Captured render graph");
+                clickControl("Trace selected image");
+                locate(diagnosticWindow(), ImHashStr("Next consumer", 0, tabSeed()));
+                frame("inspector_graph_" + suffix + "_" + width);
+                require(renderedText.find("writes SceneColor v") != std::string::npos &&
+                    renderedText.find("Consumers:") != std::string::npos,
+                    "Tracing the frozen color did not select its producing version.");
+                clickControl("Next consumer");
+                frame("inspector_graph_consumer_" + suffix + "_" + width);
+                require(renderedText.find("reads SceneColor v") != std::string::npos,
+                    "The graph did not navigate to a real consumer of the selected version.");
+                clickControl("Go to producer");
+                clickControl("Scheduling constraints");
+                frame("inspector_graph_edges_" + suffix + "_" + width);
+                require(renderedText.find("writes SceneColor v") != std::string::npos &&
+                    renderedText.find("RAW reads an earlier write") != std::string::npos,
+                    "Failed to navigate back to the producer or reveal its ordering constraints.");
+                clickControl("Scheduling constraints");
+                clickControl("Show frozen image");
+                clickControl("Captured render graph");
                 show(editor::DiagnosticsTab::Runtime, size);
                 frame("runtime_" + suffix + "_" + width);
                 require(renderedText.find("Runtime and graphics validation") != std::string::npos &&
@@ -317,6 +343,25 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         frame("inspector_selected_draw");
         require(renderedText.find("Selected draw state") != std::string::npos && renderedText.find("Vertex shader:") != std::string::npos,
             "Clicking a recorded Draw did not show its actual pipeline and Shader state.");
+        const auto outputBinding = std::find_if(detailed->bindings.begin(), detailed->bindings.end(),
+            [](const auto& binding) { return binding.graph.write.has_value(); });
+        require(outputBinding != detailed->bindings.end(), "The selected Draw has no recorded graph output.");
+        const auto outputName = renderer::describePipelineResources(outputBinding->graph.resource);
+        const auto outputVersion = "v" + std::to_string(*outputBinding->graph.write);
+        clickControl("Bound resources");
+        ImGui::SetScrollY(diagnosticWindow(), diagnosticWindow()->Scroll.y + 140); frame();
+        frame("inspector_bound_versions");
+        require(renderedText.find("Graph version") != std::string::npos &&
+            renderedText.find("write " + outputVersion) != std::string::npos,
+            "The binding table did not show the selected Draw's output version.");
+        clickControl("Bound resources");
+        clickControl("Captured render graph");
+        clickControl("Trace selected Draw");
+        locate(diagnosticWindow(), ImHashStr("Next consumer", 0, tabSeed()));
+        frame("inspector_graph_draw");
+        require(renderedText.find("writes " + outputName + " " + outputVersion) != std::string::npos,
+            "Tracing a Draw must select its recorded graph attachment and version.");
+        clickControl("Captured render graph");
         clickControl("Constant buffer contents");
         const int firstConstant = 0;
         const auto constantParent = ImHashStr("Constant buffer contents", 0, tabSeed());
@@ -386,6 +431,8 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         report["actorCount"] = editor.world().actors.size();
         report["undoUnchanged"] = true;
         report["captureAndPixelWidgets"] = true;
+        report["graphNavigation"] = true;
+        report["graphBindingAndDrawNavigation"] = true;
         report["realDrawAndConstantSelection"] = true;
         report["outlineShaderFilterAndSelection"] = true;
         report["keyboardIsolation"] = true;
@@ -394,7 +441,7 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         std::ofstream manifest(output / "inspector-ui-report.json", std::ios::binary);
         manifest << report.dump(2); manifest.close();
         require(manifest.good(), "Cannot write the UI evidence report.");
-        std::cout << "PASS: Inspector UI actual three tabs, both themes and widths, CPU timeline, frozen pixels, Draw/constants/source widgets and keyboard isolation; graphics errors=0.\n";
+        std::cout << "PASS: Inspector UI three tabs, both themes and widths, CPU timeline, frozen pixels, graph and binding navigation, Draw/constants/source widgets and keyboard isolation. Graphics errors=0.\n";
         error.clear();
         return true;
     } catch (const std::exception& exception) {

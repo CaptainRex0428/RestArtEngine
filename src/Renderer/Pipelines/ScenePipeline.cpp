@@ -1,6 +1,8 @@
 #include <RestArtEngine/Renderer/RenderPipeline.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <utility>
 
@@ -110,7 +112,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
     const auto rasterColor = inputs.antiAliasing ? PipelineResource::AntiAliasingSource : PipelineResource::SceneColor;
     const auto add = [&pipeline](RenderPassKind kind, std::string_view name,
                                  PipelineResource reads, PipelineResource writes) {
-        pipeline.passes.push_back({kind, name, reads, writes});
+        pipeline.passes.push_back({kind, std::string(name), reads, writes});
     };
 
     // Resources consumed by whichever direct-lighting stage runs. Analytic
@@ -131,13 +133,14 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
             PipelineResource::None, PipelineResource::ShadowMap);
 
     if (inputs.hardwareTransport) {
-        PipelineResource writes = inputs.hardwareReflection || inputs.hardwareProbeGi
+        PipelineResource writes = inputs.hardwareReflection || inputs.hardwareProbeGi || inputs.realtimeIndirect
             ? PipelineResource::None : PipelineResource::HardwareImage;
         if (inputs.realtimeIndirect) writes |= PipelineResource::IndirectLighting;
         if (inputs.hardwareProbeGi) writes |= PipelineResource::ProbeAtlas | PipelineResource::ProbeDepthMoments;
         if (inputs.hardwareReflection) writes |= PipelineResource::ScreenSpaceRawSpecular;
-        add(RenderPassKind::HardwareTransport, "Hardware ray tracing transport",
-            PipelineResource::None, writes);
+        const auto label = inputs.hardwareProbeGi || inputs.hardwareReflection ? "DXR handoff / raster queue" :
+            (inputs.realtimeIndirect ? "DXR realtime GI transport / resolve" : "DXR hardware scene");
+        add(RenderPassKind::HardwareTransport, label, PipelineResource::None, writes);
     }
 
     const bool cachedWorldProbes = inputs.worldProbeGi && inputs.worldProbeAtlasCached && !inputs.worldProbeLightingDirty;
@@ -176,7 +179,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
         const bool filterDiffuse = (inputs.probeFallbackGi || hybrid) && inputs.screenSpaceDiffuse;
         if (inputs.screenSpaceGi) {
             PipelineResource traceReads =
-                PipelineResource::SceneDepth | PipelineResource::GBufferNormal |
+                PipelineResource::GBufferNormal |
                 PipelineResource::GBufferPosition | PipelineResource::ProbeLinearRadiance;
             traceReads |= PipelineResource::MotionVectors | PipelineResource::ScreenSpaceHistory;
             if (inputs.probeFallbackGi) traceReads = traceReads | PipelineResource::ProbeAtlas;
@@ -201,7 +204,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
             PipelineResource compositeReads =
                 PipelineResource::ScreenSpaceDirectCurrent |
                 (filterDiffuse ? PipelineResource::ScreenSpaceFilteredIndirect : PipelineResource::ScreenSpaceRawIndirect) |
-                PipelineResource::ScreenSpaceHistory | PipelineResource::SceneDepth |
+                PipelineResource::ScreenSpaceHistory |
                 PipelineResource::MotionVectors |
                 PipelineResource::GBufferAlbedo | PipelineResource::GBufferNormal |
                 PipelineResource::GBufferPosition | worldReflectionReads;
@@ -227,9 +230,9 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
         // The background writes the first colour; geometry draws on top of it,
         // so SceneColor is both an input and an output of the geometry pass.
         add(RenderPassKind::ForwardBackground, "Forward background",
-            PipelineResource::None, rasterColor);
+            PipelineResource::None, rasterColor | PipelineResource::SceneDepth);
         add(RenderPassKind::ForwardGeometry, "Forward geometry / debug",
-            directLightingReads | rasterColor,
+            directLightingReads | rasterColor | PipelineResource::SceneDepth,
             rasterColor | PipelineResource::SceneDepth);
     }
 
@@ -237,9 +240,18 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
     // DDGI and SSGI consume hardware probe or reflection resources in their
     // raster composite, while a resolved path-traced image replaces raster colour.
     if (inputs.hardwareTransport && !inputs.hardwareProbeGi && !inputs.hardwareReflection &&
-        !inputs.screenSpaceGi)
-        add(RenderPassKind::HardwareResolve, "Hardware image resolve",
-            PipelineResource::HardwareImage, rasterColor);
+        !inputs.screenSpaceGi) {
+        if (inputs.realtimeIndirect) {
+            // ResolveRealtimeGi publishes the indirect texture only. A previous
+            // full-frame allocation is not a product of the current dispatch.
+            pipeline.passes.push_back({RenderPassKind::HardwareResolve, "Hardware image resolve",
+                PipelineResource::None, PipelineResource::None, {}, true,
+                "Realtime indirect lighting is composited during raster shading."});
+        } else {
+            add(RenderPassKind::HardwareResolve, "Hardware image resolve",
+                PipelineResource::HardwareImage, rasterColor);
+        }
+    }
 
     if (inputs.depthOfField) {
         add(RenderPassKind::DepthOfFieldCopy, "Depth of field source copy",
@@ -270,7 +282,7 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
 
     if (inputs.giDebugProbes && inputs.updateProbeGrid) {
         add(RenderPassKind::GiDebugOverlay, "GI probe debug overlay",
-            PipelineResource::SceneDepth | diffuseAtlas, PipelineResource::SceneColor);
+            PipelineResource::SceneColor | PipelineResource::SceneDepth | diffuseAtlas, PipelineResource::SceneColor);
     }
 
     if (inputs.frameCapture) {
@@ -278,13 +290,30 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
         if (inputs.path == RenderPath::Deferred)
             reads |= PipelineResource::GBufferAlbedo | PipelineResource::GBufferNormal |
                 PipelineResource::GBufferPosition;
-        add(RenderPassKind::FrameCapture, "Frame capture", reads, PipelineResource::FrameCapture);
+        // Selected pass images were copied at that boundary. The terminal
+        // transaction publishes them without reading the final attachments.
+        add(RenderPassKind::FrameCapture, "Frame capture",
+            inputs.capturePassBoundary ? PipelineResource::None : reads, PipelineResource::FrameCapture);
     }
     return pipeline;
 }
 
-PipelineValidation validatePipeline(const RenderPipeline& pipeline) {
+namespace {
+
+constexpr auto knownResources = [] {
+    PipelineResource mask = PipelineResource::None;
+    for (const auto& item : resourceNames) mask |= item.resource;
+    return mask;
+}();
+
+PipelineValidation validateDeclarations(const RenderPipeline& pipeline) {
     PipelineValidation result;
+    if (pipeline.passes.size() > maxGraphPasses) return {false, "Render graph exceeds the pass budget."};
+    if (pipeline.path != RenderPath::Forward && pipeline.path != RenderPath::Deferred)
+        return {false, "Unknown render path."};
+    if (!contains(PipelineResource::PreviousAntiAliasingHistory | PipelineResource::ScreenSpaceHistory |
+            PipelineResource::ProbeHistory, pipeline.resetInputs))
+        return {false, "Only imported temporal histories can be reset."};
     if (pipeline.passes.empty()) {
         result.valid = false;
         result.error = "the pipeline declares no passes.";
@@ -299,31 +328,43 @@ PipelineValidation validatePipeline(const RenderPipeline& pipeline) {
     names.reserve(pipeline.passes.size());
     for (std::size_t index = 0; index < pipeline.passes.size(); ++index) {
         const auto& pass = pipeline.passes[index];
-        const std::string prefix = "pass " + std::to_string(index + 1) + " ('" +
-            std::string(pass.name) + "') ";
+        const auto prefix = [&] { return "pass " + std::to_string(index + 1) + " ('" + pass.name + "') "; };
+        if (std::string_view(toString(pass.kind)) == "Unknown")
+            return {false, prefix() + "has an unknown stage kind."};
+        if (!contains(knownResources, pass.reads | pass.writes))
+            return {false, prefix() + "declares an unknown resource bit."};
+        if (pass.kind == RenderPassKind::FrameCapture && index + 1 != pipeline.passes.size())
+            return {false, prefix() + "must be the terminal capture transaction."};
         if (pass.name.empty()) {
             result.valid = false;
-            result.error = prefix + "has no diagnostic name.";
+            result.error = prefix() + "has no diagnostic name.";
             return result;
         }
         for (const auto existing : names) {
             if (existing == pass.name) {
                 result.valid = false;
-                result.error = prefix + "reuses the pass name '" + std::string(pass.name) + "'.";
+                result.error = prefix() + "reuses the pass name '" + pass.name + "'.";
                 return result;
             }
         }
         names.push_back(pass.name);
-        if (pass.writes == PipelineResource::None) {
+        if (pass.skipped) {
+            if (pass.reason.empty() || (pass.reads | pass.writes) != PipelineResource::None ||
+                pass.kind == RenderPassKind::FrameCapture)
+                return {false, prefix() + "has an inconsistent skip reason or resource usage."};
+            continue;
+        }
+        if (pass.writes == PipelineResource::None &&
+            (pass.kind != RenderPassKind::HardwareTransport || pass.reason.empty())) {
             result.valid = false;
-            result.error = prefix + "writes no GPU resource.";
+            result.error = prefix() + "writes no GPU resource.";
             return result;
         }
         const auto missing = static_cast<std::uint64_t>(pass.reads) &
             ~static_cast<std::uint64_t>(available);
         if (missing != 0) {
             result.valid = false;
-            result.error = prefix + "reads " +
+            result.error = prefix() + "reads " +
                 describePipelineResources(static_cast<PipelineResource>(missing)) +
                 " before any earlier pass produces it.";
             return result;
@@ -331,13 +372,13 @@ PipelineValidation validatePipeline(const RenderPipeline& pipeline) {
         if (isForwardOnly(pass.kind)) {
             if (pipeline.path == RenderPath::Deferred) {
                 result.valid = false;
-                result.error = prefix + "is a Forward pass inside a Deferred pipeline.";
+                result.error = prefix() + "is a Forward pass inside a Deferred pipeline.";
                 return result;
             }
         }
         if (isDeferredOnly(pass.kind) && pipeline.path == RenderPath::Forward) {
             result.valid = false;
-            result.error = prefix + "is a Deferred pass inside a Forward pipeline.";
+            result.error = prefix() + "is a Deferred pass inside a Forward pipeline.";
             return result;
         }
         switch (pass.kind) {
@@ -372,6 +413,197 @@ PipelineValidation validatePipeline(const RenderPipeline& pipeline) {
         result.error = "the Forward pipeline declares no geometry pass.";
     }
     return result;
+}
+
+using Prerequisites = std::array<std::uint64_t, maxGraphPasses>;
+
+// Every access binds to the most recent logical version. In particular, a
+// load-and-store pass reads vN before it publishes vN+1, never its own output.
+// Readers keep the previous contents alive until the next overwrite is safe.
+void buildDependencies(RenderGraph& graph, Prerequisites& prerequisites) {
+    const auto& passes = graph.pipeline.passes;
+    std::array<std::uint32_t, 64> current;
+    current.fill(noGraphPass);
+    auto& versions = graph.versions;
+    const auto edge = [&](std::uint32_t from, std::uint32_t to, RenderDependencyKind kind,
+                          const RenderResourceVersion& value = {}) {
+        prerequisites[to] |= 1ull << from;
+        graph.dependencies.push_back({from, to, kind, value.resource, value.version});
+    };
+    for (std::uint32_t index = 0; index < passes.size(); ++index) {
+        const auto& pass = passes[index];
+        if (pass.after) {
+            std::uint32_t predecessor = noGraphPass;
+            for (std::uint32_t i = 0; i < passes.size(); ++i) {
+                if (passes[i].kind != *pass.after) continue;
+                if (predecessor != noGraphPass) {
+                    graph.error = pass.name + " has an ambiguous ordering dependency on " + toString(*pass.after) + ".";
+                    return;
+                }
+                predecessor = i;
+            }
+            if (predecessor == noGraphPass) {
+                graph.error = pass.name + " requires a missing pass: " + toString(*pass.after) + ".";
+                return;
+            }
+            edge(predecessor, index, RenderDependencyKind::Order);
+        }
+        auto mask = static_cast<std::uint64_t>(pass.reads | pass.writes);
+        while (mask) {
+            const unsigned bit = std::countr_zero(mask);
+            const auto resource = static_cast<PipelineResource>(1ull << bit);
+            mask &= mask - 1;
+            auto& latest = current[bit];
+            if (contains(pass.reads, resource)) {
+                if (latest == noGraphPass) {
+                    // validateDeclarations has already rejected missing
+                    // producers unless this is an imported frame input.
+                    latest = static_cast<std::uint32_t>(versions.size());
+                    versions.push_back({resource, 0, noGraphPass, index, index});
+                    versions.back().initialized = !contains(graph.pipeline.resetInputs, resource);
+                }
+                auto& input = versions[latest];
+                if (input.producer != noGraphPass)
+                    edge(input.producer, index, RenderDependencyKind::ReadAfterWrite, input);
+                input.readers |= 1ull << index;
+                input.lastUse = index;
+            }
+            if (!contains(pass.writes, resource)) continue;
+            std::uint32_t next = 1;
+            if (latest != noGraphPass) {
+                const auto& previous = versions[latest];
+                next = previous.version + 1;
+                if (previous.producer != noGraphPass)
+                    edge(previous.producer, index, RenderDependencyKind::WriteAfterWrite, previous);
+                for (auto readers = previous.readers & ~(1ull << index); readers; readers &= readers - 1)
+                    edge(std::countr_zero(readers), index, RenderDependencyKind::WriteAfterRead, previous);
+            }
+            latest = static_cast<std::uint32_t>(versions.size());
+            versions.push_back({resource, next, index, index, index});
+        }
+        if (pass.kind == RenderPassKind::FrameCapture) {
+            // Snapshot publication also freezes command/event metadata for
+            // passes which are not producers of the selected images.
+            for (std::uint32_t i = 0; i < index; ++i)
+                if (!(prerequisites[index] & (1ull << i))) edge(i, index, RenderDependencyKind::Order);
+        }
+    }
+    for (const auto latest : current) {
+        if (latest == noGraphPass) continue;
+        auto& value = versions[latest];
+        if (value.producer == noGraphPass) continue;
+        switch (value.resource) {
+        case PipelineResource::SceneColor: value.exported = RenderGraphExport::Display; break;
+        case PipelineResource::FrameCapture: value.exported = RenderGraphExport::Capture; break;
+        case PipelineResource::AntiAliasingHistory:
+        case PipelineResource::ScreenSpaceHistory:
+        case PipelineResource::ProbeHistory:
+        case PipelineResource::WorldProbeRadiance:
+            value.exported = RenderGraphExport::History;
+            break;
+        case PipelineResource::ProbeAtlas:
+            if (contains(passes[value.producer].reads, PipelineResource::WorldProbeScene))
+                value.exported = RenderGraphExport::History;
+            break;
+        default: break;
+        }
+    }
+}
+
+} // namespace
+
+RenderGraph compileRenderGraph(RenderPipeline pipeline) {
+    RenderGraph graph;
+    const auto validation = validateDeclarations(pipeline);
+    if (!validation.valid) {
+        graph.error = validation.error;
+        return graph;
+    }
+    graph.pipeline = std::move(pipeline);
+    auto& passes = graph.pipeline.passes;
+    graph.versions.reserve(passes.size() * 3);
+    graph.dependencies.reserve(passes.size() * 3);
+    Prerequisites prerequisites{};
+    buildDependencies(graph, prerequisites);
+    if (!graph.error.empty()) {
+        RenderGraph failed;
+        failed.error = std::move(graph.error);
+        return failed;
+    }
+
+    // Stable topological sort. Equal-priority independent jobs retain their
+    // registration order, so adding diagnostics does not perturb GPU work.
+    std::array<std::uint32_t, maxGraphPasses> order{};
+    std::uint64_t ready = 0;
+    bool reordered = false;
+    for (std::uint32_t slot = 0; slot < passes.size(); ++slot) {
+        std::uint32_t selected = noGraphPass;
+        for (std::uint32_t i = 0; i < passes.size(); ++i) {
+            if (!(ready & (1ull << i)) && !(prerequisites[i] & ~ready)) {
+                selected = i;
+                break;
+            }
+        }
+        if (selected == noGraphPass) {
+            RenderGraph failed;
+            failed.error = "Render graph dependency cycle blocks:";
+            for (std::uint32_t i = 0; i < passes.size(); ++i)
+                if (!(ready & (1ull << i))) failed.error += " " + passes[i].name;
+            return failed;
+        }
+        ready |= 1ull << selected;
+        order[slot] = selected;
+        reordered |= selected != slot;
+    }
+    if (reordered) {
+        auto unsorted = std::move(passes);
+        passes.clear();
+        passes.reserve(unsorted.size());
+        for (std::uint32_t i = 0; i < unsorted.size(); ++i)
+            passes.push_back(std::move(unsorted[order[i]]));
+        // Publish lifetimes and every edge in execution coordinates.
+        graph.versions.clear();
+        graph.dependencies.clear();
+        prerequisites.fill(0);
+        buildDependencies(graph, prerequisites);
+    }
+    return graph;
+}
+
+PipelineValidation validatePipeline(const RenderPipeline& pipeline) {
+    auto graph = compileRenderGraph(pipeline);
+    return {graph.valid(), std::move(graph.error)};
+}
+
+const RenderResourceVersion* RenderGraph::versionAt(
+    PipelineResource resource, std::uint32_t pass, bool before) const noexcept {
+    if (pass >= pipeline.passes.size() || pipeline.passes[pass].skipped) return nullptr;
+    for (auto it = versions.rbegin(); it != versions.rend(); ++it) {
+        if (it->resource != resource || it->firstUse > pass) continue;
+        if (before && it->producer == pass) continue;
+        return &*it;
+    }
+    return nullptr;
+}
+
+const char* toString(RenderDependencyKind kind) noexcept {
+    switch (kind) {
+    case RenderDependencyKind::ReadAfterWrite: return "RAW";
+    case RenderDependencyKind::WriteAfterRead: return "WAR";
+    case RenderDependencyKind::WriteAfterWrite: return "WAW";
+    case RenderDependencyKind::Order: return "Order";
+    }
+    return "Unknown";
+}
+
+const char* toString(RenderGraphExport target) noexcept {
+    switch (target) {
+    case RenderGraphExport::Display: return "Display";
+    case RenderGraphExport::History: return "History";
+    case RenderGraphExport::Capture: return "Capture";
+    case RenderGraphExport::None: return "None";
+    }
+    return "Unknown";
 }
 
 std::string describePipeline(const RenderPipeline& pipeline) {

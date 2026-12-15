@@ -1,10 +1,12 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <array>
 #include <RestArtEngine/Core/TraceProfiler.h>
+#include <RestArtEngine/Renderer/RenderPipeline.h>
 
 namespace rae::renderer {
 
@@ -30,11 +32,49 @@ struct RenderPassTiming {
     std::vector<std::string> reads, writes;
 };
 
+struct RenderBindingVersions {
+    PipelineResource resource = PipelineResource::None;
+    bool load = false;
+    std::optional<std::uint32_t> read, write;
+    bool operator==(const RenderBindingVersions&) const = default;
+};
+
 struct RenderResourceBinding {
     std::string stage, kind, name, format;
     std::uint32_t slot = 0, width = 0, height = 0, layer = 0, stride = 0, offset = 0;
     std::uint64_t bytes = 0;
+    RenderBindingVersions graph;
 };
+
+// A physical image may serve different roles on different paths. Match its
+// identity against the executed pass, never its debug name or shader slot.
+// A sampled ping-pong input cannot also publish the output version. Only a
+// loaded attachment can reference both versions on a single binding.
+[[nodiscard]] inline RenderBindingVersions graphBindingVersions(
+    const RenderGraph& graph, std::uint32_t index, const RenderResourceBinding& binding) noexcept {
+    if (index >= graph.pipeline.passes.size()) return {};
+    const auto& pass = graph.pipeline.passes[index];
+    const bool sampled = binding.kind == "Sampled texture";
+    if (sampled ? binding.graph.load :
+        (binding.kind != "Color attachment" && binding.kind != "Depth attachment")) return {};
+    const auto reads = sampled || binding.graph.load ? pass.reads & binding.graph.resource : PipelineResource::None;
+    const auto writes = sampled ? PipelineResource::None : pass.writes & binding.graph.resource;
+    RenderBindingVersions result;
+    result.resource = reads | writes;
+    if (!std::has_single_bit(static_cast<std::uint64_t>(result.resource))) return {};
+    result.load = binding.graph.load;
+    if (reads != PipelineResource::None) {
+        const auto* input = graph.versionAt(reads, index, true);
+        if (!input || !input->readBy(index)) return {};
+        result.read = input->version;
+    }
+    if (writes != PipelineResource::None) {
+        const auto* output = graph.versionAt(writes, index, false);
+        if (!output || output->producer != index) return {};
+        result.write = output->version;
+    }
+    return result;
+}
 struct RenderConstantBinding {
     std::string stage, name;
     std::uint32_t slot = 0;
@@ -70,6 +110,7 @@ struct RenderDiagnosticsFrame {
     double gpuTotalMs = 0.0;
     std::vector<RenderPassTiming> gpuPasses;
     std::uint64_t droppedEvents = 0;
+    RenderGraph graph; // This CPU frame only, never a later asynchronous GPU sample.
 };
 
 struct CapturedRenderResource {
@@ -80,7 +121,27 @@ struct CapturedRenderResource {
     std::uint32_t layer = 0;
     std::uint32_t displayKind = 0;
     std::uint64_t eventId = 0;
+    PipelineResource logicalResource = PipelineResource::None;
+    std::uint32_t version = 0;
 };
+
+// A captured image identifies the version present at its copy boundary.
+// A before-image can also be the previous contents of a write-only target.
+[[nodiscard]] inline const RenderResourceVersion* capturedVersion(
+    const RenderGraph& graph, const CapturedRenderResource& image) noexcept {
+    const bool final = image.boundary == "Final";
+    if (!final && image.boundary != "Before" && image.boundary != "After") return nullptr;
+    for (std::uint32_t index = 0; index < graph.pipeline.passes.size(); ++index) {
+        const auto& pass = graph.pipeline.passes[index];
+        if (final ? (pass.kind != RenderPassKind::FrameCapture || image.pass != "Final outputs") :
+            (pass.name != image.pass || pass.kind == RenderPassKind::FrameCapture)) continue;
+        const auto mask = final ? pass.reads : (image.boundary == "Before" ? pass.reads | pass.writes : pass.writes);
+        if (!contains(mask, image.logicalResource)) return nullptr;
+        const auto* version = graph.versionAt(image.logicalResource, index, image.boundary != "After");
+        return version && version->initialized ? version : nullptr;
+    }
+    return nullptr;
+}
 
 struct FrameCaptureOptions {
     // Empty selects final outputs. A named logical pass captures only that
@@ -111,6 +172,7 @@ struct RenderFrameCapture {
     std::string materialShaderSource, pipelineShaderSource;
     rae::diagnostics::TraceSnapshot cpuTrace;
     std::uint64_t droppedEvents = 0;
+    RenderGraph graph; // Empty for legacy v2 captures.
 };
 
 } // namespace rae::renderer

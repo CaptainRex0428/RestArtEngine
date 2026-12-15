@@ -103,7 +103,7 @@ DX11、DX12 的贴图节点支持四套网格 UV，颜色贴图可选硬件 sRGB
 | 项目 | 源码现状 | 后续缺口 |
 | --- | --- | --- |
 | 场景渲染 | D3D11 与实验性原生 D3D12 通过 RHI 执行 Forward／Deferred；主窗口、UI、加载和预览使用所选后端。 | 原生 D3D12 的未迁移特性见[能力表](RenderBackends.md#原生-d3d12-首阶段范围)。 |
-| 管线组合 | `RenderPipeline` 声明 Pass 顺序与资源读写边，`SceneRenderer` 按声明执行并驱动诊断标签；`RenderFeatures` 提供构建可用性／设备能力／帧前置条件三层状态与阻塞原因。首轮仅抽出阴影阶段。 | 其余 Pass 仍在执行器的 `switch` 中。主场景已有实际 RHI 附件／加载与采样声明，资源由渲染器持有；完整生命周期声明、自动屏障与 Render Graph 未实现，见 [RenderPipeline](RenderPipeline.md)。 |
+| 管线组合 | `RenderPipeline` 声明逻辑读写。`compileRenderGraph` 编译版本、依赖、使用区间与稳定拓扑顺序。`SceneRenderer` 执行后按实际降级结果发布诊断图。`RenderFeatures` 提供构建、设备、帧前置条件三层状态与阻塞原因。 | 大多数 Pass 仍由执行器的 `switch` 分派，资源由渲染器持有。图未统一管理上传、内部 DXR 队列、UI 和呈现，也未实现自动屏障、瞬态别名和多队列调度。详见 [RenderPipeline](RenderPipeline.md)。 |
 | 原生诊断 | 两后端的 Pass 资源快照／GPU 时间戳、详细 RHI Draw 状态与逐次常量、离线 `.raframe`，CPU 多线程时间线及 Runtime 日志／内存，见 [Diagnostics](Diagnostics.md)。 | Native 调用的完整绑定历史、任意 Draw 图片、命令回放／Pixel History／Shader 单步、CPU 源码断点与采样分析未实现；GPU 时间不包含全部队列与 UI。 |
 | PBR／NPR 体系 | 已有 metallic／roughness 材质与 PBR 着色基础；编辑器 outline 用于选择／拖放反馈。 | 完整 PBR 能力清单仍需明确；NPR 材质模型、专属 Feature 与双体系组合机制尚未实现。 |
 | 后端接口 | `IRenderBackend` 仍为生命周期占位；真实 App 已接入[启动选择／回退](RenderBackends.md)，严格 D3D11 不初始化 DX12，混合模式保留 DXR 共享通道，原生 D3D12 独立创建设备并在同一 device/queue 上执行光栅与 DXR。 | `Rhi.h` 的 D3D11／D3D12 实现承接主场景资源与绘制；原生 D3D12 特性覆盖仍有限。Vulkan／OpenGL 未实现；生命周期与范围见[后端说明](RenderBackends.md#实际-rhi-执行范围)。 |
@@ -175,7 +175,7 @@ macOS 的 Vulkan 设计需要考虑可移植实现的能力差异。[Khronos Por
 | 工程手写 Shader | 工程 `shaderRoot` 下；现有入口为 `Materials/Standard.hlsli` | 通过有版本的入口与资源契约接入；新增工程入口需实现解析和验证后开放。 |
 | 编辑器适配 | 现有 `Editor/`、`ImGui/` | 参数操作与预览会话；GPU 适配随后端变化，面板不直接拥有 API 资源。 |
 
-手写 C++ Pass／管线仍属于引擎模块；若未来允许工程插件提供 C++，需另行设计构建与加载契约，不改变现有纯数据工程定义。先用明确资源依赖与执行顺序的组合实现最小场景；是否引入 Render Graph、数据驱动管线或插件注册，依据实际特性需求讨论。
+手写 C++ Pass／管线仍属于引擎模块。增加场景阶段时应在已有渲染图中声明实际读写、条件与资源来源，并用 CPU 图测试和真实后端捕获验证顺序及版本。如果将来允许工程插件提供 C++，需另行设计构建与加载契约，保持现有纯数据工程定义。
 
 Shader 作者语言与后端编译目标分开设计。当前 DX11 使用 HLSL/SM5，硬件光追使用 DXC/cs_6_5；Vulkan、OpenGL 的编译产物、反射和绑定映射仍需分别实现验证。不能承诺任意 HLSL 自动跨全部后端；计算 Shader 不支持的像素导数材质需按硬件模式明确处理，见 [硬件光追契约](HardwareRayTracing.md#shader-与数据契约)。跨 API 作者语言与原生 GLSL 支持仍需设计。
 

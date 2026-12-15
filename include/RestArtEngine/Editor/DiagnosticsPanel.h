@@ -28,6 +28,7 @@ private:
     DiagnosticsTab tab_ = DiagnosticsTab::Profiler;
     std::uint64_t selectedTraceFrame_ = 0, displayedCaptureFrame_ = 0;
     std::uint64_t selectedTraceEvent_ = 0, capturedTraceEvent_ = 0;
+    std::uint32_t livePass_ = 0, liveVersion_ = 0, capturedPass_ = 0, capturedVersion_ = 0;
     int resource_ = 0, channel_ = 0, pixelX_ = 0, pixelY_ = 0;
     int selectedDraw_ = -1, severity_ = 0;
     float timelineZoom_ = 1.0f;

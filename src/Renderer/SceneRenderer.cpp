@@ -539,7 +539,8 @@ struct SceneRenderer::Impl {
     std::shared_ptr<rhi::Device> rhiDevice;
     std::unique_ptr<RhiInspection> inspection;
     rhi::CommandContext& sceneCommands() {
-        if (!inspection) inspection = std::make_unique<RhiInspection>(rhiDevice->commands());
+        if (!inspection) inspection = std::make_unique<RhiInspection>(rhiDevice->commands(),
+            [this](const rhi::TextureHandle& image) { return graphTextureRoles(image); });
         return *inspection;
     }
     std::string diagnosticVS, diagnosticPS;
@@ -554,6 +555,9 @@ struct SceneRenderer::Impl {
     // raster lighting samples an RHI-owned copy so both state machines stay
     // independent.
     rhi::TextureHandle nativeIndirectCopy;
+    // D3D11 samples the shared DXR texture directly. Reuse its imported view
+    // only while the transport still publishes that exact allocation.
+    rhi::TextureHandle hybridIndirectImage;
     // Signed SH radiance (up to 9 coefficients), ping-ponged between probe updates.
     rhi::TextureHandle probeAtlasA, probeAtlasB;
     rhi::TextureHandle probeDepthAtlasImage;
@@ -2360,6 +2364,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.temporalAntiAliasing = temporalAntiAliasing;
     pipelineInputs.selectionOutline = selectionOutline;
     pipelineInputs.frameCapture = diagnosticMainScene && state.captureRequested;
+    pipelineInputs.capturePassBoundary = pipelineInputs.frameCapture && !state.captureOptions.pass.empty();
 
     const rhi::Viewport sceneViewport{static_cast<float>(viewportX), static_cast<float>(viewportY),
         static_cast<float>(viewportWidth), static_cast<float>(viewportHeight), 0, 1};
@@ -2506,13 +2511,18 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.worldProbeAtlasCached = worldProbeGi && state.probeAtlasValid && state.filteredProbeAtlas && !worldProbeLightingDirty &&
         probeSettings.probeHysteresis > 0.0f && state.probeUpdateFrame >= worldUpdateLimit;
     if (pipelineInputs.worldProbeAtlasCached) state.giStatus.usesWorldSpaceProbes = true;
-    auto pipeline = buildScenePipeline(pipelineInputs);
-    const auto pipelineValidation = validatePipeline(pipeline);
-    if (!pipelineValidation.valid) {
-        error = "Render pipeline declaration is inconsistent: " + pipelineValidation.error;
+    auto plan = buildScenePipeline(pipelineInputs);
+    if (temporalAntiAliasing && !state.aaHistoryValid)
+        plan.resetInputs |= PipelineResource::PreviousAntiAliasingHistory;
+    if (screenSpaceGi && !ssgiHistoryReady)
+        plan.resetInputs |= PipelineResource::ScreenSpaceHistory;
+    if ((rasterProbeGi || probeFallbackGi || worldProbeGi) && !state.probeAtlasValid)
+        plan.resetInputs |= PipelineResource::ProbeHistory;
+    auto graph = compileRenderGraph(std::move(plan));
+    if (!graph.valid()) {
+        error = "Render graph compilation failed: " + graph.error;
         return false;
     }
-    if (diagnosticMainScene) state.pipeline = pipeline;
     if (updateProbeGrid) {
         std::ostringstream volume;
         volume.precision(3);
@@ -2649,9 +2659,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     bool hardwareReflectionReady = false;
     bool thinLensImage = false;
     // The allocation survives across frames and is also used by raster
-    // reflections. Only a successful realtime copy publishes it at t9.
+    // reflections. Only a successful realtime copy or import publishes t9.
     rhi::TextureHandle realtimeIndirectImage;
-    ID3D11ShaderResourceView* indirectView = nullptr;
+    if (diagnosticMainScene && !realtimeIndirect) state.hybridIndirectImage.reset();
     const auto bindWorldTraceInputs = [&](rhi::RenderPassDesc& rasterPass, PipelineResource reads) {
         if (primitiveReflections && contains(reads, PipelineResource::ShadowMap))
             rasterPass.reads.push_back({state.shadowImage, 3});
@@ -2691,8 +2701,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     };
     const auto releaseRasterInputs = [&] {
         if (!state.context) return;
-        ID3D11ShaderResourceView* noIndirectLighting = nullptr;
-        state.context->PSSetShaderResources(9, 1, &noIndirectLighting);
         ID3D11ShaderResourceView* noUv[] = {nullptr, nullptr};
         state.context->PSSetShaderResources(10, 2, noUv);
     };
@@ -2715,10 +2723,52 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             }
         }
     } rhiPassScope{state};
-    for (const auto& pass : pipeline.passes) {
+    bool graphChanged = false, publishCapture = false;
+    PipelineResource missingHardwareOutputs = PipelineResource::None;
+    for (auto& pass : graph.pipeline.passes) {
         commands.endRenderPass();
+        if (pass.kind == RenderPassKind::FrameCapture) {
+            publishCapture = true;
+            break; // Terminal transaction. Finalize the actual graph before publishing.
+        }
+        if (pass.skipped) {
+            if (pipelineInputs.capturePassBoundary && state.captureOptions.pass == pass.name)
+                state.pendingCaptureError = pass.name + " was skipped. " + pass.reason;
+            continue;
+        }
+        const auto skip = [&](const char* reason) {
+            pass.skipped = graphChanged = true;
+            pass.reason = reason;
+            pass.reads = pass.writes = PipelineResource::None;
+            if (pipelineInputs.capturePassBoundary && state.captureOptions.pass == pass.name)
+                state.pendingCaptureError = pass.name + " was skipped. " + reason;
+        };
+        if (pass.kind == RenderPassKind::HardwareResolve && (!hardwareFrameReady || realtimeGiRequested)) {
+            skip(!hardwareFrameReady ? "Hardware output unavailable. The raster image was retained." :
+                "The realtime debug view uses the raster image.");
+            continue;
+        }
+        if (thinLensImage && (pass.kind == RenderPassKind::DepthOfFieldCopy || pass.kind == RenderPassKind::DepthOfField)) {
+            skip("Thin-lens path tracing already applied depth of field.");
+            continue;
+        }
+        if (pass.kind == RenderPassKind::GiDebugOverlay &&
+            (!state.probeAtlasValid || !state.probeDebugPipeline || state.probeDebugVertexCount == 0 ||
+                state.probeDebugIndexCount == 0 || state.probeDebugInstanceCount == 0 ||
+                !state.probeDebugIndices || !state.probeDebugInstances)) {
+            skip("Probe atlas or overlay geometry unavailable.");
+            continue;
+        }
+        if ((pass.reads & missingHardwareOutputs) != PipelineResource::None) {
+            // The raster fallback must not consume a previous frame's DXR
+            // texture just because its allocation happens to still exist.
+            pass.reason = "Unavailable hardware inputs: " + describePipelineResources(pass.reads & missingHardwareOutputs);
+            pass.reads = static_cast<PipelineResource>(static_cast<std::uint64_t>(pass.reads) &
+                ~static_cast<std::uint64_t>(missingHardwareOutputs));
+            graphChanged = true;
+        }
         const auto diagnosticPassCount = state.diagnosticFrame.passes.size();
-        if (diagnosticMainScene && pass.kind != RenderPassKind::FrameCapture)
+        if (diagnosticMainScene)
             state.capturePassBoundary(pass, true, destinationImage, useCsm ? Impl::shadowCascadeCount : 1);
         switch (pass.kind) {
         case RenderPassKind::ShadowMap: {
@@ -2749,8 +2799,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             break;
         }
         case RenderPassKind::HardwareTransport: {
-            state.beginDiagnosticPass(hardwareProbeGi || hardwareReflection ? "DXR handoff / raster queue" :
-                (realtimeGiRequested ? "DXR realtime GI transport / resolve" : "DXR hardware scene"));
+            state.beginDiagnosticPass(pass.name);
             d3d12::Frame frame;
             frame.timingFrameId = (state.collectingDiagnostics && (hardwareProbeGi || hardwareReflection ||
                 settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing))
@@ -2868,7 +2917,17 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                             realtimeIndirectImage = state.nativeIndirectCopy;
                         }
                     } else {
-                        indirectView = state.hardwareRayTracing->indirectLighting();
+                        if (auto* indirectView = state.hardwareRayTracing->indirectLighting()) {
+                            ComPtr<ID3D11Resource> source;
+                            ComPtr<ID3D11Texture2D> texture;
+                            indirectView->GetResource(&source);
+                            if (!source || FAILED(source.As(&texture)))
+                                throw std::runtime_error("DXR indirect lighting source unavailable.");
+                            if (d3d11::nativeTexture(state.hybridIndirectImage) != texture.Get())
+                                state.hybridIndirectImage = d3d11::importTexture(*state.rhiDevice,
+                                    texture.Get(), "DXR indirect lighting");
+                            realtimeIndirectImage = state.hybridIndirectImage;
+                        }
                     }
                 }
                 if (hardwareProbeGi) {
@@ -2916,10 +2975,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     giData.history.w = 0;
                     state.uploadConstants(state.giBuffer, giData);
                 }
-                if (realtimeIndirectImage || indirectView) {
+                if (realtimeIndirectImage) {
                     giData.viewport.x = 1.0f;
                     state.uploadConstants(state.giBuffer, giData);
-                    if (indirectView) state.context->PSSetShaderResources(9, 1, &indirectView);
                 }
             } else {
                 state.hardwareRuntimeFailed = true;
@@ -2943,6 +3001,22 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                     giData.history.w = 0;
                     state.uploadConstants(state.giBuffer, giData);
                 }
+            }
+            if (!hardwareFrameReady) {
+                missingHardwareOutputs = pass.writes;
+            } else {
+                if (hardwareReflection && !hardwareReflectionReady)
+                    missingHardwareOutputs |= PipelineResource::ScreenSpaceRawSpecular;
+                if (hardwareProbeGi && !state.probeAtlasValid)
+                    missingHardwareOutputs |= PipelineResource::ProbeAtlas | PipelineResource::ProbeDepthMoments;
+                if (realtimeIndirect && !realtimeIndirectImage)
+                    missingHardwareOutputs |= PipelineResource::IndirectLighting;
+            }
+            if (missingHardwareOutputs != PipelineResource::None) {
+                pass.reason = "Unavailable hardware outputs: " + describePipelineResources(missingHardwareOutputs);
+                pass.writes = static_cast<PipelineResource>(static_cast<std::uint64_t>(pass.writes) &
+                    ~static_cast<std::uint64_t>(missingHardwareOutputs));
+                graphChanged = true;
             }
             break;
         }
@@ -3201,7 +3275,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             state.beginDiagnosticPass(pass.name);
             rhi::RenderPassDesc rasterPass;
             rasterPass.name = pass.name;
-            rasterPass.colors = {{rasterDestinationImage, rhi::LoadOp::Load, rhi::StoreOp::Store, {}}};
+            // This is the first write to the raster target on the probe path.
+            rasterPass.colors = {{rasterDestinationImage, rhi::LoadOp::Clear, rhi::StoreOp::Store, clearColor}};
             rasterPass.reads = {{state.gbufferImages[0], 0}, {state.gbufferImages[1], 1},
                 {state.gbufferImages[2], 2}, {state.ssgiDirectCurrentImage, 17}};
             if (updateProbeGrid && state.probeAtlasValid)
@@ -3245,10 +3320,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.endRenderPass();
             releaseRasterInputs();
             break;
-        }        case RenderPassKind::HardwareResolve: {
-            // The pass is declared from the transport attempt; a failed attempt
-            // keeps the raster image and reports the reason separately.
-            if (!hardwareFrameReady || realtimeGiRequested) break;
+        }
+        case RenderPassKind::HardwareResolve: {
             state.beginDiagnosticPass(pass.name);
             if (state.native12) {
                 if (auto* output = state.hardwareRayTracing->nativeOutput()) {
@@ -3274,15 +3347,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             break;
         }
         case RenderPassKind::DepthOfFieldCopy: {
-            // A successful progressive path already sampled the physical lens.
-            // If hardware execution failed, the raster fallback still needs DOF.
-            if (thinLensImage) break;
             state.beginDiagnosticPass(pass.name);
             state.copyDepthOfFieldSource(rasterDestinationImage);
             break;
         }
         case RenderPassKind::DepthOfField: {
-            if (thinLensImage) break;
             state.beginDiagnosticPass(pass.name);
             state.renderDepthOfField(pass.name, rasterDestinationImage, sceneViewport, cameraView.lens);
             break;
@@ -3318,9 +3387,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             break;
         }
         case RenderPassKind::GiDebugOverlay: {
-            if (!state.probeAtlasValid || !state.probeDebugPipeline || state.probeDebugVertexCount == 0 ||
-                state.probeDebugIndexCount == 0 || state.probeDebugInstanceCount == 0 ||
-                !state.probeDebugIndices || !state.probeDebugInstances) break;
             state.beginDiagnosticPass(pass.name);
             rhi::RenderPassDesc debugPass;
             debugPass.name = pass.name;
@@ -3339,15 +3405,34 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.bindVertexBuffers(0, std::span(streams, 2));
             commands.bindIndexBuffer(state.probeDebugIndices);
             commands.drawIndexedInstanced(state.probeDebugIndexCount, state.probeDebugInstanceCount);
-            commands.endRenderPass();
             state.recordDraw(0, 0, 0, state.probeDebugVertexCount, 0);
+            commands.endRenderPass();
             break;
         }
-        case RenderPassKind::FrameCapture: {
-            // Close the timed pass list before the snapshot so the capture keeps
-            // the CPU submit total of the rendered passes. Failure retains the
-            // previous immutable snapshot and does not abort rendering.
-            if (diagnosticMainScene) state.finishDiagnostics();
+        case RenderPassKind::FrameCapture: break;
+        }
+        if (diagnosticMainScene && state.diagnosticFrame.passes.size() > diagnosticPassCount) {
+            commands.endRenderPass();
+            state.endDiagnosticPass();
+            state.capturePassBoundary(pass, false, destinationImage, useCsm ? Impl::shadowCascadeCount : 1);
+            state.captureProduced |= pass.writes;
+        }
+    }
+    if (diagnosticMainScene) {
+        if (graphChanged) {
+            graph = compileRenderGraph(std::move(graph.pipeline));
+            if (!graph.valid()) {
+                error = "Render graph fallback is inconsistent: " + graph.error;
+                return false;
+            }
+        }
+        if (state.collectingDiagnostics) {
+            state.pipeline = graph.pipeline;
+            state.publishDiagnosticGraph(std::move(graph));
+        } else state.pipeline = std::move(graph.pipeline);
+        state.finishDiagnostics();
+        if (publishCapture) {
+            // Snapshot publication happens outside measured GPU passes.
             if (state.context) state.context->OMSetRenderTargets(0, nullptr, nullptr);
             std::string captureError;
             if (!state.copyFrameCapture(settings, captureError)) {
@@ -3356,19 +3441,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             }
             state.captureRequested = false;
             if (state.context) state.context->OMSetRenderTargets(1, &backbuffer, nullptr);
-            break;
         }
-        }
-        if (diagnosticMainScene && pass.kind != RenderPassKind::FrameCapture &&
-            state.diagnosticFrame.passes.size() > diagnosticPassCount) {
-            commands.endRenderPass();
-            state.endDiagnosticPass();
-            state.capturePassBoundary(pass, false, destinationImage, useCsm ? Impl::shadowCascadeCount : 1);
-            state.captureProduced |= pass.writes;
-        }
-    }
-    if (diagnosticMainScene) {
-        state.finishDiagnostics();
         // Record the three-layer feature policy for this frame. Requests are
         // copied from settings; capabilities come from the device, the material
         // scan and the transport attempt above. Neither layer rewrites the other.

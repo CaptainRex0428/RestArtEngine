@@ -8,11 +8,12 @@
 //   - graphics API (RenderBackend.h): DX11 / DX12 / Vulkan / OpenGL.
 //
 // A declaration is data only: pass order plus the GPU resources each pass reads
-// and writes. The DX11 executor in SceneRenderer consumes the same list that
-// diagnostics and tests inspect, so documentation, profiling and execution
-// cannot drift apart. See docs/RenderPipeline.md for the guided tour.
+// and writes. Both scene executors use the compiled schedule. The Inspector
+// keeps an owned copy with the frame's actual resource versions and fallback
+// decisions. See docs/RenderPipeline.md for the guided tour.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,8 +96,8 @@ constexpr bool contains(PipelineResource set, PipelineResource value) noexcept {
         static_cast<std::uint64_t>(value);
 }
 
-// One rendering stage. `name` is the stable profiler/debug label and must stay
-// unique within a frame so diagnostics and capture events can be attributed.
+// The numeric identifiers above and below are persisted in frame captures.
+// Append new values without renumbering an existing resource or pass.
 enum class RenderPassKind : std::uint8_t {
     ShadowMap,
     HardwareTransport,
@@ -127,14 +128,23 @@ enum class RenderPassKind : std::uint8_t {
 
 struct RenderPassDeclaration {
     RenderPassKind kind = RenderPassKind::GBuffer;
-    std::string_view name{};
+    std::string name; // Unique, owned label, including for offline captures.
     PipelineResource reads = PipelineResource::None;
     PipelineResource writes = PipelineResource::None;
+    // An ordering constraint for side effects not represented by a texture.
+    std::optional<RenderPassKind> after;
+    // A skipped pass contributes neither a producer nor a consumer. A pass
+    // that executed with fewer outputs keeps the real masks and a reason.
+    bool skipped = false;
+    std::string reason;
 };
 
 struct RenderPipeline {
     RenderPath path = RenderPath::Deferred;
     std::vector<RenderPassDeclaration> passes;
+    // Allocations may be bound on the first frame after a reset. The shader
+    // discards those histories and the Inspector must not offer their pixels.
+    PipelineResource resetInputs = PipelineResource::None;
 };
 
 // Per-frame decisions that determine which passes exist. Capabilities are
@@ -170,6 +180,7 @@ struct PipelineBuildInputs {
     bool temporalAntiAliasing = false;
     bool selectionOutline = false;
     bool frameCapture = false;
+    bool capturePassBoundary = false;
 };
 
 // Resources supplied outside the pass list: the renderer prepares the
@@ -186,6 +197,54 @@ struct PipelineValidation {
     bool valid = true;
     std::string error;
 };
+
+// One version per logical write. Imported resources begin at v0. All indices
+// refer to the compiled schedule, including skipped stages and capture. Each
+// version records the inclusive interval in which its contents are needed,
+// independently of the lifetime of the backing texture owned by the renderer.
+inline constexpr std::uint32_t maxGraphPasses = 64;
+inline constexpr std::uint32_t noGraphPass = UINT32_MAX;
+
+enum class RenderGraphExport { None, Display, History, Capture };
+struct RenderResourceVersion {
+    PipelineResource resource = PipelineResource::None;
+    std::uint32_t version = 0;
+    std::uint32_t producer = noGraphPass;
+    std::uint32_t firstUse = 0, lastUse = 0;
+    std::uint64_t readers = 0;
+    RenderGraphExport exported = RenderGraphExport::None;
+    bool initialized = true;
+    [[nodiscard]] bool readBy(std::uint32_t pass) const noexcept {
+        return pass < maxGraphPasses && (readers & (1ull << pass)) != 0;
+    }
+};
+
+enum class RenderDependencyKind { ReadAfterWrite, WriteAfterRead, WriteAfterWrite, Order };
+struct RenderDependency {
+    std::uint32_t from = 0, to = 0;
+    RenderDependencyKind kind = RenderDependencyKind::Order;
+    // RAW identifies the version read. WAR and WAW identify the version
+    // about to be replaced. Order dependencies have no resource.
+    PipelineResource resource = PipelineResource::None;
+    std::uint32_t version = 0;
+};
+
+struct RenderGraph {
+    RenderPipeline pipeline; // Executable, stable topological order.
+    std::vector<RenderResourceVersion> versions;
+    std::vector<RenderDependency> dependencies;
+    std::string error;
+    [[nodiscard]] bool valid() const noexcept { return error.empty() && !pipeline.passes.empty(); }
+    [[nodiscard]] const RenderResourceVersion* versionAt(
+        PipelineResource resource, std::uint32_t pass, bool before) const noexcept;
+};
+
+// Declaration order defines which logical version a read refers to. The graph
+// compiler then schedules those dependencies and explicit ordering constraints.
+// A failed compilation never returns a partially executable schedule.
+[[nodiscard]] RenderGraph compileRenderGraph(RenderPipeline pipeline);
+[[nodiscard]] const char* toString(RenderDependencyKind kind) noexcept;
+[[nodiscard]] const char* toString(RenderGraphExport target) noexcept;
 
 // Checks the declaration's internal consistency: every read must be produced
 // earlier (or be a frame input), the path must contain its required passes and

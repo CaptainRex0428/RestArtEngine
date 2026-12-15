@@ -99,11 +99,12 @@ Surface 模式可由 Forward 和 Deferred 共用材质求值；Raw GBuffer 只�
 
 - Frame ID、后端、管线、Shader revision、尺寸、相机投影/裁剪范围和捕获状态，以及捕获时的材质/管线 Shader 源码。
 - Pass 名称、帧内 CPU 起点/提交时间、读写资源声明和事件范围；Draw 唯一 Event ID、Pass index、Actor / Mesh / Material 的 ID 与名称、索引/顶点数、first index、base vertex、材质 slot。
+- 主场景的[渲染图](RenderPipeline.md)记录每个阶段实际使用的逻辑资源版本、生产者、消费者、使用区间、调度依赖、导出用途与跳过原因。已识别的 RHI 纹理绑定和冻结图像包含对应版本。
 - 已记录的实际 RHI Draw 状态：VS/PS 身份、PSO 深度/剔除/绕序、viewport、颜色/深度附件、采样纹理槽、顶点/索引流及 stride/offset、VS/PS 常量槽的独立字节与上传版本。常量窗口同时显示原始十六进制和 float32 位解释，后者不是完整 Shader 反射变量。
 - 捕获资源的 Pass、Before/After/Final 边界、事件位置、格式、尺寸与层号，以及独立 raw 副本。Shadow CSM 的每层单独保留，不以首层内容代替其他层。
 - 最近保留的 CPU Trace 快照和独立标记的同帧 GPU 计时状态。捕获发生在主场景提交期间，未结束的 CPU Scope 不会伪装为已完成事件；这不是整个应用帧结束后的全线程快照。
 
-默认只保留一帧。Capture settings 可选最终帧输出或某个实际逻辑 Pass；选择 Before/After 时，Before 只复制本帧此前已初始化且该 Pass 声明读写的资源，After 复制所选 Pass 的受支持输出。它不是“所有附件始终成对存在”；本帧尚未产生的资源、没有受支持附件的 Pass 都不能编造图片。
+默认只保留一帧。Capture settings 可选最终帧输出或指定逻辑 Pass。最终输出含场景色、深度及 Deferred 的三张 G-buffer。选定 Pass 后可只保存 After，也可选择 Before/After。Before 复制已初始化且该 Pass 声明读写的受支持资源，包括有效的跨帧输入和即将覆盖的旧版本。After 复制该 Pass 产生的受支持输出。选定边界还可检查运动信息、抗锯齿历史、SSGI 与探针中间图、世界缓存和交接给光栅管线的 DXR 图像。捕获目标消失、阶段跳过或没有可复制附件时，保留上一次有效捕获。
 
 UI 原始资源预算可设 16–256 MiB；API 将预算限制在 1 字节至 256 MiB。raw 副本与缓存显示纹理的硬限制合计 256 MiB。Draw 事件最多 65,536 条，记录器另限制常量快照字节为 8 MiB；未观察到、未经过共同 RHI 或因预算遗漏的详细状态明确标为不完整，不能继承旧 Draw 的状态当作新结果。替换候选和 UI 安全退役期间新旧副本可短暂并存，CPU 元数据、上传/读回和显示转换还会占用内存；这些预算不是进程或诊断功能峰值 GPU 内存的上限。
 
@@ -111,9 +112,21 @@ UI 原始资源预算可设 16–256 MiB；API 将预算限制在 1 字节至 25
 
 选择事件行查看该 Draw 的记录状态，资源图像始终属于自己的指定 Pass/边界。选择 Draw N 不会重建其执行后的输出，单靠前后图像也不能断言某像素因 depth/stencil/discard 失败。中途覆盖而未留存的目标无法从最终副本恢复历史。
 
+### 沿渲染图追踪一次读写
+
+1. 在 `Profiler → Live render graph` 选择阶段，检查这一帧读取和写入的版本。P1 起的编号包含跳过的阶段与末尾捕获事务。Draw 的 `Timing index` 从 0 起，仅索引已执行的计时行。
+2. 在 `Frame Inspector → Captured render graph` 选择 `Trace selected image`，从冻结图像回到生产阶段。导入资源显示为 v0，定位到第一个使用者。重置后的 TAA、SSGI 或探针历史会显示历史无效，不能取其旧像素。
+3. 选择版本行，使用 `Go to producer` 返回写入者，或用 `Next consumer` 依次查看使用者。使用区间条显示第一次到最后一次使用，竖线标出当前阶段。`Scheduling constraints` 列出 RAW、WAR、WAW 和显式顺序约束。
+4. `Filter stage draws` 将阶段名填入事件筛选器。选中 Draw 后展开 `Bound resources` 查看实际纹理槽与版本。选择 `Trace selected Draw` 返回所属图阶段，优先选中其第一个已关联输出。按 Load 保留的附件会同时显示旧版本的读与新版本的写。材质纹理和顶点流等独立绑定可以没有图链接。
+5. 只有同时冻结了该版本的图像，`Show frozen image` 才可用。CSM 的各层共用一个逻辑版本，在图像下拉框按层切换。若缺少图像，需要对相应阶段重新捕获。
+
+图的使用区间只按场景 Pass 计数。它不能用来估算显存占用、定位单个像素的最后写入 Draw 或推断异步 GPU 工作的真实重叠时间。
+
 ### 离线捕获包与元数据导出
 
 `Export metadata JSON...` 保留基本事件和资源描述，不含图像载荷，不能重新打开为完整捕获。`Save frame package...` 则生成 `.raframe`：版本化二进制容器包含严格校验的 JSON 描述及各资源原始字节，保留 Draw/常量/Shader/Pass/Trace 数据；`Open frame package...` 不依赖原项目资产即可查看这些冻结资源。当前仍需一个初始化的渲染会话来创建工具窗显示纹理，离线浏览不会编译或执行包中的 Shader，也不会修改 Live 场景。
+
+新捕获使用 v3 元数据，沿用现有二进制容器。读取时从图节点重新编译，核对资源版本、依赖、计时行、事件边界、Draw 绑定与图像归属。记录与重编结果不一致会拒绝整个候选包。v2 包仍可查看和另存为 v2，旧包中缺失的图关系保持缺失。可以用 `--inspect-capture <文件.raframe>` 在启动时载入。
 
 容器限制 metadata 为 16 MiB、payload 总量为 256 MiB、数量为 4096；源文件长度、版本、字段/数值/格式/范围、声明尺寸与实际载荷大小均需一致。metadata 与各 payload 的校验值用于识别意外损坏，不是签名或来源认证。截断、尾随数据、无效版本、超预算、校验或语义错误使加载失败，且保留上一次有效捕获。保存先写同目录独立临时文件，完整 flush 后才原子替换目标，失败不删除旧文件。文件不展开路径、不提取脚本、不自动创建工程资产。
 
@@ -148,6 +161,6 @@ Core 提供平台无关 Trace 与有界 Runtime 消息，以及按平台提供�
 
 构建通过、CPU 测试、各后端 GPU 行为与 GUI 画面验收分别判断。`TraceProfilerTests` 检查录制与导出，`RuntimeDiagnosticsTests` 检查日志边界、并发及 Console/Trace 关联，`FrameCaptureArchiveTests` 与 `FrameCaptureMetadataTests` 检查容器及元数据损坏/预算/事务规则。
 
-`--inspector-self-test --backend d3d11|d3d12 --project <隔离工程> --capture-dir <输出目录>` 使用所选实际后端，以自建内存场景检查原始像素、详细 Draw/常量、Pass 边界、阴影层、冻结生命周期、离线包、失败保留和真实 GPU 时间戳，输出报告及 `.raframe`。这不替代 UI 截图，也不等于外部 RenderDoc 验收。旧 `--editor-self-test` 中的 Diagnostics 用例仍使用 D3D11 原生读回，检查 GBuffer/显示通道、实时材质覆盖、视口模式、冻结计时、工具窗和输入；不能用它宣称原生 D3D12 已验证。其余入口参照[渲染开发要求](RenderingDevelopment.md)，测试使用隔离工程和布局。
+`--inspector-self-test --backend d3d11|d3d11Dxr|d3d12 --no-backend-fallback --project <隔离工程> --capture-dir <输出目录>` 使用实际后端和自建内存场景检查原始像素、Draw/常量、Pass 边界、阴影层、冻结生命周期、离线包、失败保留和真实 GPU 时间戳。图验证覆盖 Forward 加载与覆盖、TAA 历史重置、SSGI 和探针读写。支持 DXR 时还检查硬件图像、实时 GI 交接与探针和反射联合输出。报告会注明硬件用例执行或跳过。旧 `--editor-self-test` 中的 Diagnostics 用例仍使用 D3D11 原生读回。其余入口参照[渲染开发要求](RenderingDevelopment.md)，测试使用隔离工程和布局。
 
-`--inspector-ui-self-test` 使用相同后端与隔离工程参数，实际操作三个页签、录制/停止、Draw/常量/源码、取像素和输入隔离，保存双主题、760px/300px 工具窗的主窗口 GPU 截图。截图须另外查看；原生保存/打开文件对话框的桌面自动化、外部浮窗 GUI 像素与完整回放不由该入口证明。
+`--inspector-ui-self-test` 使用相同后端与隔离工程参数，实际操作三个页签、录制/停止、Draw/常量/源码、取像素、图版本导航和输入隔离，保存双主题、760px/300px 工具窗的主窗口 GPU 截图。截图需另外查看。原生文件对话框、外部浮窗像素与外部 RenderDoc 抓帧需另行验收。

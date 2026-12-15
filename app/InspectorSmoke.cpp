@@ -223,6 +223,29 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         require(initial.resources.size() >= 5 && initial.shaderRevision == renderer.shaderRevision() &&
             initial.renderPath == "Deferred" && !initial.backend.empty(),
             "The final Deferred capture is missing its resources or pipeline/backend identities.");
+        using Resource = renderer::PipelineResource;
+        using Pass = renderer::RenderPassKind;
+        const auto requireGraph = [&](const renderer::RenderFrameCapture& capture) {
+            const auto& graph = capture.graph;
+            require(graph.valid() && graph.pipeline.passes.back().kind == Pass::FrameCapture &&
+                !graph.versions.empty() && !graph.dependencies.empty(), "The capture has no complete render graph.");
+            for (const auto& image : capture.resources) {
+                const auto* version = renderer::capturedVersion(graph, image);
+                require(version && version->version == image.version,
+                    "Frozen image does not identify a specific graph version: " + image.name);
+                if (image.boundary == "Final")
+                    require(version->readBy(static_cast<std::uint32_t>(graph.pipeline.passes.size() - 1)),
+                        "The captured final image is not read by the terminal graph node.");
+            }
+            for (const auto& edge : graph.dependencies) {
+                require(edge.from < edge.to && edge.to < graph.pipeline.passes.size(),
+                    "Runtime execution violated a resource dependency.");
+            }
+        };
+        requireGraph(initial);
+        report["graph"] = {{"passes", initial.graph.pipeline.passes.size()},
+            {"versions", initial.graph.versions.size()}, {"dependencies", initial.graph.dependencies.size()}};
+        passed("compiled dependencies, resource versions and final frozen-image provenance");
         require(std::abs(initial.nearPlane - settings.cameraLens.nearClip) < .00001f &&
             std::abs(initial.farPlane - settings.cameraLens.farClip) < .00001f,
             "Capture lens metadata was replaced by hard-coded depth conversion constants.");
@@ -317,6 +340,7 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         require(renderer.frameCapture().valid && renderer.frameCapture().offline &&
             renderer.frameCapture().frameId == capturedFrame && same(pixel(resource("GBuffer0")), baseline),
             "Offline archive loading failed to restore original raw resource pixels independently of the live scene.");
+        requireGraph(renderer.frameCapture());
         verifyDisplays();
         const auto originalPayload = readBytes(archivePath);
         require(originalPayload.size() > 64, "The saved bundle has no actual resource payloads.");
@@ -330,6 +354,31 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         renderer::captureArchive::Archive malformed;
         require(renderer::captureArchive::load(archivePath, malformed, error), error);
         auto metadata = Json::parse(malformed.metadataJson);
+        require(metadata.at("version") == 3 && metadata.contains("renderGraph"),
+            "A new capture package must include a versioned dependency graph.");
+        auto damagedGraph = metadata;
+        damagedGraph["renderGraph"]["versions"][0]["producer"] = 8888;
+        malformed.metadataJson = damagedGraph.dump();
+        require(renderer::captureArchive::save(output / "damaged-graph.raframe", malformed, error), error);
+        require(!renderer.loadFrameCapture(output / "damaged-graph.raframe", error) && !error.empty() &&
+            renderer.frameCapture().frameId == capturedFrame && same(pixel(resource("GBuffer0")), baseline),
+            "An impossible producer must fail even when the archive checksum matches.");
+        auto legacy = metadata;
+        legacy["version"] = 2;
+        legacy.erase("renderGraph");
+        for (auto& draw : legacy.at("events"))
+            for (auto& binding : draw.at("bindings")) binding.erase("graph");
+        for (auto& image : legacy.at("resources")) {
+            image.erase("logicalResource");
+            image.erase("version");
+        }
+        malformed.metadataJson = legacy.dump();
+        require(renderer::captureArchive::save(output / "legacy-v2.raframe", malformed, error), error);
+        require(renderer.loadFrameCapture(output / "legacy-v2.raframe", error) &&
+            !renderer.frameCapture().graph.valid() && same(pixel(resource("GBuffer0")), baseline),
+            "Legacy images must remain readable without synthesizing dependency history.");
+        require(renderer.loadFrameCapture(archivePath, error), error);
+        passed("v3 graph restored across offline load, inconsistent links rejected and legacy v2 pixels retained");
         metadata["version"] = 999;
         malformed.metadataJson = metadata.dump();
         require(renderer::captureArchive::save(output / "unsupported-metadata.raframe", malformed, error), error);
@@ -366,6 +415,9 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
             pixel(i, image.width / 2, image.height / 2);
         }
         require(before && after, "Initialized selected-Pass outputs must provide distinct Before and After resource identities.");
+        requireGraph(renderer.frameCapture());
+        require(renderer.frameCapture().graph.pipeline.passes.back().reads == Resource::None,
+            "Publishing boundary snapshots must not claim to read later final images.");
         require(renderer.saveFrameCapture(output / "lighting-boundaries.raframe", error), error);
         passed("selected lighting Pass Before/After resources retain exact stage identities and readable raw pixels");
 
@@ -390,9 +442,27 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
                 std::to_string(image.layer) + ", depth=" + std::to_string(raw[0]) + '.');
         }
         require(layers.contains(0) && layers.contains(1), "CSM2 capture did not preserve both actual array subresources.");
+        requireGraph(renderer.frameCapture());
         require(renderer.saveFrameCapture(output / "shadow-cascades.raframe", error), error);
         passed("CSM2 shadow capture stores both depth-array layers with independent subresource metadata");
 
+        const auto bindingVersion = [&](Pass pass, const char* kind, std::uint32_t slot, Resource resourceBit,
+                                        std::optional<std::uint32_t> input, std::optional<std::uint32_t> result) {
+            const auto& capture = renderer.frameCapture();
+            for (const auto& node : capture.graph.pipeline.passes) {
+                if (node.kind != pass) continue;
+                for (const auto& draw : capture.events) if (draw.pass == node.name) {
+                    for (const auto& binding : draw.bindings) {
+                        if (binding.kind != kind || binding.slot != slot) continue;
+                        require(binding.graph.resource == resourceBit && binding.graph.read == input &&
+                            binding.graph.write == result, "Wrong graph role or version on " + binding.name + " in " + node.name);
+                        return;
+                    }
+                }
+            }
+            throw std::runtime_error(std::string("No linked texture in ") + renderer::toString(pass) +
+                " at slot " + std::to_string(slot));
+        };
         settings.shadowMethod = renderer::ShadowMethod::Disabled;
         settings.outlineActors = &actor;
         settings.outlineActorCount = 1;
@@ -401,6 +471,10 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         const auto compositeFrame = frame(true);
         require(renderer.frameCapture().valid && renderer.frameCapture().frameId == compositeFrame,
             "Selection pass did not produce a new capture.");
+        requireGraph(renderer.frameCapture());
+        bindingVersion(Pass::SelectionMask, "Color attachment", 0, Resource::SelectionMask, {}, 1);
+        bindingVersion(Pass::SelectionComposite, "Sampled texture", 5, Resource::SelectionMask, 1, {});
+        bindingVersion(Pass::DepthOfField, "Sampled texture", 12, Resource::DepthOfFieldSource, 1, {});
         const auto mask = resource("SelectionMask");
         require(renderer.frameCapture().resources[mask].boundary == "Before" &&
             pixel(mask)[0] > 0.99f && pixel(mask, 1, 1)[0] == 0.0f,
@@ -457,7 +531,156 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         require(renderer.saveFrameCapture(output / "depth-of-field.raframe", error), error);
         settings.outlineActors = nullptr;
         settings.outlineActorCount = 0;
+        settings.editorViewport = true;
+        settings.cameraLens.depthOfField.enabled = false;
         passed("RHI outline mask channels, alpha composite, lens input and per-pass shader state");
+
+        const auto snapshot = [&](Pass kind, const char* file) {
+            renderer.setFrameCaptureOptions({});
+            frame();
+            const auto& passes = renderer.activePipeline().passes;
+            const auto stage = std::find_if(passes.begin(), passes.end(), [&](const auto& pass) { return pass.kind == kind; });
+            require(stage != passes.end() && !stage->skipped,
+                std::string("No active graph stage: ") + renderer::toString(kind));
+            renderer.setFrameCaptureOptions({stage->name, true});
+            const auto id = frame(true);
+            const auto& capture = renderer.frameCapture();
+            require(capture.valid && capture.frameId == id, "Capture did not publish: " + capture.status);
+            requireGraph(capture);
+            require(renderer.saveFrameCapture(output / file, error), error);
+        };
+        const auto boundary = [&](Resource bit, const char* when, std::uint32_t version) {
+            const auto& images = renderer.frameCapture().resources;
+            for (std::size_t index = 0; index < images.size(); ++index) {
+                const auto& image = images[index];
+                if (image.logicalResource == bit && image.boundary == when && image.version == version)
+                    return pixel(index, image.width / 2, image.height / 2);
+            }
+            throw std::runtime_error(std::string("Missing frozen version: ") + when + " " +
+                renderer::describePipelineResources(bit) + " v" + std::to_string(version));
+        };
+
+        settings.shadowMethod = renderer::ShadowMethod::Disabled;
+        settings.path = renderer::RenderPath::Forward;
+        snapshot(Pass::ForwardGeometry, "forward-load-store.raframe");
+        bindingVersion(Pass::ForwardGeometry, "Color attachment", 0, Resource::SceneColor, 1, 2);
+        bindingVersion(Pass::ForwardGeometry, "Depth attachment", 0, Resource::SceneDepth, 1, 2);
+        require(boundary(Resource::SceneDepth, "Before", 1)[0] == 1.f &&
+            boundary(Resource::SceneDepth, "After", 2)[0] < 1.f &&
+            !same(boundary(Resource::SceneColor, "Before", 1), boundary(Resource::SceneColor, "After", 2)),
+            "Forward geometry must load the cleared background and publish new color/depth versions.");
+        passed("Forward load/store versions reflect actual clear and geometry color/depth pixels");
+
+        settings.path = renderer::RenderPath::Deferred;
+        settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ScreenSpace;
+        snapshot(Pass::ScreenSpaceGiComposite, "ssgi-versions.raframe");
+        bindingVersion(Pass::ScreenSpaceGi, "Sampled texture", 15, Resource::ProbeLinearRadiance, 1, {});
+        bindingVersion(Pass::ScreenSpaceGiComposite, "Sampled texture", 19, Resource::ScreenSpaceHistory, 0, {});
+        bindingVersion(Pass::ScreenSpaceGiComposite, "Color attachment", 1, Resource::ScreenSpaceHistory, {}, 1);
+        boundary(Resource::ScreenSpaceHistory, "Before", 0);
+        boundary(Resource::ScreenSpaceHistory, "After", 1);
+        boundary(Resource::ScreenSpaceDirectCurrent, "Before", 1);
+        boundary(Resource::MotionVectors, "Before", 1);
+        boundary(Resource::SceneColor, "After", 1);
+        settings.globalIllumination.method = renderer::GlobalIlluminationMethod::Hybrid;
+        snapshot(Pass::ScreenSpaceGi, "hybrid-versions.raframe");
+        bindingVersion(Pass::ScreenSpaceGi, "Sampled texture", 22, Resource::WorldProbeScene, 0, {});
+        bindingVersion(Pass::ScreenSpaceGi, "Sampled texture", 23, Resource::WorldProbeRadiance, 0, {});
+        boundary(Resource::WorldProbeScene, "Before", 0);
+        boundary(Resource::WorldProbeRadiance, "Before", 0);
+        boundary(Resource::ScreenSpaceRawIndirect, "After", 1);
+        passed("Hybrid GI links the screen trace to the two world-cache inputs");
+        settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ProbeGrid;
+        snapshot(Pass::ProbeUpdate, "probe-versions.raframe");
+        bindingVersion(Pass::ProbeUpdate, "Sampled texture", 14, Resource::ProbeHistory, 0, {});
+        bindingVersion(Pass::ProbeUpdate, "Color attachment", 0, Resource::ProbeHistory, {}, 1);
+        boundary(Resource::ProbeHistory, "Before", 0);
+        boundary(Resource::ProbeHistory, "After", 1);
+        boundary(Resource::ProbeRayRadiance, "Before", 1);
+        settings.globalIllumination.method = renderer::GlobalIlluminationMethod::SoftwareWorld;
+        snapshot(Pass::ProbeRayTrace, "world-versions.raframe");
+        bindingVersion(Pass::ProbeRayTrace, "Sampled texture", 22, Resource::WorldProbeScene, 0, {});
+        bindingVersion(Pass::ProbeRayTrace, "Sampled texture", 23, Resource::WorldProbeRadiance, 0, {});
+        boundary(Resource::WorldProbeScene, "Before", 0);
+        boundary(Resource::WorldProbeRadiance, "Before", 0);
+        passed("SSGI and DDGI capture imported history, actual ping-pong outputs, motion and probe rays");
+
+        settings.globalIllumination = {};
+        settings.antiAliasing.method = renderer::AntiAliasingMethod::TAA;
+        renderer.setFrameCaptureOptions({"TAA resolve", true});
+        const auto firstTaa = frame(true);
+        const auto& cold = renderer.frameCapture();
+        require(cold.frameId == firstTaa && std::any_of(cold.graph.versions.begin(), cold.graph.versions.end(), [](const auto& v) {
+            return v.resource == Resource::PreviousAntiAliasingHistory && !v.initialized;
+        }) && std::none_of(cold.resources.begin(), cold.resources.end(), [](const auto& image) {
+            return image.logicalResource == Resource::PreviousAntiAliasingHistory;
+        }), "Cold TAA history must remain marked reset and must not offer uninitialized pixels.");
+        require(renderer.saveFrameCapture(output / "taa-cold.raframe", error), error);
+        snapshot(Pass::AntiAliasing, "taa-versions.raframe");
+        bindingVersion(Pass::AntiAliasing, "Sampled texture", 8, Resource::PreviousAntiAliasingHistory, 0, {});
+        bindingVersion(Pass::AntiAliasingPresent, "Sampled texture", 7, Resource::AntiAliasingHistory, 1, {});
+        boundary(Resource::PreviousAntiAliasingHistory, "Before", 0);
+        boundary(Resource::AntiAliasingHistory, "After", 1);
+        settings.antiAliasing.method = renderer::AntiAliasingMethod::Disabled;
+        const auto retainedFrame = renderer.frameCapture().frameId;
+        frame(true);
+        require(renderer.frameCapture().frameId == retainedFrame &&
+            hasWord(renderer.frameCapture().status, "failed", "Failed"),
+            "A disappearing capture target must retain the previous graph and images.");
+        passed("TAA imported history and output survive the next frame losing the selected route");
+
+        if (renderer.hardwareRayTracingSupported()) {
+            const auto dispatches = renderer.hardwareRayTracingDispatchCount();
+            settings.hardwareRayTracing = true;
+            settings.globalIllumination.method = renderer::GlobalIlluminationMethod::PathTracing;
+            settings.cameraLens.depthOfField.enabled = true;
+            snapshot(Pass::HardwareResolve, "path-resolve.raframe");
+            const auto& pathPasses = renderer.frameCapture().graph.pipeline.passes;
+            require(std::count_if(pathPasses.begin(), pathPasses.end(), [](const auto& pass) {
+                return (pass.kind == Pass::DepthOfFieldCopy || pass.kind == Pass::DepthOfField) &&
+                    pass.skipped && !pass.reason.empty() && pass.reads == Resource::None && pass.writes == Resource::None;
+            }) == 2, "Thin-lens sampling must skip both screen DOF stages in the captured graph.");
+            settings.cameraLens.depthOfField.enabled = false;
+            require(same(boundary(Resource::HardwareImage, "Before", 1), boundary(Resource::SceneColor, "After", 2)),
+                "The resolved color does not match the frozen DXR source.");
+            settings.globalIllumination.mode = renderer::GlobalIlluminationMode::Realtime;
+            snapshot(Pass::HardwareTransport, "realtime-output.raframe");
+            boundary(Resource::IndirectLighting, "After", 1);
+            const auto& realtimeOutput = renderer.frameCapture();
+            require(std::none_of(realtimeOutput.resources.begin(), realtimeOutput.resources.end(),
+                [](const auto& entry) { return entry.logicalResource == Resource::HardwareImage; }) &&
+                std::none_of(realtimeOutput.graph.versions.begin(), realtimeOutput.graph.versions.end(),
+                [](const auto& version) { return version.resource == Resource::HardwareImage; }),
+                "Realtime GI retained a stale whole-frame image from the progressive path.");
+            snapshot(Pass::DeferredLighting, "realtime-transport.raframe");
+            bindingVersion(Pass::DeferredLighting, "Sampled texture", 9, Resource::IndirectLighting, 1, {});
+            boundary(Resource::IndirectLighting, "Before", 1);
+            boundary(Resource::SceneColor, "After", 1);
+            const auto& actual = renderer.frameCapture().graph.pipeline.passes;
+            require(std::any_of(actual.begin(), actual.end(), [](const auto& pass) {
+                return pass.kind == Pass::HardwareResolve && pass.skipped && !pass.reason.empty() &&
+                    pass.reads == Resource::None && pass.writes == Resource::None;
+            }), "Realtime GI invented a resolved color instead of retaining the raster composition.");
+            settings.path = renderer::RenderPath::Forward;
+            snapshot(Pass::ForwardGeometry, "realtime-forward.raframe");
+            bindingVersion(Pass::ForwardGeometry, "Sampled texture", 9, Resource::IndirectLighting, 1, {});
+            boundary(Resource::IndirectLighting, "Before", 1);
+            settings.path = renderer::RenderPath::Deferred;
+            settings.globalIllumination.method = renderer::GlobalIlluminationMethod::ProbeGrid;
+            snapshot(Pass::HardwareTransport, "probe-transport.raframe");
+            bindingVersion(Pass::ProbeComposite, "Sampled texture", 14, Resource::ProbeAtlas, 1, {});
+            bindingVersion(Pass::ProbeComposite, "Sampled texture", 20, Resource::ProbeDepthMoments, 1, {});
+            bindingVersion(Pass::ProbeComposite, "Sampled texture", 21, Resource::ScreenSpaceRawSpecular, 1, {});
+            boundary(Resource::ProbeAtlas, "After", 1);
+            boundary(Resource::ProbeDepthMoments, "After", 1);
+            boundary(Resource::ScreenSpaceRawSpecular, "After", 1);
+            const auto count = renderer.hardwareRayTracingDispatchCount() - dispatches;
+            require(count > 0, "The hardware graph cases did not dispatch any DXR work.");
+            report["hardwareDispatches"] = count;
+            passed("DXR resolve pixels, skipped realtime resolve, and combined probes/reflections share one graph");
+        } else {
+            report["hardwareSkipped"] = renderer.hardwareRayTracingStatus();
+        }
 
         renderer.clearFrameCapture();
         float invalid[4]{};

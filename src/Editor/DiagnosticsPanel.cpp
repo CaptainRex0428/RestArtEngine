@@ -35,6 +35,8 @@ void nextButton(const char* label) {
         ImGui::SameLine();
 }
 
+#include "RenderGraphPanel.inl"
+
 std::filesystem::path saveJsonDialog(const wchar_t* title, const wchar_t* suggested, std::string& error) {
     wchar_t filename[32768]{};
     wcsncpy_s(filename, suggested, std::size(filename) - 1);
@@ -141,7 +143,7 @@ void timingTable(const std::vector<renderer::RenderPassTiming>& passes, bool gpu
 
 void drawEventDetails(const renderer::RenderDrawEvent& event) {
     ImGui::SeparatorText("Selected draw state");
-    ImGui::TextWrapped("Event %llu | Pass %u: %s | %s", static_cast<unsigned long long>(event.eventId),
+    ImGui::TextWrapped("Event %llu | Timing index %u | %s | %s", static_cast<unsigned long long>(event.eventId),
         event.passIndex, event.pass.c_str(), event.command.c_str());
     ImGui::TextWrapped("Actor: %s (%016llX)", event.actorName.c_str(), static_cast<unsigned long long>(event.actorId));
     ImGui::TextWrapped("Mesh: %s (%016llX)", event.meshName.c_str(), static_cast<unsigned long long>(event.meshId));
@@ -168,17 +170,26 @@ void drawEventDetails(const renderer::RenderDrawEvent& event) {
     }
     if ((event.detailedState || !event.bindings.empty()) && ImGui::TreeNode("Bound resources")) {
         if (event.bindings.empty()) ImGui::TextDisabled("No resource bindings were recorded.");
-        if (!event.bindings.empty() && ImGui::BeginTable("Resource bindings", 8,
+        if (!event.bindings.empty() && ImGui::BeginTable("Resource bindings", 9,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
             ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY, {0, 180})) {
-            for (const auto* label : {"Stage / kind", "Slot", "Resource", "Format", "Size / layer", "Stride", "Offset", "Bytes"})
-                ImGui::TableSetupColumn(label, ImGuiTableColumnFlags_WidthFixed, std::string_view(label) == "Resource" ? 210.0f : 120.0f);
+            for (const auto* label : {"Stage / kind", "Slot", "Resource", "Graph version", "Format", "Size / layer", "Stride", "Offset", "Bytes"})
+                ImGui::TableSetupColumn(label, ImGuiTableColumnFlags_WidthFixed,
+                    std::string_view(label) == "Resource" || std::string_view(label) == "Graph version" ? 210.f : 120.f);
             ImGui::TableSetupScrollFreeze(0, 1); ImGui::TableHeadersRow();
             for (const auto& binding : event.bindings) {
                 ImGui::TableNextRow(); ImGui::TableNextColumn();
-                ImGui::Text("%s / %s", binding.stage.c_str(), binding.kind.c_str());
+                ImGui::TextWrapped("%s / %s", binding.stage.c_str(), binding.kind.c_str());
                 ImGui::TableNextColumn(); ImGui::Text("%u", binding.slot);
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(binding.name.c_str());
+                ImGui::TableNextColumn(); ImGui::TextWrapped("%s", binding.name.c_str());
+                ImGui::TableNextColumn();
+                const auto& link = binding.graph;
+                if (link.resource != renderer::PipelineResource::None) {
+                    std::string access = renderer::describePipelineResources(link.resource);
+                    if (link.read) access += " read v" + std::to_string(*link.read);
+                    if (link.write) access += " write v" + std::to_string(*link.write);
+                    ImGui::TextWrapped("%s", access.c_str());
+                } else ImGui::TextDisabled("No graph link");
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(binding.format.c_str());
                 ImGui::TableNextColumn(); ImGui::Text("%u x %u / %u", binding.width, binding.height, binding.layer);
                 ImGui::TableNextColumn(); ImGui::Text("%u", binding.stride);
@@ -551,22 +562,27 @@ void DiagnosticsPanel::drawProfiler(renderer::SceneRenderer& renderer) {
     // list the renderer executed, not a hand-maintained description.
     ImGui::SeparatorText("Render pipeline");
     const auto& pipeline = renderer.activePipeline();
-    ImGui::TextWrapped("%s composition: %zu declared passes (latest main-scene frame).",
+    ImGui::TextWrapped("%s composition: %zu scheduled passes (latest main-scene frame).",
         renderer::toString(pipeline.path), pipeline.passes.size());
+    if (ImGui::CollapsingHeader("Live render graph")) {
+        ImGui::TextWrapped("CPU frame %llu", static_cast<unsigned long long>(frame.frameId));
+        drawRenderGraph(frame.graph, livePass_, liveVersion_);
+    }
     if (!pipeline.passes.empty() &&
         ImGui::BeginTable("Pipeline passes", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-            ImGuiTableFlags_Resizable)) {
+            ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX, {}, 675.f)) {
         ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthFixed, 190);
         ImGui::TableSetupColumn("Reads", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Writes", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
         for (const auto& pass : pipeline.passes) {
             ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(std::string(pass.name).c_str());
+            ImGui::TableNextColumn(); ImGui::TextWrapped("%s%s", pass.name.c_str(), pass.skipped ? " (skipped)" : "");
+            if (!pass.reason.empty()) ImGui::TextWrapped("%s", pass.reason.c_str());
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(renderer::describePipelineResources(pass.reads).c_str());
+            ImGui::TextWrapped("%s", renderer::describePipelineResources(pass.reads).c_str());
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(renderer::describePipelineResources(pass.writes).c_str());
+            ImGui::TextWrapped("%s", renderer::describePipelineResources(pass.writes).c_str());
         }
         ImGui::EndTable();
     }
@@ -633,10 +649,13 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
                 options.pass.clear(); changed = true;
             }
             for (const auto& pass : renderer.activePipeline().passes) {
-                const std::string name(pass.name);
-                if (ImGui::Selectable(name.c_str(), options.pass == name)) {
-                    options.pass = name; changed = true;
+                if (pass.kind == renderer::RenderPassKind::FrameCapture) continue;
+                if (ImGui::Selectable(pass.name.c_str(), options.pass == pass.name,
+                        pass.skipped ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None)) {
+                    options.pass = pass.name; changed = true;
                 }
+                if (pass.skipped && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", pass.reason.c_str());
             }
             ImGui::EndCombo();
         }
@@ -691,6 +710,7 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
     if (displayedCaptureFrame_ != capture.frameId) {
         displayedCaptureFrame_ = capture.frameId;
         resource_ = 0; selectedDraw_ = -1; capturedTraceEvent_ = 0;
+        capturedPass_ = capturedVersion_ = 0;
         pixelX_ = pixelY_ = 0; pixelValid_ = false;
     }
     ImGui::TextWrapped("Captured frame %llu | %s | shader revision %llu | CPU submit %.3f ms",
@@ -700,6 +720,71 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
         capture.offline ? "Offline capture" : "Session capture", capture.backend.c_str(), capture.width, capture.height,
         capture.events.size(), static_cast<unsigned long long>(capture.droppedEvents));
     ImGui::TextWrapped("Frozen resources remain independent of live edits, resize and shader compilation.");
+    if (ImGui::CollapsingHeader("Captured render graph")) {
+        if (!capture.graph.valid()) {
+            ImGui::TextWrapped("This legacy package has pass descriptions but no recorded resource versions.");
+        } else {
+            const auto& graph = capture.graph;
+            const auto& passes = graph.pipeline.passes;
+            const bool validImage = resource_ >= 0 && static_cast<std::size_t>(resource_) < capture.resources.size();
+            ImGui::BeginDisabled(!validImage);
+            if (ImGui::Button("Trace selected image") && validImage) {
+                const auto& image = capture.resources[static_cast<std::size_t>(resource_)];
+                if (const auto* version = renderer::capturedVersion(graph, image)) {
+                    capturedVersion_ = static_cast<std::uint32_t>(version - graph.versions.data());
+                    capturedPass_ = version->producer == renderer::noGraphPass ? version->firstUse : version->producer;
+                }
+            }
+            ImGui::EndDisabled();
+            nextButton("Trace selected Draw");
+            const bool validDraw = selectedDraw_ >= 0 && static_cast<std::size_t>(selectedDraw_) < capture.events.size();
+            ImGui::BeginDisabled(!validDraw);
+            if (ImGui::Button("Trace selected Draw") && validDraw) {
+                const auto& draw = capture.events[static_cast<std::size_t>(selectedDraw_)];
+                for (std::uint32_t i = 0; i < passes.size(); ++i) {
+                    if (passes[i].name != draw.pass) continue;
+                    capturedPass_ = i;
+                    // Prefer an attachment written by this Draw. A partial
+                    // event without binding information still identifies its stage.
+                    for (const auto& binding : draw.bindings) {
+                        if (!binding.graph.write) continue;
+                        if (const auto* output = graph.versionAt(binding.graph.resource, i, false)) {
+                            capturedVersion_ = static_cast<std::uint32_t>(output - graph.versions.data());
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            ImGui::EndDisabled();
+            drawRenderGraph(graph, capturedPass_, capturedVersion_);
+            const auto& stage = passes[capturedPass_];
+            const auto hasDraws = std::any_of(capture.passes.begin(), capture.passes.end(), [&](const auto& timing) {
+                return timing.name == stage.name && timing.firstEventId != 0;
+            });
+            ImGui::BeginDisabled(!hasDraws);
+            if (ImGui::Button("Filter stage draws")) {
+                std::snprintf(eventFilter_.data(), eventFilter_.size(), "%s", stage.name.c_str());
+                selectedDraw_ = -1;
+            }
+            ImGui::EndDisabled();
+            const auto image = std::find_if(capture.resources.begin(), capture.resources.end(), [&](const auto& item) {
+                return capturedVersion_ < graph.versions.size() &&
+                    renderer::capturedVersion(graph, item) == &graph.versions[capturedVersion_];
+            });
+            nextButton("Show frozen image");
+            ImGui::BeginDisabled(image == capture.resources.end());
+            if (ImGui::Button("Show frozen image") && image != capture.resources.end()) {
+                resource_ = static_cast<int>(image - capture.resources.begin());
+                pixelX_ = pixelY_ = 0;
+                pixelValid_ = false;
+            }
+            ImGui::EndDisabled();
+            if (image == capture.resources.end() && capturedVersion_ < graph.versions.size())
+                ImGui::TextWrapped("No image was frozen for this version. Capture the producing stage to inspect its output.");
+            ImGui::Separator();
+        }
+    }
     if (!capture.resources.empty()) {
         resource_ = std::clamp(resource_, 0, static_cast<int>(capture.resources.size()) - 1);
         ImGui::SetNextItemWidth(-1);
@@ -712,6 +797,8 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
             ImGui::EndCombo();
         }
         const auto& resource = capture.resources[static_cast<std::size_t>(resource_)];
+        if (capture.graph.valid()) ImGui::TextWrapped("%s v%u",
+            renderer::describePipelineResources(resource.logicalResource).c_str(), resource.version);
         ImGui::TextWrapped("Pass: %s | boundary: %s | layer %u | event %llu",
             resource.pass.empty() ? "Final frame outputs" : resource.pass.c_str(), resource.boundary.c_str(), resource.layer,
             static_cast<unsigned long long>(resource.eventId));

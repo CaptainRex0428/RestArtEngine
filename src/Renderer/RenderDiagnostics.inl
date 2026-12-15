@@ -8,7 +8,7 @@
     Clock::time_point diagnosticStart{}, passStart{};
     std::unique_ptr<rae::diagnostics::TraceScope> diagnosticPassTrace;
     std::size_t activePass = static_cast<std::size_t>(-1);
-    static constexpr std::size_t maxDiagnosticPasses = 16;
+    static constexpr std::size_t maxDiagnosticPasses = maxGraphPasses;
     struct TimingSlot {
         ComPtr<ID3D11Query> disjoint;
         std::array<ComPtr<ID3D11Query>, 2 + maxDiagnosticPasses * 2> timestamps;
@@ -147,6 +147,7 @@
         diagnosticFrame.drawCalls = diagnosticFrame.triangles = 0;
         diagnosticFrame.droppedEvents = 0;
         diagnosticFrame.passes.clear(); diagnosticFrame.events.clear();
+        diagnosticFrame.graph = {};
         activePass = static_cast<std::size_t>(-1);
         activeTiming = nullptr;
         if (native12) {
@@ -206,15 +207,75 @@
         passStart = Clock::now();
         diagnosticFrame.passes.back().cpuStartMs = std::chrono::duration<double, std::milli>(passStart - diagnosticStart).count();
         diagnosticFrame.passes.back().firstEventId = diagnosticFrame.events.size() + 1;
-        for (const auto& declaration : pipeline.passes) if (declaration.name == name) {
-            diagnosticFrame.passes.back().reads.push_back(describePipelineResources(declaration.reads));
-            diagnosticFrame.passes.back().writes.push_back(describePipelineResources(declaration.writes));
-        }
         if (rae::diagnostics::profiler().isRecording())
             diagnosticPassTrace = std::make_unique<rae::diagnostics::TraceScope>(
                 std::string(name).c_str(), "Renderer CPU");
         if (activeTiming && context) context->End(activeTiming->timestamps[2 + activePass * 2].Get());
         if (native12 && !gpuQueriesUnavailable) try { native12->beginDiagnosticPass(name); } catch (...) { gpuQueriesUnavailable = true; }
+    }
+
+    // Called while recording a Draw, before ping-pong images are swapped.
+    // Return possible roles of aliased allocations. The pass disambiguates
+    // them when the executed graph is finalized.
+    PipelineResource graphTextureRoles(const rhi::TextureHandle& image) const {
+        using R = PipelineResource;
+        if (!image) return R::None;
+        if (image == sceneColorImage || image == swapchainImage) return R::SceneColor;
+        if (image == sceneDepthImage) return R::SceneDepth;
+        if (image == dofSourceImage) return R::DepthOfFieldSource;
+        if (image == outline.mask()) return R::SelectionMask;
+        if (image == shadowImage) return R::ShadowMap;
+        if (image == gbufferImages[0]) return R::GBufferAlbedo;
+        if (image == gbufferImages[1]) return R::GBufferNormal;
+        if (image == gbufferImages[2]) return R::GBufferPosition;
+        if (image == motionImage) return R::MotionVectors;
+        if (image == aaSourceImage) return R::AntiAliasingSource;
+        if (image == aaHistoryImages[aaHistoryRead]) return R::PreviousAntiAliasingHistory;
+        if (image == aaHistoryImages[1 - aaHistoryRead]) return R::AntiAliasingHistory;
+        if (image == ssgiDirectCurrentImage) return R::ScreenSpaceDirectCurrent;
+        if (image == ssgiRawImage) return R::ScreenSpaceRawIndirect;
+        if (image == ssgiFilteredImage) return R::ScreenSpaceFilteredIndirect;
+        if (image == ssgiSpecularRawImage || image == hardwareReflectionImage) return R::ScreenSpaceRawSpecular;
+        if (image == ssgiIndirectHistoryImage || image == ssgiIndirectHistoryWriteImage) return R::ScreenSpaceHistory;
+        if (image == nativeIndirectCopy) return R::IndirectLighting | R::ScreenSpaceRawSpecular;
+        if (image == hybridIndirectImage) return R::IndirectLighting;
+        if (image == worldProbeSurface) return R::WorldProbeScene;
+        if (image == worldProbeRadiance) return R::WorldProbeRadiance;
+        if (image == probeLinearImage) return R::ProbeLinearRadiance;
+        if (image == probeRayImage) return R::ProbeRayRadiance;
+        if (image == probeAtlasA) return R::ProbeHistory | R::ProbeAtlas;
+        if (image == probeAtlasB) return R::ProbeHistory;
+        if (image == filteredProbeAtlas) return R::ProbeAtlas | R::CachedWorldProbeAtlas;
+        if (image == probeDepthAtlasImage) return R::ProbeDepthMoments;
+        return R::None; // Per-Draw material textures have their own asset identity.
+    }
+
+    void publishDiagnosticGraph(RenderGraph&& graph) {
+        // The transport may have dropped optional outputs or a later pass
+        // may have been skipped after the initial schedule was compiled.
+        // Associate timings only with stages which really executed.
+        for (auto& timed : diagnosticFrame.passes) {
+            for (std::uint32_t i = 0; i < graph.pipeline.passes.size(); ++i) {
+                const auto& pass = graph.pipeline.passes[i];
+                if (pass.skipped || pass.name != timed.name) continue;
+                timed.reads.push_back(describePipelineResources(pass.reads));
+                timed.writes.push_back(describePipelineResources(pass.writes));
+                if (captureRequested && timed.firstEventId) {
+                    for (auto event = timed.firstEventId; event <= timed.lastEventId; ++event) {
+                        for (auto& binding : diagnosticFrame.events[event - 1].bindings) {
+                            if (binding.graph.resource == PipelineResource::None) continue;
+                            binding.graph = graphBindingVersions(graph, i, binding);
+                            if (binding.graph.resource == PipelineResource::None && pendingCaptureError.empty()) {
+                                pendingCaptureError = "Undeclared or ambiguous graph binding in " + pass.name +
+                                    " at Draw " + std::to_string(event) + ": " + binding.name;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        diagnosticFrame.graph = std::move(graph);
     }
 
     RenderDrawEvent* recordDraw(std::uint64_t actor, std::uint64_t mesh, std::uint64_t material,

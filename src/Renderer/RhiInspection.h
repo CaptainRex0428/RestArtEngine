@@ -4,6 +4,7 @@
 #include <RestArtEngine/Renderer/RenderDiagnostics.h>
 
 #include <cstring>
+#include <functional>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -15,7 +16,9 @@ namespace rae::renderer {
 // owns values, never backend resources or borrowed native pointers.
 class RhiInspection final : public rhi::CommandContext {
 public:
-    explicit RhiInspection(rhi::CommandContext& target) : target_(target) {}
+    using TextureRoles = std::function<PipelineResource(const rhi::TextureHandle&)>;
+    explicit RhiInspection(rhi::CommandContext& target, TextureRoles roles = {})
+        : target_(target), roles_(std::move(roles)) {}
     void start(bool enabled) {
         enabled_ = enabled;
         bytes_ = uploadBytes_ = 0;
@@ -154,10 +157,15 @@ private:
             if (static_cast<unsigned>(pipeline.colorWriteMask) & (1u << channel)) state << "RGBA"[channel];
         state << " | Samples 1";
         event.pipelineState = state.str();
-        const auto texture = [&](const rhi::TextureHandle& image, std::string kind, std::uint32_t slot, std::uint32_t layer) {
+        const auto texture = [&](const rhi::TextureHandle& image, std::string kind, std::uint32_t slot,
+                                 std::uint32_t layer, bool load = false) {
             if (!image) return;
             const auto& description = image->description();
             RenderResourceBinding binding;
+            if (roles_) {
+                binding.graph.resource = roles_(image);
+                binding.graph.load = load;
+            }
             binding.stage = kind == "Sampled texture" ? "PS" : "Output";
             binding.kind = std::move(kind); binding.slot = slot; binding.name = description.name;
             binding.width = description.width; binding.height = description.height; binding.layer = layer;
@@ -169,8 +177,9 @@ private:
             event.bindings.push_back(std::move(binding));
         };
         for (std::uint32_t index = 0; index < pass_.colors.size(); ++index)
-            texture(pass_.colors[index].texture, "Color attachment", index, 0);
-        if (pass_.depth) texture(pass_.depth->texture, "Depth attachment", 0, pass_.depth->layer);
+            texture(pass_.colors[index].texture, "Color attachment", index, 0, pass_.colors[index].load == rhi::LoadOp::Load);
+        if (pass_.depth) texture(pass_.depth->texture, "Depth attachment", 0, pass_.depth->layer,
+            pass_.depth->load == rhi::LoadOp::Load);
         for (const auto& read : pass_.reads) texture(read.texture, "Sampled texture", read.slot, 0);
         for (unsigned slot = 0; slot < materialTextures_.size(); ++slot)
             texture(materialTextures_[slot], "Sampled texture", rhi::firstMaterialTextureSlot + slot, 0);
@@ -216,6 +225,7 @@ private:
     }
 
     rhi::CommandContext& target_;
+    TextureRoles roles_;
     bool enabled_ = false, haveDraw_ = false;
     std::uint32_t indexOffset_ = 0;
     std::size_t bytes_ = 0, uploadBytes_ = 0;

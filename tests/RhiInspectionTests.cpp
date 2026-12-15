@@ -90,8 +90,10 @@ const RenderResourceBinding& binding(const RenderDrawEvent& event, const char* k
 
 void versionsAndForwarding() {
     ForwardingContext target;
-    RhiInspection inspection(target);
     Setup resources;
+    RhiInspection inspection(target, [&](const rhi::TextureHandle& image) {
+        return image == resources.color ? PipelineResource::SceneColor : PipelineResource::None;
+    });
     inspection.start(true); resources.bind(inspection);
     std::array<std::uint8_t, 16> first{}, second{}, rejectedBytes{};
     first.fill(17); second.fill(34); rejectedBytes.fill(51);
@@ -104,6 +106,9 @@ void versionsAndForwarding() {
     inspection.describe(before);
     require(before.detailedState && before.command == "DrawIndexed" && before.firstIndex == 7 && before.baseVertex == -3,
         "Successful indexed parameters must be captured at the draw.");
+    const auto& output = binding(before, "Color attachment");
+    require(output.graph.resource == PipelineResource::SceneColor && output.graph.load,
+        "Snapshot must retain the attachment's identity and load operation without retaining the handle.");
     require(before.constants.size() == 2 && before.constants[0].version == 1 && before.constants[0].bytes[0] == 17 &&
         before.constants[1].bytes[0] == 17 && before.viewport[0] == 1,
         "Later writes and viewport changes must not mutate the previous draw snapshot.");

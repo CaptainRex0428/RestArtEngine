@@ -58,7 +58,7 @@ Auto 当前直接选择 11，属于初始选择，因此回退开关关闭也可
 
 Inspector 和 GPU 计时属于已接入的诊断契约，具体后端仍须按[诊断验收](Diagnostics.md#验收要求)取得实际结果。GPU Pass 样本只覆盖主场景队列，不自动包含 ImGui 副窗口、Present 或独立混合 DXR 队列。CPU 时间、进程 working set/private memory、逻辑 GPU 缓存估算和驱动驻留是不同数据，不能混标为同一性能或显存读数。
 
-Frame Inspector 的 `.raframe` 包包含原始资源载荷、Draw/绑定/常量/Shader/Trace 描述，可在另一渲染会话打开；旧 metadata JSON 不含图像。选定 Pass 的 Before 仅保留本帧此前初始化的资源，资源具有自己的边界/层身份；选择 Draw 只检查记录状态，不重放该事件。raw 资源预算最高 256 MiB，超预算或包损坏等失败保留上一次有效捕获；详细规则见 [Diagnostics](Diagnostics.md#帧捕获与生命周期)。这些能力不意味着已完成外部 RenderDoc 抓帧验收。
+Frame Inspector 的 `.raframe` 包包含原始资源载荷、Draw/绑定/常量/Shader/Trace 描述，可在另一渲染会话打开；旧 metadata JSON 不含图像。选定 Pass 的 Before 可保留本帧此前产生的资源、已初始化的跨帧历史及有效的缓存输入。资源按读写版本、边界和层区分；选择 Draw 只检查记录状态，不重放该事件。raw 资源预算最高 256 MiB，超预算或包损坏等失败保留上一次有效捕获；详细规则见 [Diagnostics](Diagnostics.md#帧捕获与生命周期)。这些能力不意味着已完成外部 RenderDoc 抓帧验收。
 
 ## 命令行覆盖
 
@@ -103,7 +103,7 @@ D3D11 没有 DXR 接口；DXR 是 D3D12 的光追 API。混合模式中的硬件
 
 窗口、设备、ImGui、加载图片、截图及 Inspector 资源复制和读回按实际后端执行。解析光追结构化缓冲仍依赖 D3D11。混合模式使用 DXR 共享桥，原生 D3D12 直接在光栅设备上执行 DXR。旧 `IRenderBackend` 生命周期骨架不参与上述 RHI 执行。
 
-D3D12 后端根据实际附件／采样／复制／UI／呈现用途记录资源状态转换与同步。共享 Pass 声明已绑定真实资源，但尚未统一覆盖所有上传、copy、UI 和 present 的图依赖；没有完整 Render Graph 编译、瞬态别名或多队列调度。后端执行资源屏障不能等同于已经实现通用 Render Graph。
+场景 [Render Graph](RenderPipeline.md) 依据资源版本构建 RAW、WAR、WAW 与显式顺序依赖，按稳定拓扑序执行并记录使用区间。D3D12 后端按实际用途处理资源屏障。图编译目前没有生成自动屏障或瞬态资源别名，也没有调度多条队列。上传、UI、呈现和 DXR 内部阶段仍有独立的执行逻辑。
 
 验证入口：`RhiTests` 使用 D3D11 WARP 实际绘制并 staging 回读；`D3D12RhiTests` 仅链接原生 D3D12 后端，离屏回读验证逐 Draw 常量版本、单层阴影数组采样、Load/Clear、无效绑定和无 present 的 UI 退役。后者需要可用 D3D12 设备（硬件或 WARP），设备不可用直接失败，不将跳过算作通过。
 

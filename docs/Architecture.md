@@ -23,7 +23,7 @@
 | `include/RestArtEngine/Assets/`、`src/Assets/` | `AssetLibrary`、CPU 网格、材质参数、统一 OBJ／FBX 导入与资产文件读写；导入契约见 [Importing.md](Importing.md)。 |
 | `include/RestArtEngine/Renderer/`、`src/Renderer/` | 渲染接口、GPU 资源、前向与延迟渲染、Shader 编译与 GPU 管线替换。 |
 | `include/RestArtEngine/Renderer/Rhi.h`、`src/Renderer/D3D11/`、`src/Renderer/D3D12/D3D12Rhi.*` | 实际资源、Shader、图形管线、附件 Pass、绑定与绘制契约；D3D11 与实验性原生 D3D12 实现；窗口／UI 等原生互操作留在后端边界。 |
-| `include/RestArtEngine/Renderer/RenderPipeline.h`、`src/Renderer/Pipelines/` | 一帧的 Pass 顺序、资源读写边、组合与校验；只描述结构与依赖，不持有 GPU 资源。 |
+| `include/RestArtEngine/Renderer/RenderPipeline.h`、`src/Renderer/Pipelines/` | 组合场景 Pass，编译资源版本、依赖、使用区间和执行顺序。图只保存逻辑信息，GPU 资源由渲染器持有。 |
 | `src/Renderer/Passes/` | 已抽出的渲染阶段（当前为阴影深度图）；阴影通过 RHI 命令与实际深度数组句柄执行，资源所有权仍属渲染器。 |
 | `include/RestArtEngine/Renderer/RenderFeatures.h`、`src/Renderer/RenderFeatures.cpp` | 构建可用性／设备能力／帧前置条件三层特性状态与阻塞原因。 |
 | `Renderer/RenderDiagnostics.h`、`FrameCaptureArchive.*`、`FrameCaptureMetadata.*` | 渲染事件、冻结资源与 `.raframe` 离线包的自有数据契约及校验；采集在 Renderer，显示在 DiagnosticsPanel。 |
@@ -215,7 +215,9 @@ F11 全屏由 `MinimalApp` 管理 Win32 窗口样式、位置及 UI 显示状态
 
 长期目标是支持 PBR 与 NPR 两套渲染体系：共享适用的底层资源、Shader 系统和管线阶段，同时允许独立的材质模型、Pass 组合与专属 Feature。体系选择、Forward／Deferred 路径及图形后端分别建模；当前 PBR 着色基础与编辑器描边不代表完整双体系已实现。目标、兼容约束与待设计范围统一见 [PBR 与 NPR 双体系目标](RenderingDevelopment.md#pbr-与-npr-双体系目标)。
 
-一帧的 Pass 顺序与资源依赖由 `RenderPipeline` 声明、由 `SceneRenderer` 按声明执行；声明同时驱动诊断标签、文档表格与 CPU 测试，新增 Pass／特性的落点见 [渲染管线组合层](RenderPipeline.md)。主场景几何、阴影及 Forward/Deferred 已通过 D3D11／实验性 D3D12 的实际 RHI 资源／命令执行，见[后端执行范围](RenderBackends.md#实际-rhi-执行范围)。执行仍是固定 Pass 顺序；D3D12 后端依据真实用途记录资源转换屏障与 fence 同步，但尚无完整 Render Graph 编译、瞬态别名和多队列调度。后端的资源状态管理不等于通用图调度。
+场景管线用 `RenderPipeline` 声明 Pass 的输入与输出。`compileRenderGraph` 为每次写入分配版本，计算依赖与使用区间，并按稳定拓扑顺序交给 `SceneRenderer` 执行。若运行时跳过阶段或硬件输出失效，渲染器按实际读写重新编译诊断图。Profiler 与 Frame Inspector 分别展示当前帧和冻结帧，详见[渲染管线](RenderPipeline.md)与[诊断工具](Diagnostics.md)。
+
+主场景几何、阴影及 Forward/Deferred 经 D3D11 或实验性 D3D12 的 RHI 提交，见[后端执行范围](RenderBackends.md#实际-rhi-执行范围)。当前图以跨阶段的逻辑资源为单位。D3D12 资源转换和 fence 同步由后端处理。图编译器尚未接管上传、全部内部 DXR 命令、UI 和呈现，也未实现自动屏障、瞬态内存别名或多队列调度。
 
 性能 Trace、帧事件/资源检查和视口数据可视化共用诊断语义，模块分工、捕获生命周期与实施边界见 [Diagnostics.md](Diagnostics.md)。Core 负责 CPU Trace，Renderer 负责真实渲染数据，Editor 负责工具界面；诊断状态不写入场景或材质资产。
 
