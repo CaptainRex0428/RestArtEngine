@@ -136,7 +136,7 @@ UI 原始资源预算可设 16–256 MiB；API 将预算限制在 1 字节至 25
 
 `Debug` 提供 Profiler、Frame Inspector 和捕获入口。Diagnostics 是按需打开的可关闭工具窗，复用 Black / Dark Blue 主题与原生 Docking；已有布局身份保持稳定。现有 Screenshot / F9 继续保存合成后的窗口图片，与帧资源捕获分开。
 
-Diagnostics 提供 Profiler、Frame Inspector、Runtime 页签。Profiler 显示当前录制状态、最近完成帧、线程时间线和 Scope 聚合；Frame Inspector 提供 Pass/预算设置、事件筛选与选择、Draw 状态、资源/通道/像素和冻结的 CPU 数据；Runtime 按严重性/分类/文本筛选消息。窗口保留双主题与原生 Docking，窄窗口中的工具按钮换行。
+Diagnostics 提供 Profiler、Frame Inspector、Runtime 页签。Profiler 显示当前录制状态、最近完成帧、线程时间线和 Scope 聚合；Frame Inspector 提供 Pass/预算设置、事件筛选与选择、Draw 状态、资源/通道/像素和冻结的 CPU 数据；Runtime 按严重性/分类/文本筛选消息。窗口支持双主题与原生 Docking。窄窗口中工具按钮自动换行。资源名放不进下拉框时，框内显示资源版本，完整名称在下方换行。旧包缺少版本或版本名称仍然过长时，框内显示图像序号。
 
 Frame Inspector 持续显示 `Captured` 与捕获帧身份，离线包明确标为 Offline。冻结图像中的像素选择不操作 Live 场景，不改变 Actor 选择、Gizmo 或 Undo。诊断窗获得焦点后，场景快捷键不得穿透。未来若添加 Live 像素工具，需要在拾取/拖动前统一分配输入所有权。
 

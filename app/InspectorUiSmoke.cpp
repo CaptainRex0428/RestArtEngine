@@ -283,6 +283,9 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
                 frame("inspector_" + suffix + "_" + width);
                 require(renderedText.find("Captured frame") != std::string::npos && renderedText.find("Metadata export contains no images") != std::string::npos,
                     "The Frame Inspector lost frozen identity or export scope text.");
+                require(renderedText.find("SceneColor (after viewport debug / outline)") != std::string::npos &&
+                    renderedText.find(width == "narrow" ? "{ SceneColor v" : "{ SceneColor (after") != std::string::npos,
+                    "The resource selector must keep the full name readable and use a short version in narrow panels.");
                 clickControl("Read pixel");
                 frame("inspector_pixel_" + suffix + "_" + width);
                 require(renderedText.find("RGBA =") != std::string::npos,
@@ -326,6 +329,11 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         frame("inspector_capture_settings");
         require(renderedText.find("Capture boundary") != std::string::npos && renderedText.find("Resource budget") != std::string::npos,
             "Capture settings did not expand through actual widget input.");
+        show(editor::DiagnosticsTab::FrameInspector, {300, 640});
+        frame("inspector_capture_settings_narrow");
+        require(renderedText.find("Before and after the pass") != std::string::npos &&
+            renderedText.find("Resource budget") != std::string::npos, "Narrow capture settings lost the pass or budget control.");
+        show(editor::DiagnosticsTab::FrameInspector, {760, 660});
         clickControl("Capture settings");
         locate(diagnosticWindow(), ImHashStr("##Event filter", 0, tabSeed()));
         ImGui::SetScrollY(diagnosticWindow(), diagnosticWindow()->Scroll.y + 150); frame();

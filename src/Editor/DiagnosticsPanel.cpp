@@ -660,7 +660,7 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
             ImGui::EndCombo();
         }
         ImGui::BeginDisabled(options.pass.empty());
-        changed |= ImGui::Checkbox("Capture before and after selected pass", &options.beforeAfter);
+        changed |= ImGui::Checkbox("Before and after the pass", &options.beforeAfter);
         ImGui::EndDisabled();
         int budget = static_cast<int>(std::clamp<std::uint64_t>(options.budgetBytes / (1024 * 1024), 16, 256));
         ImGui::SetNextItemWidth(-1);
@@ -787,18 +787,39 @@ void DiagnosticsPanel::drawFrameInspector(renderer::SceneRenderer& renderer) {
     }
     if (!capture.resources.empty()) {
         resource_ = std::clamp(resource_, 0, static_cast<int>(capture.resources.size()) - 1);
+        // In a narrow panel the pass prefix can consume the entire preview.
+        // Keep a short identity in the combo and wrap its full description below.
+        const auto& selected = capture.resources[static_cast<std::size_t>(resource_)];
+        const float previewWidth = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()
+            - 2.0f * ImGui::GetStyle().FramePadding.x - 1.0f;
+        const auto fits = [&](const std::string& text) { return ImGui::CalcTextSize(text.c_str()).x <= previewWidth; };
+        const bool compact = !fits(selected.name);
+        std::string preview;
+        bool versionInPreview = false;
+        if (compact) {
+            if (capture.graph.valid())
+                preview = renderer::describePipelineResources(selected.logicalResource) + " v" + std::to_string(selected.version);
+            versionInPreview = !preview.empty() && fits(preview);
+            if (!versionInPreview)
+                preview = "Image " + std::to_string(resource_ + 1) + " of " + std::to_string(capture.resources.size());
+        }
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo("##Captured resource", capture.resources[static_cast<std::size_t>(resource_)].name.c_str())) {
+        if (ImGui::BeginCombo("##Captured resource", compact ? preview.c_str() : selected.name.c_str())) {
             for (std::size_t index = 0; index < capture.resources.size(); ++index) {
-                if (ImGui::Selectable(capture.resources[index].name.c_str(), resource_ == static_cast<int>(index))) {
+                const auto& name = capture.resources[index].name;
+                ImGui::PushID(static_cast<int>(index));
+                if (ImGui::Selectable(name.c_str(), resource_ == static_cast<int>(index))) {
                     resource_ = static_cast<int>(index); pixelValid_ = false; pixelX_ = pixelY_ = 0;
                 }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name.c_str());
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
         const auto& resource = capture.resources[static_cast<std::size_t>(resource_)];
-        if (capture.graph.valid()) ImGui::TextWrapped("%s v%u",
-            renderer::describePipelineResources(resource.logicalResource).c_str(), resource.version);
+        if (compact) ImGui::TextWrapped("%s", resource.name.c_str());
+        if (capture.graph.valid() && !versionInPreview)
+            ImGui::TextWrapped("%s v%u", renderer::describePipelineResources(resource.logicalResource).c_str(), resource.version);
         ImGui::TextWrapped("Pass: %s | boundary: %s | layer %u | event %llu",
             resource.pass.empty() ? "Final frame outputs" : resource.pass.c_str(), resource.boundary.c_str(), resource.layer,
             static_cast<unsigned long long>(resource.eventId));
