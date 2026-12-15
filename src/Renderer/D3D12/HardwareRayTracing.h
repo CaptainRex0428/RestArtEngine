@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../MaterialGraphData.h"
 #include <RestArtEngine/Renderer/GlobalIllumination.h>
 #include <RestArtEngine/Renderer/Lighting.h>
 #include <RestArtEngine/Renderer/RenderDiagnostics.h>
@@ -7,7 +8,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,9 +22,20 @@ struct ID3D12Device;
 struct ID3D12CommandQueue;
 struct ID3D12Resource;
 namespace rae::scene { class World; }
-namespace rae::assets { class AssetLibrary; struct MaterialAsset; }
 
 namespace rae::renderer::d3d12 {
+
+// The DXR queue runs before the raster list is submitted, and the hybrid
+// renderer even uses a different device. Keep a private copy of sampled images.
+struct GraphTexture;
+inline constexpr unsigned maxRayGraphTextures = 1024;
+struct MaterialTable {
+    std::unordered_map<assets::AssetId, unsigned> indices;
+    std::vector<MaterialGraphConstants> programs;
+    std::vector<std::shared_ptr<GraphTexture>> textures;
+    std::string customSource;
+    std::uint64_t revision = 0;
+};
 
 // Internal DX11/DX12 bridge. Native resource ownership stays in this module;
 // neither project data nor scene/assets depend on the bridge or on DirectX.
@@ -84,8 +98,18 @@ public:
                          const std::filesystem::path& materialPath,
                          const std::string& sceneSource,
                          const std::string& materialSource, std::string& error);
+    // Checked before scheduling a dispatch. Pixel-only HLSL must not silently
+    // run the last successful but unrelated compute variant.
+    bool prepareGraphPipeline(const std::filesystem::path& shaderRoot,
+                              const std::filesystem::path& materialPath,
+                              const std::string& sceneSource, const std::string& materialSource,
+                              const std::string& customSource, std::string& error);
+    std::shared_ptr<GraphTexture> createGraphTexture(std::uint32_t width, std::uint32_t height,
+        std::span<const std::byte> pixels, bool srgb, std::string& error);
+    // A GC pass may skip this attempt rather than wait for a pending submission.
+    bool releaseIdleGraphResources();
     bool render(const Frame&, const scene::World&, const assets::AssetLibrary&,
-                const assets::MaterialAsset* materialOverride, std::string& error);
+                const assets::MaterialAsset* materialOverride, const MaterialTable&, std::string& error);
     // Borrowed until the next render/resize or shutdown. A successful render
     // queues a DX11 wait, so subsequent copies on the borrowed context are safe.
     [[nodiscard]] ID3D11Texture2D* output() const;

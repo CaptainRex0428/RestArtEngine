@@ -99,7 +99,9 @@ struct FeatureCapabilities {
     bool hardwareRayTracingDevice = false;
     bool hardwarePipelineReady = false;
     bool hardwareDepthCompatible = true;
+    // Presence alone blocks the legacy analytic preview, not DXR.
     bool hardwareMaterialGraph = false;
+    std::string hardwareMaterialGraphBlockReason;
     // The pipeline exists but the last dispatch failed; the request is kept and
     // the raster image is retained until the user retries.
     bool hardwareFrameFailed = false;

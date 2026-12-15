@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -588,12 +590,14 @@ void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
     graph.nodes[3].op = Op::Multiply; graph.nodes[3].a = 1; graph.nodes[3].b = 2;
     graph.nodes[4].op = Op::Saturate; graph.nodes[4].a = 3;
     graph.baseColor = 4; graph.roughness = 2; graph.metallic = 2;
+    std::array<Pixels, 2> rasterStripes;
     for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
         settings.path = path;
         settings.debugView = 2;
         graph.nodes[0].uvSet = 0;
         graph.nodes[2].value[0] = .5f;
         const auto striped = render(&material);
+        rasterStripes[path == renderer::RenderPath::Forward ? 0 : 1] = striped;
         unsigned redPixels = 0, bluePixels = 0;
         for (size_t i = 0; i < striped.size(); i += 4) {
             if (striped[i] > 160 && striped[i + 1] < 15 && striped[i + 2] < 15) ++redPixels;
@@ -685,25 +689,133 @@ void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
     settings.hardwareRayTracing = true;
     (void)render(nullptr);
     const bool supportsDxr = renderer.hardwareRayTracingSupported();
-    if (supportsDxr) require(renderer.hardwareRayTracingActive(), renderer.hardwareRayTracingStatus());
-    const auto dispatches = renderer.hardwareRayTracingDispatchCount();
-    require(nearPixel(center(render(&custom)), {186,0,0}, 5), "Requesting DXR lost the raster graph colour.");
-    const auto& hardwareFeature = renderer.renderFeatures().at(renderer::RenderFeature::HardwareRayTracing);
-    require(!renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() == dispatches &&
-        hardwareFeature.state != renderer::FeatureState::Off && !hardwareFeature.reason.empty(),
-        "The graph fallback dispatched DXR or discarded its request.");
+    const auto trace = [&](const assets::MaterialAsset* draft) {
+        const auto before = renderer.hardwareRayTracingDispatchCount();
+        auto pixels = render(draft);
+        require(renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() > before &&
+                renderer.renderFeatures().isActive(renderer::RenderFeature::HardwareRayTracing),
+            "Expected a hardware dispatch. " + renderer.hardwareRayTracingStatus());
+        return pixels;
+    };
     if (supportsDxr) {
-        require(hardwareFeature.state == renderer::FeatureState::BlockedByDependency &&
-            hardwareFeature.reason.find("material graph") != std::string::npos,
-            "A DXR-capable device did not report the material graph dependency.");
-        (void)render(nullptr);
-        require(renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() > dispatches,
-            "Discarding the graph failed to restore DXR execution.");
-        std::cout << "PASS: active DXR switched to raster for a graph and resumed after discard.\n";
+        require(renderer.hardwareRayTracingActive(), renderer.hardwareRayTracingStatus());
+        graph.nodes[2].value[0] = .5f;
+        const auto striped = trace(&material);
+        savePixels(outputDirectory / "graph-dxr.bmp", striped);
+        for (const auto& reference : rasterStripes)
+            require(changed(striped, reference, 4) < 20, "DXR UV0 graph differs from raster on the same quad.");
+        graph.nodes[0].uvSet = 3;
+        require(nearPixel(center(trace(&material)), {0,0,186}, 5), "DXR lost the UV3 lookup.");
+        auto unassigned = material;
+        unassigned.graph.nodes[1].texture.clear();
+        require(nearPixel(center(trace(&unassigned)), {186,186,186}, 5), "An unassigned DXR sample must be white.");
+        unassigned.graph.nodes[1].texture = "GraphSmoke/missing.bmp";
+        require(nearPixel(center(trace(&unassigned)), {186,0,186}, 5), "Missing DXR texture did not match raster magenta.");
+        settings.hardwareRayTracing = false;
+        (void)render(&material);
+        (void)renderer.collectGarbage(0);
+        settings.hardwareRayTracing = true;
+        require(nearPixel(center(trace(&material)), {0,0,186}, 5), "Re-enabling a graph after GC lost its texture.");
+        graph.nodes[2].value[0] = .25f;
+        require(nearPixel(center(trace(&material)), {0,0,136}, 5), "A live DXR graph input was stale.");
+        settings.debugView = 6;
+        require(nearPixel(center(trace(&material)), {64,64,64}, 3), "DXR lost the metallic output.");
+        settings.debugView = 5;
+        require(nearPixel(center(trace(&packed)), {55,55,55}, 3), "DXR lost sRGB decoding.");
+        packedGraph.nodes[5].srgb = false;
+        require(nearPixel(center(trace(&packed)), {128,128,128}, 3), "DXR lost the packed linear roughness.");
+        settings.debugView = 2;
+        require(nearPixel(center(trace(&custom)), {186,0,0}, 5), "DXR did not execute custom HLSL.");
+        require(nearPixel(center(trace(&named)), {136,0,0}, 5), "DXR ignored the named defaults.");
+        expression.a = 1;
+        require(nearPixel(center(trace(&named)), {0,0,136}, 5), "DXR input connection did not override its default.");
+        expression.a = -1;
+        require(!renderer.prepareMaterialGraph(staleBinding, error), "An invalid named binding compiled.");
+        require(nearPixel(center(trace(&named)), {136,0,0}, 5), "A rejected edit changed the active DXR program.");
+        std::cout << "PASS: DXR texture, UV, linear/sRGB data, outputs, custom HLSL and named inputs.\n";
+
+        auto& gi = settings.globalIllumination;
+        settings.debugView = 0;
+        gi.method = renderer::GlobalIlluminationMethod::PathTracing;
+        gi.targetSamples = 8; gi.samplesPerFrame = 2; gi.maxBounces = 2;
+        for (const auto mode : {renderer::GlobalIlluminationMode::Progressive, renderer::GlobalIlluminationMode::Realtime}) {
+            gi.mode = mode;
+            gi.denoiser = renderer::GlobalIlluminationDenoiser::TemporalSpatial;
+            expression.inputs[0].value = {1,0,0,1};
+            (void)trace(&named);
+            const auto redFrame = trace(&named);
+            const auto accumulated = renderer.globalIlluminationStatus();
+            require(accumulated.accumulatedSamples == 4 && accumulated.effective == gi.method &&
+                accumulated.effectiveMode == gi.mode, "Static graph interrupted GI accumulation.");
+            expression.inputs[0].value = {0,0,1,1};
+            const auto blueFrame = trace(&named);
+            const auto edited = renderer.globalIlluminationStatus();
+            require(edited.accumulatedSamples == 2 && edited.historyRevision > accumulated.historyRevision &&
+                changed(redFrame, blueFrame, 10) > 300, "Editing a named default did not restart and recolour GI.");
+            const std::string prefix = mode == renderer::GlobalIlluminationMode::Realtime ? "graph-realtime" : "graph-progressive";
+            savePixels(outputDirectory / (prefix + "-red.bmp"), redFrame);
+            savePixels(outputDirectory / (prefix + "-blue.bmp"), blueFrame);
+        }
+        gi.method = renderer::GlobalIlluminationMethod::ProbeGrid;
+        gi.probeGridX = gi.probeGridY = gi.probeGridZ = 4;
+        gi.probeRayCount = 4;
+        (void)trace(&named);
+        const auto probes = renderer.globalIlluminationStatus();
+        require(probes.usesHardwareProbeTrace && probes.usesHardwareReflections,
+            "A graph disabled hardware probes or independent hardware reflections.");
+        auto fileEdit = material;
+        const auto liveImage = directory / "live.bmp";
+        std::filesystem::copy_file(directory / "stripes.bmp", liveImage, std::filesystem::copy_options::overwrite_existing);
+        fileEdit.graph.nodes[1].texture = "GraphSmoke/live.bmp";
+        gi.method = renderer::GlobalIlluminationMethod::PathTracing;
+        gi.mode = renderer::GlobalIlluminationMode::Progressive;
+        (void)trace(&fileEdit);
+        const auto oldTexture = trace(&fileEdit);
+        const auto oldHistory = renderer.globalIlluminationStatus();
+        for (size_t i = 0; i < texture.size(); i += 4) {
+            texture[i] = 255;
+            texture[i + 1] = texture[i + 2] = 0;
+        }
+        const auto stamp = std::filesystem::last_write_time(liveImage);
+        savePixels(liveImage, texture);
+        std::filesystem::last_write_time(liveImage, stamp + std::chrono::seconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(520)); // 500 ms image timestamp poll.
+        const auto reloaded = trace(&fileEdit);
+        const auto newHistory = renderer.globalIlluminationStatus();
+        require(oldHistory.accumulatedSamples == 4 && newHistory.accumulatedSamples == 2 &&
+                newHistory.historyRevision > oldHistory.historyRevision && changed(oldTexture, reloaded, 10) > 300,
+            "Replacing an image in place did not invalidate accumulated radiance.");
+        gi = {};
+        settings.debugView = 2;
+        auto pixelOnly = named;
+        pixelOnly.graph.nodes.back().a = 1;
+        pixelOnly.graph.nodes.back().code = "return float4(0.5 + ddx(A.b), 0, 0, 1);";
+        require(renderer.prepareMaterialGraph(pixelOnly.graph, error), error);
+        const auto before = renderer.hardwareRayTracingDispatchCount();
+        require(nearPixel(center(render(&pixelOnly)), {186,0,0}, 5), "Pixel-only HLSL lost its raster output.");
+        const auto& blocked = renderer.renderFeatures().at(renderer::RenderFeature::HardwareRayTracing);
+        require(!renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() == before &&
+                blocked.state == renderer::FeatureState::BlockedByDependency &&
+                blocked.reason.find("DXR") != std::string::npos && blocked.reason.find("node") != std::string::npos,
+            "Pixel-only graph failed to report the compute shader limitation. " + renderer.hardwareRayTracingStatus());
+        require(nearPixel(center(trace(&named)), {0,0,136}, 5), "DXR did not resume the last valid graph.");
+        require(nearPixel(center(trace(nullptr)), {0,255,0}, 5), "Discard did not restore the fixed DXR surface.");
+        std::cout << "PASS: graph edits restarted progressive and realtime GI, probes and reflections dispatched, "
+            "pixel-only HLSL fell back and DXR recovered.\n";
+    } else {
+        const auto before = renderer.hardwareRayTracingDispatchCount();
+        require(nearPixel(center(render(&custom)), {186,0,0}, 5), "Requesting DXR lost the raster graph colour.");
+        const auto& feature = renderer.renderFeatures().at(renderer::RenderFeature::HardwareRayTracing);
+        require(!renderer.hardwareRayTracingActive() && renderer.hardwareRayTracingDispatchCount() == before &&
+            feature.state != renderer::FeatureState::Off && !feature.reason.empty(),
+            "The unsupported device dispatched DXR or discarded its request.");
+        std::cout << "SKIP: material graph DXR dispatch. " << renderer.hardwareRayTracingStatus() << '\n';
     }
     settings.hardwareRayTracing = false;
 
     library.materials.front() = custom;
+    require(!renderer.rayTracingSupported(world, library),
+        "Analytic ray preview incorrectly reported support for a material graph.");
     auto second = custom;
     second.id += 1;
     second.graph.nodes[5].code = "return float4(0, C.x, 0, 1);";
@@ -740,6 +852,30 @@ void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
     for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
         checkPrograms(path, false);
     }
+    if (supportsDxr) {
+        // Two instances of the same mesh. Their section overrides are swapped,
+        // so indexing only by mesh or only by Actor cannot match both draws.
+        auto& split = library.meshes.front();
+        split.materialSlots = {{"Lower", "lower", custom.id}, {"Upper", "upper", second.id}};
+        split.sections = {{0,3,0}, {3,3,1}};
+        split.markGeometryModified();
+        world.findActor(secondActor)->mesh.materialOverrides = {second.id, custom.id};
+        const auto raster = render(nullptr);
+        settings.hardwareRayTracing = true;
+        const auto rays = trace(nullptr);
+        savePixels(outputDirectory / "graph-dxr-slots.bmp", rays);
+        // Pixels exactly on the shared diagonal follow different tie-breaking
+        // rules. Require matching interiors and a visible change on remapping.
+        require(changed(rays, raster, 4) < 120, "DXR lost the per-instance material sections.");
+        world.findActor(secondActor)->mesh.materialOverrides.clear();
+        const auto remapped = trace(nullptr);
+        require(changed(remapped, rays, 32) > 200, "Changing an Actor slot did not affect DXR.");
+        split.sections.clear();
+        split.materialSlots.clear();
+        split.markGeometryModified();
+        savePixels(outputDirectory / "custom-dxr.bmp", trace(nullptr));
+        settings.hardwareRayTracing = false;
+    }
     require(renderer.shaderRevision() == revision, "Editing graph inputs recompiled the project shader.");
     for (auto& asset : library.materials) asset.graph.roughness = -1;
     const auto sharedSource = renderer.shaderSource();
@@ -749,7 +885,88 @@ void runMaterialGraphSmoke(rae::renderer::SceneRenderer& renderer,
     for (const auto path : {renderer::RenderPath::Forward, renderer::RenderPath::Deferred}) {
         checkPrograms(path, true);
     }
+    if (supportsDxr) {
+        settings.hardwareRayTracing = true;
+        settings.debugView = 5;
+        const auto roughness = trace(nullptr);
+        require(std::count_if(roughness.begin(), roughness.end(), [](std::uint8_t v) {
+            return std::abs(int(v) - 204) <= 3;
+        }) > 1500, "DXR graph did not publish the new shared shader.");
+    }
     require(renderer.applyShaderSource(sharedSource, error), error);
+    if (supportsDxr) {
+        // The donor is behind the camera. Its texture can reach the image only
+        // via a secondary reflection hit on the front-facing metal receiver.
+        world = {};
+        world.blackBackground = true;
+        auto mirror = library.materials.front();
+        mirror.graph = {};
+        std::fill_n(mirror.baseColor, 3, 1.0f);
+        mirror.metallic = 1.0f;
+        mirror.roughness = .045f;
+        library.materials.front() = mirror;
+        auto& donor = library.materials.back();
+        donor.graph = graph;
+        donor.graph.baseColor = 1;
+        donor.graph.roughness = donor.graph.metallic = -1;
+        donor.roughness = .85f;
+        donor.metallic = 0;
+        auto& quad = library.meshes.front();
+        quad.uvChannels[1].assign(4, {.25f,.5f});
+        quad.markGeometryModified();
+        world.createActor("Mirror", quad.id, mirror.id);
+        const auto reflected = world.createActor("Behind camera", quad.id, donor.id);
+        auto& transform = world.findActor(reflected)->transform;
+        transform.position[2] = 6.0f;
+        std::fill_n(transform.scale, 3, 3.0f);
+        const auto light = world.createLight("Illuminate reflected face", scene::LightType::Directional);
+        world.findActor(light)->transform.rotation[1] = 180;
+        world.findActor(light)->light->intensity = 2;
+        settings.debugView = 0;
+        settings.path = renderer::RenderPath::Deferred;
+        using Method = renderer::GlobalIlluminationMethod;
+        auto& gi = settings.globalIllumination;
+        gi.maxBounces = 2;
+        gi.samplesPerFrame = 4;
+        gi.indirectDiffuse = false;
+        for (const auto method : {Method::Disabled, Method::PathTracing, Method::ScreenSpace}) {
+            gi.method = method;
+            const std::string prefix = method == Method::Disabled ? "graph-mirror-dxr" :
+                method == Method::PathTracing ? "graph-mirror-path" : "graph-mirror-ssgi";
+            donor.graph.nodes[0].uvSet = 1;
+            const auto redFrame = trace(nullptr);
+            donor.graph.nodes[0].uvSet = 3;
+            const auto blueFrame = trace(nullptr);
+            savePixels(outputDirectory / (prefix + "-red.bmp"), redFrame);
+            savePixels(outputDirectory / (prefix + "-blue.bmp"), blueFrame);
+            const auto red = center(redFrame), blue = center(blueFrame);
+            require(red[0] > red[2] + 60 && blue[2] > blue[0] + 60 &&
+                    changed(redFrame, blueFrame, 32) > 300, "Offscreen graph was lost in " + prefix);
+        }
+        // Force the fallback projection of a UV-less cube face, including a
+        // mirrored nonuniform transform, and compare it with the raster draw.
+        gi = {};
+        settings.debugView = 2;
+        world.findActor(reflected)->visible = false;
+        auto& face = world.actors.front();
+        face.mesh.materialId = donor.id;
+        face.transform.scale[0] = -.9f;
+        face.transform.scale[1] = 1.2f;
+        face.transform.position[0] = .35f;
+        quad.uvChannels = {};
+        quad.primitive = assets::MeshPrimitive::Cube;
+        for (auto& vertex : quad.vertices) vertex.position[2] = 1.0f;
+        quad.markGeometryModified();
+        donor.graph.nodes[0].uvSet = 0;
+        settings.hardwareRayTracing = false;
+        const auto projected = render(nullptr);
+        settings.hardwareRayTracing = true;
+        const auto projectedRay = trace(nullptr);
+        require(changed(projected, projectedRay, 4) < 20 &&
+            changed(projectedRay, Pixels(projectedRay.size()), 32) > 300,
+            "DXR lost the mirrored object's local projection.");
+        std::cout << "PASS: hardware graph slots, shader reload and textured offscreen secondary hits.\n";
+    }
     require(renderer.validationErrorCount() == 0, "GPU validation errors while drawing material graphs.");
     std::cout << "PASS: UV texture samples, packed channels, graph math, live inputs, surface outputs, discard, "
         "material preview, independent HLSL programs, shared shader hot compile and failed compile recovery on Forward/Deferred.\n";

@@ -41,7 +41,7 @@ struct RayTriangle
     float3 position2;
     float3 normal;
     float4 color;
-    // roughness, metallic, primitive-reserved, material flags
+    // roughness, metallic, DXR graph instance token (asuint), material flags
     float4 properties;
     // Previous-frame world positions for per-object motion vectors.
     float3 previousPosition0;
@@ -230,6 +230,10 @@ Surface MaterialAt(float3 position, float3 normal, float4 color, float4 properti
     return MaterialAtUv(position, normal, color, properties, 0, 0, 0);
 }
 
+#if defined(RAE_DXR_GRAPH_TEXTURES)
+#include "MaterialGraph.hlsli"
+#endif
+
 Surface TriangleMaterialAt(float3 position, float3 normal, uint triangleIndex)
 {
     RayTriangle tri = rayTriangles[triangleIndex];
@@ -251,7 +255,11 @@ Surface TriangleMaterialAt(float3 position, float3 normal, uint triangleIndex)
             rayUvVertices[attributes.z * 2 + 1] * weights.z;
         mask = attributes.w;
     }
-    return MaterialAtUv(position, normal, tri.color, tri.properties, uv01, uv23, mask);
+    Surface material = MaterialAtUv(position, normal, tri.color, tri.properties, uv01, uv23, mask);
+#if defined(RAE_DXR_GRAPH_TEXTURES)
+    ApplyRayMaterialGraph(asuint(tri.properties.z), position, uv01, uv23, material);
+#endif
+    return material;
 }
 
 float3 Environment(float3 direction, float roughness)

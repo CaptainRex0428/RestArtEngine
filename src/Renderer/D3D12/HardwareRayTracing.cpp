@@ -17,9 +17,11 @@
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Scene/World.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
+#include <RestArtEngine/Core/RuntimeDiagnostics.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -32,6 +34,12 @@
 #include <vector>
 
 namespace rae::renderer::d3d12 {
+
+struct GraphTexture {
+    Microsoft::WRL::ComPtr<ID3D12Resource> image, staging;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
 namespace {
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
@@ -199,6 +207,11 @@ struct RayTriangle {
     // newly-created objects carry their current positions.
     XMFLOAT3 previousPosition0, previousPosition1, previousPosition2;
 };
+struct RayGraphInstance {
+    XMFLOAT4X4 worldToObject;
+    XMUINT4 info;
+};
+static_assert(sizeof(RayGraphInstance) == 80);
 struct HardwareConstants {
     std::array<float, 16> inverseViewProjection;
     std::uint32_t outputInfo[4];
@@ -229,7 +242,7 @@ struct HistoryKey {
     LightingConstants lighting;
     std::array<float, 16> areaLight;
     std::uint64_t positions = 0, triangles = 0, normals = 0, uvVertices = 0, uvTriangles = 0;
-    std::uint64_t pipelineRevision = 0, epoch = 0, viewId = 1;
+    std::uint64_t pipelineRevision = 0, materialRevision = 0, epoch = 0, viewId = 1;
     std::uint32_t width = 0, height = 0, maxBounces = 0, method = 0, mode = 0, contributions = 0;
     float indirectDiffuseIntensity = 1.0f;
     bool shadows = false;
@@ -247,11 +260,13 @@ struct ProbeHistoryKey {
     std::uint64_t epoch = 0, view = 0;
     std::uint32_t rays = 0, order = 0;
     bool shadows = false;
+    std::uint64_t materialRevision = 0;
     bool operator==(const ProbeHistoryKey&) const = default;
 };
 constexpr UINT kProbeAtlasColumns = kGiMaxProbeGridAxis * kGiMaxProbeGridAxis * 9;
 constexpr UINT kProbeDepthDirections = 6; // matches ProbeLighting.hlsli
 constexpr UINT kDxrDescriptorCount = 18;
+constexpr UINT kGraphDescriptors = kDxrDescriptorCount * 2;
 
 std::uint64_t hashBytes(const void* data, std::size_t bytes) {
     auto hash = UINT64_C(1469598103934665603);
@@ -281,10 +296,11 @@ struct SceneInput {
     assets::MaterialDepthTest depthTest = assets::MaterialDepthTest::Less;
     bool depthWrite = true;
     std::uint32_t slot = 0;
+    unsigned graph = 0, projection = 0;
     bool operator==(const SceneInput&) const = default;
 };
 std::vector<SceneInput> sceneInputs(const scene::World& world, const assets::AssetLibrary& assets,
-                                  const assets::MaterialAsset* preview) {
+                                  const assets::MaterialAsset* preview, const MaterialTable& table) {
     std::vector<SceneInput> result;
     result.reserve(world.actors.size());
     for (const auto& actor : world.actors) {
@@ -296,12 +312,15 @@ std::vector<SceneInput> sceneInputs(const scene::World& world, const assets::Ass
             const auto id = actor.mesh.materialForSlot(*mesh, slot);
             const auto* material = preview && preview->id == id ? preview : assets.findMaterial(id);
             if (!material) continue;
+            const auto graph = table.indices.find(id);
             result.push_back({actor.id, mesh->id, material->id, mesh->geometryKey(),
                 {t.position[0], t.position[1], t.position[2], t.rotation[0], t.rotation[1], t.rotation[2],
                  t.scale[0], t.scale[1], t.scale[2], material->baseColor[0], material->baseColor[1],
                  material->baseColor[2], material->roughness, material->metallic}, material->grid, material->twoSided,
                  material->effectiveCullMode() == assets::MaterialCullMode::Front,
-                 material->depthTest, material->depthWrite, static_cast<std::uint32_t>(slot)});
+                 material->depthTest, material->depthWrite, static_cast<std::uint32_t>(slot),
+                 graph == table.indices.end() ? 0u : graph->second + 1u,
+                 graph == table.indices.end() ? 0u : graphUvProjection(*mesh)});
         }
     }
     return result;
@@ -309,6 +328,7 @@ std::vector<SceneInput> sceneInputs(const scene::World& world, const assets::Ass
 
 bool gather(const scene::World& world, const assets::AssetLibrary& assets,
             const assets::MaterialAsset* preview, const std::vector<SceneInput>* previousInputs,
+            const MaterialTable& table, std::vector<RayGraphInstance>& instances,
             std::vector<RayTriangle>& triangles,
             std::vector<XMFLOAT3>& positions, std::vector<XMFLOAT3>& normals,
             meshAttributes::RayUvData& uvData, std::string& error) {
@@ -352,7 +372,22 @@ bool gather(const scene::World& world, const assets::AssetLibrary& assets,
         const XMMATRIX matrix = XMMatrixScaling(t.scale[0], t.scale[1], t.scale[2]) *
             XMMatrixRotationRollPitchYaw(XMConvertToRadians(t.rotation[0]), XMConvertToRadians(t.rotation[1]), XMConvertToRadians(t.rotation[2])) *
             XMMatrixTranslation(t.position[0], t.position[1], t.position[2]);
-        const XMMATRIX normalMatrix = XMMatrixTranspose(XMMatrixInverse(nullptr, matrix));
+        const XMMATRIX inverse = XMMatrixInverse(nullptr, matrix);
+        const XMMATRIX normalMatrix = XMMatrixTranspose(inverse);
+        std::vector<unsigned> graphTokens;
+        if (!table.indices.empty()) {
+            graphTokens.resize(materials.size());
+            for (std::size_t slot = 0; slot < materials.size(); ++slot) {
+                if (!materials[slot]) continue;
+                const auto graph = table.indices.find(materials[slot]->id);
+                if (graph == table.indices.end()) continue;
+                RayGraphInstance instance{};
+                XMStoreFloat4x4(&instance.worldToObject, inverse);
+                instance.info = {graph->second, graphUvProjection(*mesh), 0, 0};
+                instances.push_back(instance);
+                graphTokens[slot] = static_cast<unsigned>(instances.size());
+            }
+        }
         const bool mirrored = std::signbit(t.scale[0]) ^ std::signbit(t.scale[1]) ^ std::signbit(t.scale[2]);
         const std::array<float, 9> currentTransform = {t.position[0], t.position[1], t.position[2],
             t.rotation[0], t.rotation[1], t.rotation[2], t.scale[0], t.scale[1], t.scale[2]};
@@ -395,7 +430,8 @@ bool gather(const scene::World& world, const assets::AssetLibrary& assets,
             XMStoreFloat3(&triangle.previousPosition2, previousPoints[2]);
             triangle.color = {material->baseColor[0], material->baseColor[1], material->baseColor[2],
                 uvData.appendTriangle(*mesh, index, uvOffset)};
-            triangle.properties = {material->roughness, material->metallic, 3,
+            triangle.properties = {material->roughness, material->metallic,
+                std::bit_cast<float>(graphTokens.empty() ? 0u : graphTokens[slot]),
                 static_cast<float>((material->grid ? 1u : 0u) | (material->twoSided ? 2u : 0u) |
                     (material->effectiveCullMode() == assets::MaterialCullMode::Front ? 4u : 0u))};
             triangles.push_back(triangle);
@@ -427,7 +463,34 @@ void uavBarrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource) {
     barrier.UAV.pResource = resource; list->ResourceBarrier(1, &barrier);
 }
 
-bool validateShader(IDxcUtils* utils, IDxcResult* result, std::string& error) {
+bool validateGraphLayout(ID3D12ShaderReflection* reflection, const D3D12_SHADER_INPUT_BIND_DESC& binding) {
+    const auto* name = binding.Name;
+    const bool graph = binding.BindPoint == 18;
+    if (std::strcmp(name, graph ? "rayMaterialGraphs" : "rayGraphInstances") != 0) return false;
+    auto* field = reflection->GetConstantBufferByName(name)->GetVariableByIndex(0);
+    D3D12_SHADER_VARIABLE_DESC variable{};
+    D3D12_SHADER_TYPE_DESC shape{};
+    if (FAILED(field->GetDesc(&variable)) || FAILED(field->GetType()->GetDesc(&shape)) ||
+        shape.Class != D3D_SVC_STRUCT) return false;
+    const auto member = [&](const char* key, UINT offset, D3D_SHADER_VARIABLE_TYPE type,
+                            UINT count = 0, bool matrix = false) {
+        D3D12_SHADER_TYPE_DESC desc{};
+        return SUCCEEDED(field->GetType()->GetMemberTypeByName(key)->GetDesc(&desc)) &&
+            desc.Offset == offset && desc.Type == type && desc.Elements == count && desc.Columns == 4 &&
+            desc.Class == (matrix ? D3D_SVC_MATRIX_ROWS : D3D_SVC_VECTOR) && desc.Rows == (matrix ? 4u : 1u);
+    };
+    if (graph)
+        return variable.Size == sizeof(MaterialGraphConstants) && shape.Members == 4 &&
+            member("graphProgram", offsetof(MaterialGraphConstants, program), D3D_SVT_UINT) &&
+            member("graphInstructions", offsetof(MaterialGraphConstants, instructions), D3D_SVT_UINT, 16) &&
+            member("graphValues", offsetof(MaterialGraphConstants, values), D3D_SVT_FLOAT, 16) &&
+            member("graphInputDefaults", offsetof(MaterialGraphConstants, inputDefaults), D3D_SVT_FLOAT, 48);
+    return variable.Size == sizeof(RayGraphInstance) && shape.Members == 2 &&
+        member("worldToObject", offsetof(RayGraphInstance, worldToObject), D3D_SVT_FLOAT, 0, true) &&
+        member("info", offsetof(RayGraphInstance, info), D3D_SVT_UINT);
+}
+
+bool validateShader(IDxcUtils* utils, IDxcResult* result, bool graphVariant, std::string& error) {
     ComPtr<IDxcBlob> reflectionBlob;
     if (failed(result->GetOutput(DXC_OUT_REFLECTION, IID_PPV_ARGS(&reflectionBlob), nullptr), "Get DXR shader reflection", error)) return false;
     const DxcBuffer buffer{reflectionBlob->GetBufferPointer(), reflectionBlob->GetBufferSize(), DXC_CP_ACP};
@@ -437,11 +500,18 @@ bool validateShader(IDxcUtils* utils, IDxcResult* result, std::string& error) {
     if (failed(reflection->GetDesc(&description), "Read DXR shader reflection", error)) return false;
     bool scene = false, hardware = false, lighting = false, acceleration = false, triangles = false, normals = false;
     bool denoise = false, probe = false;
-    unsigned uavMask = 0, historySrvs = 0;
+    unsigned uavMask = 0, historySrvs = 0, graphBindings = 0;
     for (UINT index = 0; index < description.BoundResources; ++index) {
         D3D12_SHADER_INPUT_BIND_DESC binding{};
         if (failed(reflection->GetResourceBindingDesc(index, &binding), "Read DXR binding", error)) return false;
-        if (binding.Space != 0 || binding.BindCount != 1) { error = "DXR shader requires single resources in register space 0."; return false; }
+        if (graphVariant && binding.Space == 0 && binding.Type == D3D_SIT_TEXTURE &&
+            binding.BindPoint == 24 && binding.BindCount == maxRayGraphTextures &&
+            binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2D && binding.ReturnType == D3D_RETURN_TYPE_FLOAT &&
+            std::strcmp(binding.Name, "rayGraphTextures") == 0) {
+            graphBindings |= 1u;
+            continue;
+        }
+        if (binding.Space != 0 || binding.BindCount != 1) { error = "Unexpected DXR descriptor array or register space."; return false; }
         if (binding.Type == D3D_SIT_CBUFFER && (binding.BindPoint == 0 || binding.BindPoint == 5)) {
             const bool isScene = binding.BindPoint == 0;
             auto* constants = reflection->GetConstantBufferByName(binding.Name);
@@ -560,10 +630,20 @@ bool validateShader(IDxcUtils* utils, IDxcResult* result, std::string& error) {
                 }
             }
             probe = true;
+        } else if (graphVariant && binding.Type == D3D_SIT_STRUCTURED &&
+                   (binding.BindPoint == 18 || binding.BindPoint == 19)) {
+            if (!validateGraphLayout(reflection.Get(), binding)) {
+                error = std::string("DXR material graph layout mismatch: ") + binding.Name;
+                return false;
+            }
+            graphBindings |= binding.BindPoint == 18 ? 2u : 4u;
+        } else if (graphVariant && binding.Type == D3D_SIT_SAMPLER && binding.BindPoint == 2 &&
+                   std::strcmp(binding.Name, "graphSampler") == 0) {
+            graphBindings |= 8u;
         } else if (binding.Type == D3D_SIT_STRUCTURED && (binding.BindPoint == 4 || binding.BindPoint == 8)) {
             // DXC exposes a structured resource as RESOURCE_BIND_INFO with a
             // single $Element variable. Validate the element itself, since a
-            // valid register binding alone cannot protect an 80-byte CPU upload.
+            // valid register binding alone cannot protect a structured upload.
             auto* resource = reflection->GetConstantBufferByName(binding.Name);
             D3D12_SHADER_BUFFER_DESC resourceDescription{};
             if (FAILED(resource->GetDesc(&resourceDescription)) || resourceDescription.Variables != 1) {
@@ -630,6 +710,11 @@ bool validateShader(IDxcUtils* utils, IDxcResult* result, std::string& error) {
         else { error = std::string("Unexpected DXR shader resource: ") + binding.Name; return false; }
     }
     UINT x = 0, y = 0, z = 0; reflection->GetThreadGroupSize(&x, &y, &z);
+    if (graphVariant && graphBindings != 15u) {
+        error = "DXR material graph requires t18/t19 programs and instances, t24 textures and s2 sampler. "
+            "Check the engine shader directory (binding mask " + std::to_string(graphBindings) + "/15).";
+        return false;
+    }
     if (!(scene && hardware && lighting && acceleration && triangles && normals && denoise && probe) ||
         uavMask != 0xfffu || historySrvs != 0x3fu || x != 8 || y != 8 || z != 1) {
         error = "DXR shader must preserve b0/b5/b7/b8/b9, t4/t7/t8/t12..t17, u0..u11 and the 8x8x1 thread-group contract. (uavMask=" +
@@ -670,6 +755,17 @@ struct HardwareRayTracing::Impl {
     HardwareTransportTiming pendingTiming{}, lastTiming{};
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12RootSignature> graphRootSignature;
+    ComPtr<ID3D12PipelineState> graphPipeline;
+    std::string graphCustomSource, rejectedGraphSource, graphError;
+    ComPtr<ID3D12Resource> graphPrograms, graphInstances;
+    std::uint64_t graphRevision = 0, denoiseTopology = 0;
+    std::vector<std::shared_ptr<GraphTexture>> boundGraphTextures;
+    bool graphUploadSubmitted = false;
+    bool buildPipeline(const std::filesystem::path& root, const std::filesystem::path& materialPath,
+                       const std::string& sceneSource, const std::string& materialSource,
+                       const std::string* customSource, ComPtr<ID3D12RootSignature>& rootCandidate,
+                       ComPtr<ID3D12PipelineState>& candidate, std::string& error);
     ComPtr<ID3D12DescriptorHeap> descriptors;
     ComPtr<ID3D12Resource> outputTexture, accumulationTexture, normalGuide, indirectTexture, albedoGuide;
     ComPtr<ID3D12Resource> probeAtlasTexture, probeDepthTexture, probeAtlasHistory, probeDepthHistory;
@@ -721,11 +817,11 @@ struct HardwareRayTracing::Impl {
     bool createDescriptorHeap(std::string& error) {
         D3D12_DESCRIPTOR_HEAP_DESC desc{};
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        desc.NumDescriptors = kDxrDescriptorCount * 2;
+        desc.NumDescriptors = kGraphDescriptors + maxRayGraphTextures;
         desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (failed(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&descriptors)),
                    "Create DXR descriptors", error)) return false;
-        // The second half remains null. Bind those descriptors for whichever
+        // The second block remains null. Bind those descriptors for whichever
         // branch the shared compute entry does not use, including when the
         // inactive resources still exist in a raster-owned state.
         const auto stride = device->GetDescriptorHandleIncrementSize(desc.Type);
@@ -740,7 +836,7 @@ struct HardwareRayTracing::Impl {
         srv.Texture2D.MipLevels = 1;
         for (UINT index = 0; index < desc.NumDescriptors; ++index, slot.ptr += stride) {
             const UINT shaderSlot = index % kDxrDescriptorCount;
-            if (shaderSlot < 10 || shaderSlot == 14 || shaderSlot == 15)
+            if (index < kGraphDescriptors && (shaderSlot < 10 || shaderSlot == 14 || shaderSlot == 15))
                 device->CreateUnorderedAccessView(nullptr, nullptr, &uav, slot);
             else device->CreateShaderResourceView(nullptr, &srv, slot);
         }
@@ -849,6 +945,51 @@ struct HardwareRayTracing::Impl {
         if (failed(resource->Map(0, &readRange, &mapped), "Map DXR upload", error)) return false;
         if (size) std::memcpy(mapped, bytes, size);
         const D3D12_RANGE writtenRange{0, size}; resource->Unmap(0, &writtenRange); return true;
+    }
+    // Called only after the preceding submission's fence. Rewriting the heap
+    // while a trace is in flight would invalidate descriptors used by that trace.
+    bool updateGraphTable(const MaterialTable& table, std::string& error) {
+        if (graphUploadSubmitted) {
+            for (const auto& texture : boundGraphTextures) texture->staging.Reset();
+            graphUploadSubmitted = false;
+        }
+        if (graphRevision == table.revision) return true;
+        if (!table.programs.empty() && !upload(table.programs.data(),
+                table.programs.size() * sizeof(MaterialGraphConstants), graphPrograms, error)) return false;
+        const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto slot = descriptors->GetCPUDescriptorHandleForHeapStart();
+        slot.ptr += static_cast<SIZE_T>(kGraphDescriptors) * stride;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        const auto size = std::max(table.textures.size(), boundGraphTextures.size());
+        for (std::size_t i = 0; i < size; ++i, slot.ptr += stride) {
+            auto* image = i < table.textures.size() ? table.textures[i]->image.Get() : nullptr;
+            view.Format = image ? image->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+            device->CreateShaderResourceView(image, &view, slot);
+        }
+        boundGraphTextures = table.textures;
+        graphRevision = table.revision;
+        return true;
+    }
+    void recordGraphUploads() {
+        for (const auto& texture : boundGraphTextures) {
+            if (!texture->staging) continue;
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = texture->staging.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint = texture->footprint;
+            dst.pResource = texture->image.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = dst.pResource;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            list->ResourceBarrier(1, &barrier);
+        }
     }
     bool prepareDenoiseHistory(std::uint32_t w, std::uint32_t h, std::string& error) {
         if (historyIndirectRead && historyIndirectWrite && historyGeometryRead && historyGeometryWrite &&
@@ -1287,15 +1428,20 @@ bool HardwareRayTracing::initializeNative(ID3D12Device* device, ID3D12CommandQue
 
 bool HardwareRayTracing::supported() const { return impl_->capable; }
 
-bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot,
-                                        const std::filesystem::path& materialPath,
-                                        const std::string& sceneSource,
-                                        const std::string& materialSource, std::string& error) {
-    error.clear(); auto& state = *impl_;
+bool HardwareRayTracing::Impl::buildPipeline(const std::filesystem::path& shaderRoot,
+        const std::filesystem::path& materialPath, const std::string& sceneSource,
+        const std::string& materialSource, const std::string* customSource,
+        ComPtr<ID3D12RootSignature>& rootCandidate, ComPtr<ID3D12PipelineState>& candidate, std::string& error) {
+    error.clear(); auto& state = *this;
     if (!state.capable) { error = state.message; return false; }
     const auto sourcePath = std::filesystem::absolute(shaderRoot / "Private/HardwareRayTracing.hlsl").lexically_normal();
     std::string source;
     if (!readText(sourcePath, source, error)) return false;
+    if (customSource) {
+        source = "#define RAE_MATERIAL_GRAPH_LAYOUT 2\n#define RAE_DXR_GRAPH_TEXTURES " +
+            std::to_string(maxRayGraphTextures) + "\n" + *customSource +
+            "#line 1 \"Private/HardwareRayTracing.hlsl\"\n" + source;
+    }
     ComPtr<Includes> includes;
     includes.Attach(new Includes(state.utils.Get(), shaderRoot, materialPath, sceneSource, materialSource));
     source = includes->rewrite(source, sourcePath.parent_path());
@@ -1320,10 +1466,10 @@ bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot
         if (!includes->lastError.empty()) error += "\n" + includes->lastError;
         return false;
     }
-    if (!validateShader(state.utils.Get(), result.Get(), error)) return false;
+    if (!validateShader(state.utils.Get(), result.Get(), customSource != nullptr, error)) return false;
     ComPtr<IDxcBlob> shader;
     if (failed(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&shader), nullptr), "Get DXR shader object", error)) return false;
-    D3D12_ROOT_PARAMETER parameters[15]{};
+    D3D12_ROOT_PARAMETER parameters[18]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; parameters[0].Descriptor.ShaderRegister = 0;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; parameters[1].Descriptor.ShaderRegister = 5;
     parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[2].Descriptor.ShaderRegister = 4;
@@ -1359,22 +1505,88 @@ bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot
     parameters[10].DescriptorTable.NumDescriptorRanges = 1;
     parameters[10].DescriptorTable.pDescriptorRanges = &srvs;
     D3D12_ROOT_SIGNATURE_DESC rootDescription{};
-    rootDescription.NumParameters = static_cast<UINT>(std::size(parameters)); rootDescription.pParameters = parameters;
+    rootDescription.NumParameters = 15;
+    rootDescription.pParameters = parameters;
+    D3D12_DESCRIPTOR_RANGE graphTextures{};
+    D3D12_STATIC_SAMPLER_DESC graphSampler{};
+    if (customSource) {
+        parameters[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        parameters[15].Descriptor.ShaderRegister = 18;
+        parameters[16].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        parameters[16].Descriptor.ShaderRegister = 19;
+        graphTextures.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        graphTextures.NumDescriptors = maxRayGraphTextures;
+        graphTextures.BaseShaderRegister = 24;
+        parameters[17].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[17].DescriptorTable = {1, &graphTextures};
+        rootDescription.NumParameters = static_cast<UINT>(std::size(parameters));
+        graphSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        graphSampler.AddressU = graphSampler.AddressV = graphSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        graphSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        graphSampler.MaxAnisotropy = 1;
+        graphSampler.MaxLOD = D3D12_FLOAT32_MAX;
+        graphSampler.ShaderRegister = 2;
+        rootDescription.NumStaticSamplers = 1;
+        rootDescription.pStaticSamplers = &graphSampler;
+    }
     ComPtr<ID3DBlob> rootBlob, rootErrors;
     if (failed(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, &rootErrors), "Serialize DXR root signature", error)) {
         if (rootErrors) error += std::string(static_cast<const char*>(rootErrors->GetBufferPointer()), rootErrors->GetBufferSize());
         return false;
     }
-    ComPtr<ID3D12RootSignature> rootCandidate;
     if (failed(state.device->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
                 IID_PPV_ARGS(&rootCandidate)), "Create DXR root signature", error)) return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDescription{};
     pipelineDescription.pRootSignature = rootCandidate.Get();
     pipelineDescription.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+    return !failed(state.device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&candidate)),
+                   "Create hardware ray tracing pipeline", error);
+}
+
+bool HardwareRayTracing::prepareGraphPipeline(const std::filesystem::path& shaderRoot,
+        const std::filesystem::path& materialPath, const std::string& sceneSource,
+        const std::string& materialSource, const std::string& customSource, std::string& error) {
+    auto& state = *impl_;
+    error.clear();
+    if (state.graphPipeline && state.graphCustomSource == customSource) return true;
+    if (!state.graphError.empty() && state.rejectedGraphSource == customSource) {
+        error = state.graphError;
+        return false;
+    }
+    ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> candidate;
-    if (failed(state.device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&candidate)), "Create hardware ray tracing pipeline", error) ||
-        !state.wait(state.submitted, error)) return false;
+    if (!state.buildPipeline(shaderRoot, materialPath, sceneSource, materialSource,
+            &customSource, root, candidate, error)) {
+        state.rejectedGraphSource = customSource;
+        state.graphError = error;
+        rae::diagnostics::runtimeDiagnostics().log(rae::diagnostics::MessageSeverity::Warning, "DXR Material", error);
+        return false;
+    }
+    if (!state.wait(state.submitted, error)) return false;
+    state.graphCustomSource = customSource;
+    state.graphPipeline = std::move(candidate);
+    state.graphRootSignature = std::move(root);
+    state.graphError.clear();
+    state.rejectedGraphSource.clear();
+    return true;
+}
+
+bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot,
+                                        const std::filesystem::path& materialPath,
+                                        const std::string& sceneSource,
+                                        const std::string& materialSource, std::string& error) {
+    auto& state = *impl_;
+    ComPtr<ID3D12RootSignature> rootCandidate, graphRoot;
+    ComPtr<ID3D12PipelineState> candidate, graph;
+    if (!state.buildPipeline(shaderRoot, materialPath, sceneSource, materialSource,
+            nullptr, rootCandidate, candidate, error)) return false;
+    if (state.graphPipeline && !state.buildPipeline(shaderRoot, materialPath, sceneSource, materialSource,
+            &state.graphCustomSource, graphRoot, graph, error)) return false;
+    if (!state.wait(state.submitted, error)) return false;
     state.pipeline = std::move(candidate); state.rootSignature = std::move(rootCandidate);
+    state.graphPipeline = std::move(graph); state.graphRootSignature = std::move(graphRoot);
+    state.graphError.clear();
+    state.rejectedGraphSource.clear();
     ++state.pipelineRevision;
     state.probeHistoryValid = false;
     state.historyValid = false; state.accumulatedSamples = 0; state.sampleSequence = 0;
@@ -1388,9 +1600,55 @@ bool HardwareRayTracing::preparePipeline(const std::filesystem::path& shaderRoot
     return true;
 }
 
+std::shared_ptr<GraphTexture> HardwareRayTracing::createGraphTexture(std::uint32_t width, std::uint32_t height,
+        std::span<const std::byte> pixels, bool srgb, std::string& error) {
+    auto& state = *impl_;
+    error.clear();
+    if (!width || !height || width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || static_cast<UINT64>(width) * height * 4 != pixels.size()) {
+        error = "Invalid DXR material RGBA8 image.";
+        return {};
+    }
+    auto texture = std::make_shared<GraphTexture>();
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    const auto properties = heap(D3D12_HEAP_TYPE_DEFAULT);
+    if (failed(state.device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture->image)),
+            "Create DXR material texture", error)) return {};
+    UINT64 size = 0;
+    state.device->GetCopyableFootprints(&desc, 0, 1, 0, &texture->footprint, nullptr, nullptr, &size);
+    if (!state.createBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE, texture->staging, error)) return {};
+    void* mapped = nullptr;
+    const D3D12_RANGE noReads{0, 0};
+    if (failed(texture->staging->Map(0, &noReads, &mapped), "Map DXR material texture upload", error)) return {};
+    const auto bytes = static_cast<SIZE_T>(width) * 4;
+    for (SIZE_T row = 0; row < height; ++row)
+        std::memcpy(static_cast<std::byte*>(mapped) + texture->footprint.Offset + row * texture->footprint.Footprint.RowPitch,
+            pixels.data() + row * bytes, bytes);
+    texture->staging->Unmap(0, nullptr);
+    return texture;
+}
+
+bool HardwareRayTracing::releaseIdleGraphResources() {
+    auto& state = *impl_;
+    if (!state.capable || !state.fence || state.fence->GetCompletedValue() < state.submitted) return false;
+    std::string ignored;
+    if (!state.updateGraphTable({}, ignored)) return false;
+    state.graphPrograms.Reset();
+    state.graphInstances.Reset();
+    return true;
+}
+
 bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
                                const assets::AssetLibrary& assets, const assets::MaterialAsset* materialOverride,
-                               std::string& error) {
+                               const MaterialTable& materials, std::string& error) {
     error.clear(); auto& state = *impl_;
     const auto targetSamples = std::clamp(frame.globalIllumination.targetSamples, 1u, kGiMaxTargetSamples);
     state.giStatus.requested = frame.globalIllumination.method;
@@ -1421,6 +1679,12 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         return false;
     };
     if (!state.capable || !state.pipeline) { error = state.message; return fail(); }
+    const bool graphVariant = !materials.programs.empty();
+    if (graphVariant && (!state.graphPipeline || state.graphCustomSource != materials.customSource ||
+            materials.textures.size() > maxRayGraphTextures)) {
+        error = "The DXR pipeline does not match the scene material graph table.";
+        return fail();
+    }
     if (frame.globalIllumination.method != GlobalIlluminationMethod::Disabled &&
         frame.globalIllumination.method != GlobalIlluminationMethod::PathTracing &&
         frame.globalIllumination.method != GlobalIlluminationMethod::ProbeGrid &&
@@ -1446,6 +1710,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
     bool recording = false;
     try {
         if (!state.wait(state.submitted, error)) return fail();
+        if (!state.updateGraphTable(materials, error)) return fail();
         state.readCompletedGpuTiming();
         UINT64 dx11Done = 0;
         if (state.native) {
@@ -1465,8 +1730,9 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         std::vector<RayTriangle> triangles;
         std::vector<XMFLOAT3> positions, normals;
         meshAttributes::RayUvData uvData;
-        auto nextSceneInputs = sceneInputs(world, assets, materialOverride);
-        const bool sceneChanged = !state.sceneInputsValid || !state.geometryReady ||
+        std::vector<RayGraphInstance> instances;
+        auto nextSceneInputs = sceneInputs(world, assets, materialOverride, materials);
+        const bool sceneChanged = !state.sceneInputsValid || !state.geometryReady || (graphVariant && !state.graphInstances) ||
             !state.triangleData || !state.normalData || !state.uvVertexData || !state.uvTriangleData || nextSceneInputs != state.cachedSceneInputs;
         auto positionHash = state.positionHash, triangleHash = state.triangleHash, normalHash = state.normalHash;
         auto uvVertexHash = state.uvVertexHash, uvTriangleHash = state.uvTriangleHash;
@@ -1475,7 +1741,9 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             rae::diagnostics::TraceScope gatherTrace("DXR scene rebuild", "Renderer CPU");
             if (!gather(world, assets, materialOverride,
                     state.sceneInputsValid ? &state.cachedSceneInputs : nullptr,
-                    triangles, positions, normals, uvData, error)) return fail();
+                    materials, instances, triangles, positions, normals, uvData, error)) return fail();
+            if (graphVariant && !state.upload(instances.data(), instances.size() * sizeof(RayGraphInstance),
+                    state.graphInstances, error)) return fail();
             positionHash = hashBytes(positions.data(), positions.size() * sizeof(XMFLOAT3));
             triangleHash = hashBytes(triangles.data(), triangles.size() * sizeof(RayTriangle));
             normalHash = hashBytes(normals.data(), normals.size() * sizeof(XMFLOAT3));
@@ -1515,6 +1783,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         nextHistory.positions = positionHash; nextHistory.triangles = triangleHash; nextHistory.normals = normalHash;
         nextHistory.uvVertices = uvVertexHash; nextHistory.uvTriangles = uvTriangleHash;
         nextHistory.pipelineRevision = state.pipelineRevision; nextHistory.epoch = frame.historyEpoch;
+        nextHistory.materialRevision = materials.revision;
         nextHistory.viewId = frame.viewId;
         nextHistory.width = frame.width; nextHistory.height = frame.height; nextHistory.maxBounces = maxBounces;
         nextHistory.method = static_cast<std::uint32_t>(frame.globalIllumination.method);
@@ -1557,14 +1826,14 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         // lighting, materials and projection changes still reset it.
         auto nextDenoiseKey = nextHistory;
         // Moving actors change world-space triangle hashes but must keep the
-        // temporal history; hash topology/material identity instead of positions.
-        std::uint64_t denoiseTopology = 1469598103934665603ull;
-        for (const auto& input : nextSceneInputs) {
-            SceneInput identity = input;
-            identity.values.fill(0.0f);
-            const auto hash = hashBytes(&identity, sizeof(identity));
-            denoiseTopology ^= hash + 0x9e3779b97f4a7c15ull + (denoiseTopology << 6) + (denoiseTopology >> 2);
-        }
+        // temporal history. Ignore the nine transform values only, never the
+        // colour, roughness or metallic. Compare members, not struct padding.
+        auto denoiseTopology = state.denoiseTopology;
+        if (!state.sceneInputsValid || (sceneChanged && !std::equal(nextSceneInputs.begin(), nextSceneInputs.end(),
+                state.cachedSceneInputs.begin(), state.cachedSceneInputs.end(), [](SceneInput current, const SceneInput& old) {
+                    std::copy_n(old.values.begin(), 9, current.values.begin());
+                    return current == old;
+                }))) ++denoiseTopology;
         nextDenoiseKey.positions = 0; nextDenoiseKey.normals = 0;
         nextDenoiseKey.triangles = denoiseTopology;
         std::fill(nextDenoiseKey.sceneConstants.begin(), nextDenoiseKey.sceneConstants.begin() + 16, 0.0f);
@@ -1602,7 +1871,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         const ProbeHistoryKey nextProbeKey{{frame.probeGrid[0], frame.probeGrid[1], frame.probeGrid[2]},
             frame.probeOrigin, frame.probeCellSize, frame.lighting,
             frame.areaLight, {positionHash, triangleHash, normalHash, uvVertexHash, uvTriangleHash},
-            frame.historyEpoch, frame.viewId, probeRays, probeOrder, transportShadows};
+            frame.historyEpoch, frame.viewId, probeRays, probeOrder, transportShadows, materials.revision};
         const bool probeHistoryValid = state.probeHistoryValid &&
             nextProbeKey == state.probeKey;
         const auto probeFrame = probeHistoryValid ? state.probeFrame : 0u;
@@ -1698,8 +1967,10 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             state.device->CreateShaderResourceView(state.probeDepthHistory.Get(), nullptr, descriptor);
         }
         if (failed(state.allocator->Reset(), "Reset DXR allocator", error) ||
-            failed(state.list->Reset(state.allocator.Get(), state.pipeline.Get()), "Reset DXR command list", error)) return fail();
+            failed(state.list->Reset(state.allocator.Get(), graphVariant ? state.graphPipeline.Get() : state.pipeline.Get()),
+                "Reset DXR command list", error)) return fail();
         recording = true;
+        if (graphVariant) state.recordGraphUploads();
         const bool rebuild = !state.geometryReady || positionHash != state.positionHash || triangleCount != state.triangleCount;
         if (rebuild && !state.buildGeometry(positions, error)) {
             state.list->Close(); recording = false; state.geometryReady = false; return fail();
@@ -1726,7 +1997,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             state.list->ResourceBarrier(static_cast<UINT>(std::size(transitions)), transitions);
         }
         ID3D12DescriptorHeap* heaps[] = {state.descriptors.Get()}; state.list->SetDescriptorHeaps(1, heaps);
-        state.list->SetComputeRootSignature(state.rootSignature.Get());
+        state.list->SetComputeRootSignature(graphVariant ? state.graphRootSignature.Get() : state.rootSignature.Get());
         state.list->SetComputeRootConstantBufferView(0, state.constants->GetGPUVirtualAddress());
         state.list->SetComputeRootConstantBufferView(1, state.constants->GetGPUVirtualAddress() + 256);
         state.list->SetComputeRootShaderResourceView(2, state.triangleData->GetGPUVirtualAddress());
@@ -1743,6 +2014,11 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             table.ptr += static_cast<UINT64>(descriptorStride) * slot;
             state.list->SetComputeRootDescriptorTable(rootIndex, table);
         };
+        if (graphVariant) {
+            state.list->SetComputeRootShaderResourceView(15, state.graphPrograms->GetGPUVirtualAddress());
+            state.list->SetComputeRootShaderResourceView(16, state.graphInstances->GetGPUVirtualAddress());
+            bindTable(17, kGraphDescriptors);
+        }
         const auto bindDispatchResources = [&](bool updateProbes) {
             const UINT imageDescriptors = updateProbes ? kDxrDescriptorCount : 0;
             const UINT probeDescriptors = updateProbes ? 0 : kDxrDescriptorCount;
@@ -1889,6 +2165,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         const HRESULT closeResult = state.list->Close(); recording = false;
         if (failed(closeResult, "Close DXR command list", error)) { state.geometryReady = false; return fail(); }
         ID3D12CommandList* lists[] = {state.list.Get()}; state.queue->ExecuteCommandLists(1, lists);
+        state.graphUploadSubmitted = graphVariant;
         if (imageDispatch && state.native) {
             state.nativeOutputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
             state.nativeIndirectState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -1906,6 +2183,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         state.uvVertexHash = uvVertexHash; state.uvTriangleHash = uvTriangleHash;
         state.triangleCount = triangleCount; state.geometryReady = true;
         state.cachedSceneInputs = std::move(nextSceneInputs); state.sceneInputsValid = true;
+        state.denoiseTopology = denoiseTopology;
         if (pathLit) {
             if (restart) ++state.giStatus.historyRevision;
             state.historyKey = nextHistory; state.historyValid = true;
@@ -1950,6 +2228,8 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         state.indirectReady = realtimeLit || frame.reflectionOnly;
         state.dispatches += frame.probeUpdate && frame.reflectionOnly ? 2u : 1u;
         state.message = "D3D12 DXR 1.1 active: " + std::to_string(state.triangleCount) + " triangles. ";
+        if (graphVariant) state.message += std::to_string(materials.programs.size()) + " material graph(s), " +
+            std::to_string(materials.textures.size()) + " texture(s). ";
         if (pathRequested) {
             state.message += (realtime ? "Realtime GI " : "Progressive GI ") + std::to_string(state.accumulatedSamples) + "/" +
                 std::to_string(targetSamples) + " samples; indirect diffuse " +

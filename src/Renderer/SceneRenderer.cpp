@@ -22,6 +22,7 @@
 #include "D3D11/D3D11Rhi.h"
 #include "D3D12/D3D12Rhi.h"
 #include "MeshAttributes.h"
+#include "MaterialGraphData.h"
 #include "Passes/ShadowPass.h"
 #include "RestArtEngine/Assets/AssetLibrary.h"
 #include "RestArtEngine/Scene/World.h"
@@ -102,15 +103,6 @@ struct alignas(16) SceneConstants {
     XMFLOAT4 cameraLensParams; // near, far, ortho height, tan(vertical FOV / 2)
 };
 static_assert(sizeof(SceneConstants) == 176);
-struct alignas(16) MaterialGraphConstants {
-    XMUINT4 program;
-    std::array<XMUINT4, assets::MaxMaterialNodes> instructions;
-    std::array<XMFLOAT4, assets::MaxMaterialNodes> values;
-    std::array<XMFLOAT4, assets::MaxMaterialNodes * 3> inputDefaults;
-};
-static_assert(assets::MaxMaterialNodes == 16 && assets::MaxMaterialTextures == 4);
-static_assert(sizeof(MaterialGraphConstants) == 1296);
-
 bool hasGraphOutput(const assets::MaterialAsset& material) {
     const auto& graph = material.graph;
     return graph.baseColor >= 0 || graph.roughness >= 0 || graph.metallic >= 0;
@@ -762,11 +754,18 @@ struct SceneRenderer::Impl {
         unsigned sampleCount = 0;
         Clock::time_point lastUsed{};
         std::uint64_t lastUsedEpoch = 0;
+        std::uint64_t revision = 0;
     };
     std::unordered_map<assets::AssetId, GraphBinding> graphBindings;
+    std::uint64_t graphBindingRevision = 0;
+    d3d12::MaterialTable rayMaterials;
+    std::vector<std::uint64_t> rayMaterialKey;
+    Clock::time_point rayMaterialLastUsed{};
     std::filesystem::path materialTextureRoot;
     struct MaterialImage {
         rhi::TextureHandle texture;
+        std::shared_ptr<d3d12::GraphTexture> rayTexture;
+        std::uint64_t revision = 0;
         std::filesystem::file_time_type stamp{};
         Clock::time_point nextCheck{}, lastUsed{};
         std::uint64_t lastUsedEpoch = 0;
@@ -1272,12 +1271,7 @@ struct SceneRenderer::Impl {
                 if (pixelShader <= 1 && hasGraphOutput(*material)) {
                     bindMaterialGraph(material->id, material->graph);
                     graphBound = true;
-                    data.parameters.z = 1;
-                    if ((mesh->uvChannelMask() & 1u) == 0) {
-                        if (mesh->primitive == assets::MeshPrimitive::Sphere) data.parameters.z = 2;
-                        if (mesh->primitive == assets::MeshPrimitive::Plane) data.parameters.z = 3;
-                        if (mesh->primitive == assets::MeshPrimitive::Cube) data.parameters.z = 4;
-                    }
+                    data.parameters.z = static_cast<float>(graphUvProjection(*mesh));
                 } else if (graphBound) {
                     unbindMaterialGraph();
                     graphBound = false;
@@ -2054,6 +2048,13 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     // visibility and GI inconsistent with the raster receiver. The request is
     // retained and the reason is reported; the raster path still renders.
     bool hardwareDepthCompatible = true;
+    const bool hardwareBackendAllowed = state.native12
+        ? (state.hardwareRayTracing && state.hardwareRayTracing->nativeMode())
+        : state.backendSelection.allowD3D12Bridge;
+    const bool canPrepareHardware = diagnosticMainScene && hardwareBackendAllowed &&
+        settings.hardwareRayTracing && state.hardwarePipelineReady && state.hardwareRayTracing &&
+        state.hardwareRayTracing->supported() && !state.hardwareRuntimeFailed;
+    Impl::VisibleGraphs visibleGraphs;
     const assets::MaterialAsset* graphMaterial = nullptr;
     const assets::MaterialAsset* incompatibleDepthMaterial = nullptr;
     for (const auto& actor : world.actors) {
@@ -2062,7 +2063,10 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         if (!mesh || mesh->indices.empty()) continue;
         meshAttributes::sections(*mesh, [&](std::uint32_t, std::uint32_t count, std::uint32_t slot) {
             const auto* material = resolveMaterial(assets, actor.mesh.materialForSlot(*mesh, slot), materialOverride);
-            if (count && material && hasGraphOutput(*material)) graphMaterial = material;
+            if (count && material && hasGraphOutput(*material)) {
+                graphMaterial = material;
+                if (canPrepareHardware) visibleGraphs.emplace(material->id, material);
+            }
             if (count && material && !material->hardwareDepthCompatible()) {
                 hardwareDepthCompatible = false; incompatibleDepthMaterial = material;
             }
@@ -2071,21 +2075,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     }
     const bool wantsRayScene = !state.native12 &&
         ((settings.rayTracing && !graphMaterial) || settings.shadowMethod == ShadowMethod::AnalyticRay);
-    const bool hardwareBackendAllowed = state.native12
-        ? (state.hardwareRayTracing && state.hardwareRayTracing->nativeMode())
-        : state.backendSelection.allowD3D12Bridge;
-    const bool hardwareMaterialCompatible = hardwareDepthCompatible && !graphMaterial;
-    if (diagnosticMainScene) {
-        if (hardwareMaterialCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
-        state.hardwareDepthWasCompatible = hardwareMaterialCompatible;
-        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareMaterialCompatible) {
-            state.hardwareStatus = graphMaterial ? "Hardware ray tracing inactive: '" + graphMaterial->name +
-                "' evaluates a raster material graph. Rendering the raster material." : "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
-                "' uses a raster-only depth state. Use ZTest Less/LessEqual and ZWrite On for DXR/GI.";
-            if (settings.globalIllumination.method != GlobalIlluminationMethod::Disabled)
-                state.giStatus.reason = state.hardwareStatus;
-        }
-    }
     // Resolve per-frame capabilities, then compose the pass list declaratively.
     // Everything below executes what the declaration contains; no pass is
     // reached through a hidden branch outside this list.
@@ -2108,9 +2097,25 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool rasterSpecular = rasterGiMethod && rasterGiLightingView &&
         settings.globalIllumination.indirectSpecular;
     const bool probeGridGi = updateProbeGrid || (ddgiMethod && rasterSpecular);
-    const bool dxrAvailable = diagnosticMainScene && hardwareMaterialCompatible && hardwareBackendAllowed &&
-        settings.hardwareRayTracing && state.hardwarePipelineReady && state.hardwareRayTracing &&
-        state.hardwareRayTracing->supported() && !state.hardwareRuntimeFailed;
+    // A hardware request alone must not allocate DXR images or compile a
+    // variant when a raster GI view will not dispatch either hardware pass.
+    const bool needsRayMaterials = !rasterGiMethod || (rasterSpecular && settings.hardwareRayTracingReflections) ||
+        (updateProbeGrid && settings.globalIllumination.method == GlobalIlluminationMethod::ProbeGrid);
+    const auto graphBlockReason = canPrepareHardware && hardwareDepthCompatible && needsRayMaterials
+        ? state.prepareRayMaterials(visibleGraphs) : std::string{};
+    const bool hardwareMaterialCompatible = hardwareDepthCompatible && graphBlockReason.empty();
+    if (diagnosticMainScene) {
+        if (hardwareMaterialCompatible != state.hardwareDepthWasCompatible) ++state.giHistoryEpoch;
+        state.hardwareDepthWasCompatible = hardwareMaterialCompatible;
+        if (settings.hardwareRayTracing && hardwareBackendAllowed && !hardwareMaterialCompatible) {
+            state.hardwareStatus = !graphBlockReason.empty() ? "Hardware ray tracing inactive. " + graphBlockReason
+                : "Hardware ray tracing inactive: material '" + incompatibleDepthMaterial->name +
+                "' uses a raster-only depth state. Use ZTest Less/LessEqual and ZWrite On for DXR/GI.";
+            if (settings.globalIllumination.method != GlobalIlluminationMethod::Disabled)
+                state.giStatus.reason = state.hardwareStatus;
+        }
+    }
+    const bool dxrAvailable = canPrepareHardware && hardwareMaterialCompatible;
     const bool hardwareReflection = dxrAvailable && rasterSpecular && settings.hardwareRayTracingReflections;
     const bool screenSpaceSpecular = rasterSpecular && !hardwareReflection;
     // Projection jitter is safe for world-space DXR probes. Only dispatches
@@ -2865,7 +2870,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                 state.context->PSSetShaderResources(0, 5, emptyViews);
             }
             std::string hardwareError;
-            if (state.hardwareRayTracing->render(frame, world, assets, materialOverride, hardwareError)) {
+            if (state.hardwareRayTracing->render(frame, world, assets, materialOverride, state.rayMaterials, hardwareError)) {
                 hardwareFrameReady = true;
                 if (hardwareReflection && state.native12) {
                     if (auto* reflection = state.hardwareRayTracing->nativeIndirect()) {
@@ -3450,6 +3455,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         featureCapabilities.hardwarePipelineReady = state.hardwarePipelineReady;
         featureCapabilities.hardwareDepthCompatible = hardwareDepthCompatible;
         featureCapabilities.hardwareMaterialGraph = graphMaterial != nullptr;
+        featureCapabilities.hardwareMaterialGraphBlockReason = graphBlockReason;
         featureCapabilities.hardwareFrameFailed = state.hardwareRuntimeFailed;
         featureCapabilities.rasterGiHardwareExecuted = state.giStatus.usesHardwareReflections || state.giStatus.usesHardwareProbeTrace;
         featureCapabilities.rasterGiHardwareReflectionsExecuted = state.giStatus.usesHardwareReflections;
@@ -3625,12 +3631,14 @@ std::string SceneRenderer::rayTracingStatus(const scene::World& world, const ass
         if (actor.light || !actor.visible || !validTransform(actor)) continue;
         const auto* mesh = assets.findMesh(actor.mesh.meshId);
         if (!mesh) continue;
-        bool hasMaterial = false;
-        for (std::size_t slot = 0; slot < mesh->materialSlotCount(); ++slot) {
+        bool hasMaterial = false, hasGraph = false;
+        meshAttributes::sections(*mesh, [&](std::uint32_t, std::uint32_t count, std::uint32_t slot) {
+            if (!count) return;
             const auto* material = assets.findMaterial(actor.mesh.materialForSlot(*mesh, slot));
-            if (material && hasGraphOutput(*material)) return "Ray effects unavailable: a material graph requires raster shading.";
+            hasGraph |= material && hasGraphOutput(*material);
             hasMaterial |= material != nullptr;
-        }
+        });
+        if (hasGraph) return "Ray effects unavailable: analytic preview cannot evaluate a material graph. Use raster or DXR shading.";
         if (!hasMaterial) continue;
         ++actors;
         const bool builtin = meshAttributes::analytic(*mesh);
@@ -3645,7 +3653,7 @@ std::string SceneRenderer::rayTracingStatus(const scene::World& world, const ass
         " mesh triangle(s)); no hardware DXR.";
 }
 bool SceneRenderer::rayTracingSupported(const scene::World& world, const assets::AssetLibrary& assets) const {
-    return rayTracingStatus(world, assets).starts_with("Analytic");
+    return rayTracingStatus(world, assets).starts_with("Analytic GPU rays:");
 }
 
 bool SceneRenderer::hardwareRayTracingSupported() const {
@@ -3750,7 +3758,22 @@ rae::GarbageCollectionMemoryStats SceneRenderer::collectGarbage(double maxIdleSe
 
     result.objectsReleased += std::erase_if(state.graphPrograms,
         [&](const auto& item) { return expired(item.second.lastUsed); });
+    const bool retireRayMaterials = (!state.hardwareActive || state.rayMaterials.programs.empty()) &&
+        state.hardwareRayTracing && expired(state.rayMaterialLastUsed) &&
+        state.hardwareRayTracing->releaseIdleGraphResources();
+    if (retireRayMaterials) {
+        state.rayMaterialKey.clear();
+        const auto revision = state.rayMaterials.revision;
+        state.rayMaterials = {};
+        state.rayMaterials.revision = revision;
+    }
     for (auto it = state.materialImages.begin(); it != state.materialImages.end();) {
+        if (retireRayMaterials && it->second.rayTexture) {
+            const auto& desc = it->second.texture->description();
+            result.gpuBytesReleasedEstimate += std::uint64_t(desc.width) * desc.height * 4;
+            it->second.rayTexture.reset();
+            ++result.objectsReleased;
+        }
         if (it->second.lastUsedEpoch != state.usageEpoch && expired(it->second.lastUsed)) {
             if (it->second.texture && it->second.texture != state.missingMaterialImage) {
                 const auto& desc = it->second.texture->description();

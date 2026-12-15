@@ -1,25 +1,33 @@
-// Each custom node is a separate HLSL function. Only the material's two
-// raster surface stages depend on this source; graph values stay in constants.
+// Raster uses the local node index. DXR needs one dispatch function covering
+// every distinct node body that a ray in the scene can encounter.
+struct GraphFunctions {
+    std::string source = "#define RAE_GRAPH_CUSTOM_DEFINED 1\n";
+    std::string dispatch = "float4 EvaluateGraphCustom(uint i, float4 A, float4 B, float4 C) {\n";
+    void add(unsigned i, const std::string& label, const std::string& body) {
+        const auto index = std::to_string(i);
+        const auto name = "RaeMaterialNode" + index;
+        source += "float4 " + name + "(float4 A, float4 B, float4 C) {\n#line 1 \"" +
+            label + "\"\n" + body + "\n}\n";
+        dispatch += "if (i == " + index + ") return " + name + "(A,B,C);\n";
+    }
+    std::string finish() const { return source + dispatch + "return A;\n}\n"; }
+};
+
 GraphProgram buildGraphProgram(const GraphCode& code) {
     GraphProgram program;
     program.lastUsed = Clock::now();
-    std::string source = "#define RAE_GRAPH_CUSTOM_DEFINED 1\n";
-    std::string dispatch = "float4 EvaluateGraphCustom(uint i, float4 A, float4 B, float4 C) {\n";
+    GraphFunctions functions;
     for (unsigned i = 0; i < code.size(); ++i) {
         if (code[i].code.empty()) continue;
-        const auto index = std::to_string(i);
-        const auto name = "RaeMaterialNode" + index;
         assets::MaterialNode node;
         node.code = code[i].code;
         for (std::size_t slot = 0; slot < node.inputs.size(); ++slot) {
             const auto& [alias, type] = code[i].aliases[slot];
             node.inputs[slot] = {alias, type};
         }
-        source += "float4 " + name + "(float4 A, float4 B, float4 C) {\n#line 1 \"Material node " +
-            std::to_string(i + 1) + "\"\n" + assets::materialHlslBody(node) + "\n}\n";
-        dispatch += "if (i == " + index + ") return " + name + "(A,B,C);\n";
+        functions.add(i, "Material node " + std::to_string(i + 1), assets::materialHlslBody(node));
     }
-    source += dispatch + "return A;\n}\n#line 1 \"Private/Scene.hlsl\"\n" + sceneSource;
+    const auto source = functions.finish() + "#line 1 \"Private/Scene.hlsl\"\n" + sceneSource;
     try {
         for (unsigned i = 0; i < program.shaders.size(); ++i) {
             const char* entry = scenePixelEntries[i];

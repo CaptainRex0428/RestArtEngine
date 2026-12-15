@@ -90,12 +90,26 @@ Realtime 每帧持续采样，以 `History samples` 限制历史权重，达到�
 | b9 | DXR 探针布局、起点、单元尺寸及更新参数。 |
 | t16／t17 | 上一帧的探针 SH 与距离矩。 |
 | u10／u11 | 当前帧的探针 SH 与距离矩。 |
+| t18／t19 | 图材质变体的程序表和命中实例表，结构步长分别为 1296 和 80 字节。 |
+| t24 起、s2 | 图材质变体的 1024 项二维纹理描述符表及双线性重复采样器。 |
 
 Deferred 镜面合成在 PS t21 读取 u3 的反射副本，依据 alpha 补充未命中的环境光。探针合成在 PS t14、t20 分别读取 SH 和方向距离矩。这样组合两条 DXR 路径时能保留同帧的镜面与探针结果。
 
 DX11 光照入口另使用 b6 的 16 字节 `GlobalIlluminationConstants` 和 t9 的共享间接光 SRV。实时采样完成后执行独立解析 Dispatch，使空间滤波只读取已完成的历史与引导；UAV barrier 及共享 fence 保护阶段和 API 之间的依赖。`Temporal + spatial` 在同一解析 Dispatch 内用上一帧 ViewProjection 与 u7 的主表面上一帧世界位置做相机/逐物体重投影，读取 t12/t13，写 u3 与 u5/u6，随后在 DXR 队列内 `CopyResource` 到固定读取历史，避免每帧换 descriptor；重建历史键不包含相机位姿和 Actor 世界矩阵，拓扑／材质／光照变化才重置。ReSTIR 间接 reservoir 使用 t14 读取上一帧估计、u8 写入当前估计；直接光 reservoir 使用 t15/u9；trace pass 后用同一 `CopyResource` 模式回读。两者都通过主表面上一帧世界位置与上一帧 ViewProjection 做时域重投影，仍无空间 reuse。
 
 开启硬件模式时，Shader Apply／Reload 将全部光栅阶段与硬件计算管线视为一次候选，编译、反射或管线创建失败保留上一版。关闭硬件模式时，合法像素 Shader 材质仍可使用 `ddx`／`ddy`／`fwidth`；若该源码不兼容计算 Shader，光栅更新正常生效，硬件管线被明确标为不可用，不能使用旧硬件源码渲染新材质。修复并重新 Apply 后恢复。运行时数值和材质草稿不重新编译 Shader。
+
+## 射线材质表
+
+`TriangleMaterialAt` 是硬件预览、路径追踪、独立镜面反射、DXR 探针共用的着色入口。它先按重心坐标插值 UV，调用工程 `EvaluateMaterial`，再执行图中已连接的底色、粗糙度、金属度输出。主命中与反射、间接反弹使用同一规则。屏幕外的可见 Actor 仍参与表的构建，隐藏的 Actor、未使用的网格分区和单独保存在 Content 的资产不参与。
+
+每个图材质只有一份指令和命名输入默认值，复用光栅 `b11` 的打包布局。`RayTriangle.properties.z` 保存当前 Actor 与材质 Slot 对应的实例表索引位模式，零表示固定材质。实例表保存程序索引、投影方式及从世界到对象的变换。UV0 缺失的内置球、平面和立方体使用与光栅相同的局部投影。UV1–3 仍取原网格数据。
+
+同一路径与颜色空间共用一项纹理描述符，颜色图按 sRGB 解码，数据图按线性值采样。未指定的贴图返回白色，文件缺失时显示品红。一个材质可有 16 个节点、4 个纹理采样，一帧最多绑定 1024 个不同的贴图与颜色空间组合。每条射线通过 `NonUniformResourceIndex` 选择纹理。DXR 提交先于原生光栅命令列表，混合模式还使用独立设备，因此两端 DXR 都维护独立的纹理副本。上一批 GPU 工作完成后才改写描述符和释放暂存上传资源。
+
+固定材质场景继续使用原计算管线。场景第一次使用图，或使用的 Custom HLSL 函数集合变化时，按需编译图材质变体。函数体、命名及类型共同决定自定义代码，连线和默认值通过数据表更新。普通数值、贴图及连线更新无需重编译计算管线。光照累积、时域重建、采样复用及 DXR 探针历史均跟踪表版本。编辑数值或替换贴图无需重建加速结构。
+
+Custom HLSL 需要同时适用于像素着色器和 `cs_6_5`。例如依赖屏幕导数的 `ddx` 只能在当前光栅路径使用。若图变体编译或校验失败，本帧保留光栅图材质和硬件请求，配置页报告限制，诊断日志留存编译器错误。修复代码或撤回草稿后自动恢复，失败的候选不会替换原硬件程序。共享 Shader 热重载同时验证普通管线与已使用的图变体。旧解析式反射预览和软件体素命中仍有[单独的限制](RenderingDevelopment.md#3-参数实时反馈)。
 
 ## 验证入口
 
@@ -106,6 +120,8 @@ RestArtEngine.exe --project Projects/Sandbox --path-tracing
 RestArtEngine.exe --project Projects/Sandbox --hardware-rt
 RestArtEngine.exe --project Projects/Sandbox --backend d3d12 --no-backend-fallback --hardware-rt
 RestArtEngine.exe --native-d3d12-self-test --capture-dir artifacts/native-dxr
+RestArtEngine.exe --project Projects/Sandbox --backend d3d12 --no-backend-fallback --material-graph-self-test --capture-dir artifacts/graph-native
+RestArtEngine.exe --project Projects/Sandbox --backend d3d11Dxr --no-backend-fallback --material-graph-self-test --capture-dir artifacts/graph-hybrid
 RestArtEngine.exe --project Projects/Sandbox --no-hardware-rt
 ```
 

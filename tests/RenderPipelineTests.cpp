@@ -569,6 +569,22 @@ void hardwareFeatureLayers() {
     require(incompatible.at(RenderFeature::HardwareRayTracing).reason.find("depth state") != std::string::npos,
         "The depth reason must be reported.");
 
+    auto graph = capableDevice();
+    graph.hardwareMaterialGraph = true;
+    auto graphRequests = requests;
+    graphRequests.rayTracing = true;
+    const auto supportedGraph = evaluateRenderFeatures(graphRequests, graph);
+    require(supportedGraph.isActive(RenderFeature::HardwareRayTracing) &&
+            supportedGraph.isActive(RenderFeature::PathTracingGI) &&
+            !supportedGraph.isActive(RenderFeature::AnalyticRayTracing),
+        "A supported material graph must block only the legacy analytic preview.");
+    graph.hardwareMaterialGraphBlockReason = "DXR material 47 node 2: pixel derivatives unavailable.";
+    const auto pixelOnly = evaluateRenderFeatures(graphRequests, graph);
+    require(pixelOnly.at(RenderFeature::HardwareRayTracing).state == FeatureState::BlockedByDependency &&
+            pixelOnly.at(RenderFeature::HardwareRayTracing).reason == graph.hardwareMaterialGraphBlockReason &&
+            pixelOnly.at(RenderFeature::PathTracingGI).reason.find("node 2") != std::string::npos,
+        "Pixel-only graph nodes must explain the hardware and GI fallback.");
+
     auto failed = capableDevice();
     failed.hardwareFrameFailed = true;
     const auto runtime = evaluateRenderFeatures(requests, failed);

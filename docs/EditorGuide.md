@@ -256,6 +256,10 @@ return lerp(A, B, saturate(C.x));
 
 点击 **Compile & preview** 编译当前图的输入声明和代码草稿。编译通过后，将 Base color 输出接到此节点，拖动 Blend 的数值即可预览混合。编译错误显示在节点区域，画面继续使用最近一次通过编译的声明和源码。**Revert HLSL** 可撤回当前节点尚未编译的更改。完成 **Apply material** 和 **Save material asset** 后，节点、连线、声明、默认值及自定义函数体一起写入 `.rasset`。图内的 **Undo / Redo** 用于恢复尚未 Apply 的节点编辑。
 
+在支持 DXR 的原生 D3D12 或 D3D11 + DXR 下，场景里的图材质也能出现在画面外物体的倒影中。硬件预览、路径追踪和 DDGI 硬件探针按实际 Actor 的材质 Slot 求值。修改参数和默认值后，相关光照历史会重新累积，磁盘资产内容仍由 Save 决定。
+
+材质球使用光栅预览。若 **Custom HLSL** 使用 `ddx`、`ddy` 或 `fwidth`，它能通过像素着色器编译，但当前 DXR 计算阶段不支持这些屏幕导数。主视口会保留光栅结果，**Project Settings → Rendering** 显示原因。改用可在射线命中处计算的表达式并重新编译，或撤回草稿，即可恢复硬件请求。更多限制见[射线材质表](HardwareRayTracing.md#射线材质表)。
+
 ## Shader 编辑与 Apply
 
 **Custom HLSL** 和共享 **Shader Editor** 都能在输入时显示只读的 HLSL 上下文提示。输入 `satu` 会看到 `saturate(x)`；在上面的示例中输入 `Str` 会看到 `Strength` 和类型 `float`，输入 `Tint.` 可查看颜色分量。按 **Ctrl+Space** 可主动查询光标位置。提示保留手动输入和原有的 Tab 缩进。编辑区分析当前源码中的常见声明与内置函数，跨文件 include 和宏的解析由编译器完成。
