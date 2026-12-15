@@ -689,7 +689,12 @@ float4 ResolveMetalReflection(int2 pixel, float3 position, float3 normal, float3
         float stride = hardware ? 1.0 : max(giTrace.y, 1.0);
         float footprint = CameraPixelFootprint(position, giViewport.z) * stride;
         float viewSlope = rcp(max(abs(dot(normal, view)), 0.1));
+        // A change of normal can turn the reflected ray twice as far.
+        // Keep a narrow fraction of the GGX width on curved receivers.
+        // At grazing angles foreshortening leaves fewer matching taps, so
+        // ease back to the wider support before resorting to a mirror ray.
         float alpha = roughness * roughness;
+        float normalLimit = clamp(alpha * lerp(0.75, 1.5, smoothstep(2.5, 5.0, viewSlope)), 0.018, 0.2);
         float outer = smoothstep(0.08, 0.28, roughness);
         float radiusPixels = lerp(1.5, 3.5, outer);
         int radius = int(ceil(radiusPixels - 0.5));
@@ -708,8 +713,7 @@ float4 ResolveMetalReflection(int2 pixel, float3 position, float3 normal, float3
                 abs(dot(delta, normal)) > footprint ||
                 abs(dot(delta, cameraForward.xyz)) > 3.5 * viewSlope * footprint) continue;
             float3 dn = normalize(n.xyz) - normal;
-            float limit = clamp(alpha * 1.5, 0.018, 0.2);
-            float w = saturate(1.0 - dot(dn, dn) / (limit * limit));
+            float w = saturate(1.0 - dot(dn, dn) / (normalLimit * normalLimit));
             // A trace tile stores one actual receiver, displaced by half
             // a pixel from its nominal center on even-sized viewports.
             float2 d = abs(float2(tap.xy - pixel)) / stride;
