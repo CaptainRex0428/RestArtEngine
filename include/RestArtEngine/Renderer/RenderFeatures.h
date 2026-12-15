@@ -105,6 +105,7 @@ struct FeatureCapabilities {
     std::string rasterGiBlockReason;
     bool rasterGiHardwareExecuted = false;
     bool rasterGiHardwareReflectionsExecuted = false;
+    bool rasterGiHardwareProbesExecuted = false;
     bool rasterGiProbeGridExecuted = false;
     bool editorSelection = false;
     // Progressive path tracing resolves depth of field inside the path itself,

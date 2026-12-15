@@ -568,6 +568,19 @@ void hardwareFeatureLayers() {
         "Realtime GI owns direct shadows; the hardware shadow request is retained but blocked.");
     require(realtime.at(RenderFeature::HardwareShadows).reason.find("Realtime") != std::string::npos,
         "The realtime shadow reason must say who took over.");
+    auto raster = capableDevice();
+    raster.rasterGiHardwareExecuted = raster.rasterGiHardwareReflectionsExecuted = true;
+    for (auto method : {GlobalIlluminationMethod::ScreenSpace, GlobalIlluminationMethod::SoftwareWorld,
+            GlobalIlluminationMethod::ProbeGrid}) {
+        active.globalIllumination = method;
+        const auto reflectionOnly = evaluateRenderFeatures(active, raster);
+        require(reflectionOnly.isActive(RenderFeature::HardwareReflections) &&
+            reflectionOnly.at(RenderFeature::HardwareShadows).state == FeatureState::BlockedByDependency,
+            "A reflection-only dispatch cannot activate the independent DXR probe shadow option.");
+    }
+    raster.rasterGiHardwareProbesExecuted = true;
+    require(evaluateRenderFeatures(active, raster).isActive(RenderFeature::HardwareShadows),
+        "DDGI with actual DXR probe rays uses the shadow preference.");
 }
 
 void postAndEditorFeatures() {

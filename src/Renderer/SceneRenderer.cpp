@@ -2287,6 +2287,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     const bool worldReflectionFallback = screenSpaceSpecular && !primitiveReflections;
     const bool hardwareProbeGi = dxrAvailable && updateProbeGrid && !worldProbeGi;
     const bool hardwareTransport = hardwareImage || hardwareProbeGi;
+    if (dxrAvailable && !hardwareTransport)
+        state.hardwareStatus = "DXR 1.1 ready. This frame has no hardware probes or reflection rays to trace.";
     const bool realtimeIndirect = hardwareTransport && realtimeGiRequested &&
         (settings.debugView == 0 || debugGiIndirect);
     const bool probeFallbackGi = screenSpaceGi && !hardwareReflection;
@@ -3438,6 +3440,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         featureCapabilities.hardwareFrameFailed = state.hardwareRuntimeFailed;
         featureCapabilities.rasterGiHardwareExecuted = state.giStatus.usesHardwareReflections || state.giStatus.usesHardwareProbeTrace;
         featureCapabilities.rasterGiHardwareReflectionsExecuted = state.giStatus.usesHardwareReflections;
+        featureCapabilities.rasterGiHardwareProbesExecuted = state.giStatus.usesHardwareProbeTrace;
         featureCapabilities.rasterGiProbeGridExecuted = state.giStatus.usesScreenSpaceProbes ||
             state.giStatus.usesWorldSpaceProbes || state.giStatus.usesHardwareProbeTrace;
         if (rasterGiMethod && state.giStatus.effective == GlobalIlluminationMethod::Disabled)

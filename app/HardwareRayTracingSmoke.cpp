@@ -709,6 +709,36 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
         require(renderer.mainBackendSelection().requested == launchBackend &&
             renderer.d3d12InitializationAttempted() == launchD3D12Attempt && renderer.mainBackendReady(),
             "Editing the next-launch backend changed the live device.");
+        // A disabled item has no keyboard navigation target. Measure its two
+        // enabled neighbours and click the actual row between them.
+        const auto checkBlockedPath = [&](const char* screenshot) {
+            click(itemRect(findChild("ProjectSettingsContent"), "GI method").GetCenter());
+            require(!context->OpenPopupStack.empty() && context->OpenPopupStack.back().Window,
+                "GI choices are unavailable after choosing strict D3D11 or Auto.");
+            auto* popup = context->OpenPopupStack.back().Window;
+            const auto row = [&](const char* label, int index) {
+                return itemRect(popup, label, ImGuiNavLayer_Main, ImHashStr(label, 0, popup->GetID(index))).GetCenter();
+            };
+            const auto before = row("Disabled", 0), after = row("Screen space (SSGI)", 2);
+            const auto initial = uiSettings.globalIllumination;
+            click(ImVec2(before.x, (before.y + after.y) * 0.5f));
+            require(!context->OpenPopupStack.empty() && context->OpenPopupStack.back().Window == popup &&
+                uiSettings.globalIllumination == initial && !uiSettings.hardwareRayTracing &&
+                !uiSettings.hardwareRayTracingReflections && !uiSettings.hardwareRayTracingShadows &&
+                uiText.find("Path tracing requires D3D12") != std::string::npos,
+                "An incompatible GI edit reactivated DXR or failed to explain why path tracing is disabled.");
+            uiFrame(screenshot);
+            click(row("Screen space (SSGI)", 2));
+            require(uiSettings.globalIllumination.method == renderer::GlobalIlluminationMethod::ScreenSpace &&
+                !uiSettings.hardwareRayTracing, "The DXR guard also blocked raster GI.");
+        };
+        checkBlockedPath("project-settings-path-blocked.bmp");
+        selectBackend(nativeLaunch ? "D3D11 (strict)" : "Auto", nativeLaunch ? 2 : 1);
+        require(uiSettings.globalIllumination.method == renderer::GlobalIlluminationMethod::ScreenSpace,
+            "Switching between strict backends discarded raster GI.");
+        checkBlockedPath("project-settings-path-blocked-raster.bmp");
+        selectOption("GI method", "Disabled", 0);
+        pass("Auto and strict D3D11 reject path tracing in the GI popup and preserve raster GI");
         (void)itemRect(findChild("ProjectSettingsContent"), "##MainBackend");
         uiFrame("project-settings-backend.bmp");
         switch (launchBackend.preference) {
@@ -756,6 +786,14 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
             click(itemRect(findChild("ProjectSettingsContent"), "Ray-traced reflections").GetCenter());
             require(uiSettings.hardwareRayTracingReflections != reflections,
                 "Reflection setting did not update from real UI input.");
+        }
+        selectOption("GI method", "Screen space (SSGI)", 2);
+        if (renderer.hardwareRayTracingSupported() && uiSettings.viewportVisible) {
+            require(uiSettings.hardwareRayTracing && !renderer.hardwareRayTracingActive() &&
+                renderer.hardwareRayTracingStatus().find("no hardware probes or reflection rays") != std::string::npos &&
+                uiText.find("DXR request: Enabled") != std::string::npos &&
+                uiText.find("Hardware ray tracing: Blocked by dependency") != std::string::npos,
+                "Raster-only SSGI still reports the previous frame's DXR activity.");
         }
         // GI is a project lighting algorithm. Choose it through the real combo
         // and verify dependency activation, sampling feedback and persistence.
@@ -869,9 +907,10 @@ void runHardwareRayTracingSmoke(rae::renderer::SceneRenderer& renderer,
                 "Restart accumulation did not restart the continuous GI history.");
         }
         const auto beforeHardwareOff = uiSettings.globalIllumination;
+        uiSettings.debugView = 11;
         click(itemRect(findChild("ProjectSettingsContent"), "Hardware ray tracing").GetCenter());
         require(!uiSettings.hardwareRayTracing && !uiSettings.hardwareRayTracingReflections &&
-            !uiSettings.hardwareRayTracingShadows &&
+            !uiSettings.hardwareRayTracingShadows && uiSettings.debugView == 0 &&
             uiSettings.globalIllumination.method == renderer::GlobalIlluminationMethod::Disabled &&
             uiSettings.globalIllumination.targetSamples == beforeHardwareOff.targetSamples,
             "The hardware-off widget did not clear dependent requests while retaining GI quality.");

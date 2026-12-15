@@ -1,11 +1,47 @@
 #include <RestArtEngine/Editor/SceneEditor.h>
 #include <RestArtEngine/Editor/ProjectSettingsRules.h>
+#include <RestArtEngine/Renderer/RenderFeatures.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 
 namespace rae::editor {
+namespace {
+
+bool drawGiMethod(renderer::MainRenderBackend backend, renderer::GlobalIlluminationMethod& method) {
+    using enum renderer::GlobalIlluminationMethod;
+    struct Option { renderer::GlobalIlluminationMethod method; const char* label; };
+    static constexpr std::array options{
+        Option{Disabled, "Disabled"}, Option{PathTracing, "Path tracing"},
+        Option{ScreenSpace, "Screen space (SSGI)"}, Option{ProbeGrid, "Probe grid (DDGI)"},
+        Option{SoftwareWorld, "Software world GI (voxel probes)"}
+    };
+    const char* preview = giMethodLabel(method);
+    for (const auto& option : options)
+        if (option.method == method) preview = option.label;
+    if (!ImGui::BeginCombo("GI method", preview)) return false;
+    bool changed = false;
+    for (const auto& option : options) {
+        ImGui::PushID(static_cast<int>(option.method));
+        const bool selected = option.method == method;
+        const bool allowed = projectAllowsGiMethod(backend, option.method);
+        if (ImGui::Selectable(option.label, selected, allowed ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled)
+            && allowed && !selected) {
+            method = option.method;
+            changed = true;
+        }
+        if (!allowed && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Path tracing requires D3D12 or D3D11 + D3D12 ray tracing.");
+        if (selected && allowed) ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+    }
+    ImGui::EndCombo();
+    return changed;
+}
+
+} // namespace
 
 void SceneEditor::syncProjectSettings(const renderer::SceneSettings& settings) {
     projectRenderingDraft_.hardwareRayTracing = settings.hardwareRayTracing;
@@ -76,6 +112,12 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             settings.hardwareRayTracingReflections = projectRenderingDraft_.hardwareRayTracingReflections;
             settings.hardwareRayTracingShadows = projectRenderingDraft_.hardwareRayTracingShadows;
             settings.globalIllumination = projectRenderingDraft_.globalIllumination;
+            const auto& edited = settings.globalIllumination;
+            if ((settings.debugView == 12 && !renderer::isProbeGi(edited.method)) ||
+                (settings.debugView == 11 && (edited.method == renderer::GlobalIlluminationMethod::Disabled ||
+                    (edited.method == renderer::GlobalIlluminationMethod::PathTracing &&
+                     edited.mode == renderer::GlobalIlluminationMode::Progressive))))
+                settings.debugView = 0;
             if (settings.hardwareRayTracing || projectRenderingDraft_.backendPreference == renderer::MainRenderBackend::D3D12)
                 settings.rayTracing = false;
             changed = true;
@@ -88,7 +130,7 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             projectRenderingDraft_.backendPreference = static_cast<renderer::MainRenderBackend>(backend);
             applyEdit(ProjectRenderingEdit::Backend);
         }
-        const bool fallbackEditable = projectRenderingDraft_.backendPreference == renderer::MainRenderBackend::D3D12;
+        const bool fallbackEditable = projectRenderingControls(projectRenderingDraft_).fallback;
         bool fallback = fallbackEditable && projectRenderingDraft_.allowFallbackToD3D11;
         ImGui::BeginDisabled(!fallbackEditable);
         if (ImGui::Checkbox("Allow fallback to D3D11", &fallback)) {
@@ -104,9 +146,8 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         ImGui::TextWrapped("%s", activeBackend.reason);
         if (!renderer.backendInitializationError().empty())
             ImGui::TextWrapped("D3D12 initialization failed: %s", renderer.backendInitializationError().c_str());
-        ImGui::TextWrapped("Auto uses strict D3D11. Native D3D12 executes native DXR on capable adapters (experimental raster otherwise). Hybrid mode uses D3D11 raster and optional D3D12/DXR ray tracing.");
-        if (activeBackend.effective == renderer::MainRenderBackend::D3D12)
-            ImGui::TextWrapped("Native D3D12 executes DXR ray tracing/GI when the device supports DXR 1.1; depth of field and selection outlines remain raster-only for now.");
+        if (activeBackend.fallback)
+            ImGui::TextWrapped("This session fell back to strict D3D11. Saved DXR requests are retained.");
         ImGui::Spacing();
         ImGui::SeparatorText("Anti-aliasing");
         int aaMethod = static_cast<int>(settings.antiAliasing.method);
@@ -130,17 +171,17 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             ImGui::Text("History: %u frames", aaStatus.accumulatedFrames);
         if (!aaStatus.reason.empty()) ImGui::TextWrapped("%s", aaStatus.reason.c_str());
         ImGui::Spacing();
-        const bool hardwareEditable = projectBackendAllowsHardware(projectRenderingDraft_.backendPreference);
+        const bool hardwareEditable = projectRenderingControls(projectRenderingDraft_).hardware;
         if (!hardwareEditable)
-            ImGui::TextWrapped("DXR requires native D3D12 or D3D11 + D3D12 ray tracing. These controls are disabled for the selected next-launch backend.");
+            ImGui::TextWrapped("Auto and strict D3D11 cannot run DXR or path tracing. These controls are disabled for the selected next-launch backend.");
+        else if (!activeBackend.allowD3D12Bridge && activeBackend.effective != renderer::MainRenderBackend::D3D12)
+            ImGui::TextWrapped("This session uses strict D3D11. DXR requests can take effect on a capable device after launch with the selected backend.");
         else if (!renderer.hardwareRayTracingSupported())
-            ImGui::TextWrapped("DXR is unavailable on the active adapter or pipeline. SSGI and screen-space probes can run in Deferred.");
-        else if (projectRenderingDraft_.backendPreference != activeBackend.requested.preference)
-            ImGui::TextWrapped("Requests apply live after restarting into the selected backend.");
+            ImGui::TextWrapped("DXR is unavailable on the active adapter. Raster GI remains available in Deferred.");
         ImGui::Spacing();
         ImGui::SeparatorText("Lighting features");
         auto& gi = settings.globalIllumination;
-        bool hardware = hardwareEditable && settings.hardwareRayTracing;
+        bool hardware = settings.hardwareRayTracing;
         ImGui::BeginDisabled(!hardwareEditable);
         if (ImGui::Checkbox("Hardware ray tracing", &hardware)) {
             settings.hardwareRayTracing = hardware;
@@ -151,45 +192,36 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
             gi.mode == renderer::GlobalIlluminationMode::Realtime;
         const bool rasterGi = gi.method == renderer::GlobalIlluminationMethod::ScreenSpace ||
             renderer::isProbeGi(gi.method);
-        const bool reflectionsEditable = hardware && (gi.method == renderer::GlobalIlluminationMethod::Disabled ||
-            (rasterGi && gi.indirectSpecular));
-        bool reflections = reflectionsEditable && settings.hardwareRayTracingReflections;
-        ImGui::BeginDisabled(!reflectionsEditable);
+        const auto controls = projectRenderingControls(projectRenderingDraft_);
+        bool reflections = hardware && settings.hardwareRayTracingReflections;
+        ImGui::BeginDisabled(!controls.reflections);
         if (ImGui::Checkbox("Ray-traced reflections", &reflections)) {
             settings.hardwareRayTracingReflections = reflections;
             changed = true;
         }
         ImGui::EndDisabled();
-        const bool shadowsEditable = hardware && !realtimePathGi;
-        bool shadows = shadowsEditable && settings.hardwareRayTracingShadows;
-        ImGui::BeginDisabled(!shadowsEditable);
+        bool shadows = hardware && settings.hardwareRayTracingShadows;
+        ImGui::BeginDisabled(!controls.shadows);
         if (ImGui::Checkbox("Ray-traced shadows", &shadows)) {
             settings.hardwareRayTracingShadows = shadows;
             changed = true;
         }
-        if (ImGui::IsItemHovered() && (gi.method == renderer::GlobalIlluminationMethod::ScreenSpace ||
-                gi.method == renderer::GlobalIlluminationMethod::ProbeGrid))
-            ImGui::SetTooltip("Controls DXR probe shadows. Secondary reflection hits test light visibility unless scene shadows are disabled.");
+        if (rasterGi && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Controls DXR probe shadows in DDGI. Reflection hits use scene visibility independently.");
         ImGui::EndDisabled();
         if (rasterGi && gi.indirectSpecular)
             ImGui::TextWrapped("DXR traces reflections against scene geometry. With DXR reflections off, metals can still reflect off-screen primitives or voxelized geometry.");
+        if (hardware && rasterGi && !gi.indirectSpecular)
+            ImGui::TextWrapped("Enable indirect specular to use your reflection preference.");
         if (realtimePathGi)
             ImGui::TextWrapped("Realtime path tracing uses the selected Forward or Deferred direct-light shadows.");
 
         ImGui::Spacing();
         ImGui::SeparatorText("Global illumination");
-        int method = static_cast<int>(gi.method);
-        if (ImGui::Combo("GI method", &method, "Disabled\0Path tracing\0Screen space (SSGI)\0Probe grid (DDGI)\0Software world GI (voxel probes)\0")) {
-            gi.method = static_cast<renderer::GlobalIlluminationMethod>(method);
-            if (settings.debugView == 12 && !renderer::isProbeGi(gi.method))
-                settings.debugView = 0;
-            if (settings.debugView == 11 &&
-                (gi.method == renderer::GlobalIlluminationMethod::Disabled ||
-                    (gi.method == renderer::GlobalIlluminationMethod::PathTracing &&
-                        gi.mode == renderer::GlobalIlluminationMode::Progressive)))
-                settings.debugView = 0;
+        if (drawGiMethod(projectRenderingDraft_.backendPreference, gi.method))
             applyEdit(ProjectRenderingEdit::GiMethod);
-        }
+        if (!hardwareEditable)
+            ImGui::TextWrapped("Path tracing requires D3D12 or D3D11 + D3D12 ray tracing. Raster GI is available in Deferred.");
         const bool ssgiRequested = gi.method == renderer::GlobalIlluminationMethod::ScreenSpace;
         const bool ddgiRequested = renderer::isProbeGi(gi.method);
         const bool pathRequested = gi.method == renderer::GlobalIlluminationMethod::PathTracing;
@@ -290,12 +322,12 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         }
         if (pathRequested) {
             int mode = static_cast<int>(gi.mode);
+            ImGui::BeginDisabled(!hardwareEditable);
             if (ImGui::Combo("GI mode", &mode, "Progressive accumulation\0Realtime\0")) {
                 gi.mode = static_cast<renderer::GlobalIlluminationMode>(mode);
-                if (settings.debugView == 11 && gi.mode == renderer::GlobalIlluminationMode::Progressive)
-                    settings.debugView = 0;
                 applyEdit(ProjectRenderingEdit::GiMode);
             }
+            ImGui::EndDisabled();
         }
         if (gi.method != renderer::GlobalIlluminationMethod::Disabled) {
             changed |= ImGui::Checkbox("Indirect diffuse (color bleeding)", &gi.indirectDiffuse);
@@ -318,12 +350,15 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         }
         const bool realtimeRequested = gi.mode == renderer::GlobalIlluminationMode::Realtime;
         if (pathRequested) {
+            ImGui::BeginDisabled(!hardwareEditable);
             countSlider("Samples per frame", gi.samplesPerFrame, renderer::kGiMaxSamplesPerFrame);
             countSlider(realtimeRequested ? "History samples" : "Target samples", gi.targetSamples,
                 renderer::kGiMaxTargetSamples);
             countSlider("Max bounces", gi.maxBounces, renderer::kGiMaxBounces);
+            ImGui::EndDisabled();
         }
         if (pathRequested && realtimeRequested) {
+            ImGui::BeginDisabled(!hardwareEditable);
             int sampling = static_cast<int>(gi.sampling);
             if (ImGui::Combo("Sampling", &sampling, "Uniform (all lights)\0ReSTIR reservoirs\0")) {
                 gi.sampling = static_cast<renderer::GlobalIlluminationSampling>(sampling);
@@ -333,7 +368,9 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 countSlider("Reservoir candidates", gi.restirCandidates, renderer::kGiMaxRestirCandidates);
                 changed |= ImGui::Checkbox("ReSTIR direct", &gi.restirDirect);
                 changed |= ImGui::Checkbox("ReSTIR indirect", &gi.restirIndirect);
+                ImGui::BeginDisabled(!gi.restirDirect && !gi.restirIndirect);
                 changed |= ImGui::Checkbox("ReSTIR spatial reuse", &gi.restirSpatialReuse);
+                ImGui::EndDisabled();
             }
             int denoiser = static_cast<int>(gi.denoiser);
             if (ImGui::Combo("Denoiser", &denoiser, "Off\0Spatial (5x5)\0Temporal + spatial\0")) {
@@ -341,11 +378,16 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 changed = true;
             }
             int motionVectors = static_cast<int>(gi.motionVectors);
+            ImGui::BeginDisabled(gi.denoiser != renderer::GlobalIlluminationDenoiser::TemporalSpatial);
             if (ImGui::Combo("Motion vectors", &motionVectors, "Camera only\0Per object\0Automatic\0")) {
                 gi.motionVectors = static_cast<renderer::GlobalIlluminationMotionVectors>(motionVectors);
                 changed = true;
             }
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(gi.denoiser == renderer::GlobalIlluminationDenoiser::Off);
             countSlider("Denoise iterations", gi.denoiseIterations, renderer::kGiMaxDenoiseIterations);
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
             ImGui::TextWrapped("Realtime GI updates continuously. Its history settings control how quickly the lighting responds to changes.");
         }
         if (pathRequested && pathEffective) {
@@ -368,7 +410,8 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
                 ? "Per object" : giStatus.effectiveMotionVectors == renderer::GlobalIlluminationMotionVectors::CameraOnly
                     ? "Camera only" : "Automatic";
             ImGui::Text("GI denoiser: %s", denoiser);
-            ImGui::Text("GI motion vectors: %s", motion);
+            if (giStatus.effectiveDenoiser == renderer::GlobalIlluminationDenoiser::TemporalSpatial)
+                ImGui::Text("GI motion vectors: %s", motion);
         }
         if (gi.method != renderer::GlobalIlluminationMethod::Disabled) {
             ImGui::BeginDisabled(!pathEffective && !rasterGiEffective);
@@ -382,12 +425,19 @@ void SceneEditor::drawProjectSettings(renderer::SceneSettings& settings, rendere
         }
         ImGui::Spacing();
         ImGui::SeparatorText("Device status");
-        ImGui::Text("Support: %s", renderer.hardwareRayTracingSupported() ? "Available" : "Unavailable");
-        ImGui::Text("Requested: %s", settings.hardwareRayTracing ? "Enabled" : "Disabled");
-        ImGui::Text("Effective: %s", settings.hardwareRayTracing && renderer.hardwareRayTracingActive()
-            ? "Active" : settings.hardwareRayTracing ? "Pending / unavailable" : "Disabled");
-        ImGui::TextWrapped("%s", renderer.hardwareRayTracingStatus().c_str());
-        ImGui::TextWrapped("Unavailable features retain your saved request and use the supported rendering path.");
+        ImGui::Text("DXR support in this session: %s", renderer.hardwareRayTracingSupported() ? "Available" : "Unavailable");
+        ImGui::Text("DXR request: %s", settings.hardwareRayTracing ? "Enabled" : "Disabled");
+        ImGui::TextUnformatted("Last scene frame");
+        for (auto feature : {renderer::RenderFeature::HardwareRayTracing, renderer::RenderFeature::HardwareReflections,
+                 renderer::RenderFeature::HardwareShadows}) {
+            const auto& status = renderer.renderFeatures().at(feature);
+            ImGui::TextWrapped("%s: %s", renderer::toString(feature), renderer::toString(status.state));
+            if (!status.reason.empty() && (feature == renderer::RenderFeature::HardwareRayTracing ||
+                    renderer.hardwareRayTracingActive()))
+                ImGui::TextWrapped("%s", status.reason.c_str());
+        }
+        if (settings.hardwareRayTracing || renderer.hardwareRayTracingActive())
+            ImGui::TextWrapped("%s", renderer.hardwareRayTracingStatus().c_str());
         ImGui::Spacing();
         ImGui::SeparatorText("Compatibility preview");
         const bool analyticEditable = !settings.hardwareRayTracing &&

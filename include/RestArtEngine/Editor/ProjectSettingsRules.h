@@ -65,28 +65,56 @@ enum class ProjectRenderingEdit { Backend, HardwareRayTracing, GiMethod, GiMode 
         backend == renderer::MainRenderBackend::D3D12;
 }
 
+[[nodiscard]] inline bool projectAllowsGiMethod(renderer::MainRenderBackend backend,
+    renderer::GlobalIlluminationMethod method) noexcept {
+    return method != renderer::GlobalIlluminationMethod::PathTracing || projectBackendAllowsHardware(backend);
+}
+
+// Editing is governed by the *next* launch policy. A runtime fallback or an
+// unavailable adapter must not prevent authoring for another machine.
+struct ProjectRenderingControls {
+    bool fallback, hardware, reflections, shadows;
+};
+
+[[nodiscard]] inline ProjectRenderingControls projectRenderingControls(const project::RenderingSettings& draft) noexcept {
+    using namespace renderer;
+    const auto& gi = draft.globalIllumination;
+    const bool hardware = projectBackendAllowsHardware(draft.backendPreference);
+    const bool enabled = hardware && draft.hardwareRayTracing;
+    const bool path = gi.method == GlobalIlluminationMethod::PathTracing;
+    return {
+        draft.backendPreference == MainRenderBackend::D3D12,
+        hardware,
+        enabled && !path && (gi.method == GlobalIlluminationMethod::Disabled || gi.indirectSpecular),
+        enabled && (gi.method == GlobalIlluminationMethod::Disabled ||
+            (path && gi.mode == GlobalIlluminationMode::Progressive) ||
+            gi.method == GlobalIlluminationMethod::ProbeGrid)
+    };
+}
+
 inline void applyProjectRenderingEdit(project::RenderingSettings& settings, ProjectRenderingEdit edit) noexcept {
     using namespace renderer;
     const bool backendChanged = edit == ProjectRenderingEdit::Backend;
     if (backendChanged && settings.backendPreference != MainRenderBackend::D3D12)
         settings.allowFallbackToD3D11 = false;
-    if ((backendChanged && !projectBackendAllowsHardware(settings.backendPreference)) ||
-        (edit == ProjectRenderingEdit::HardwareRayTracing && !settings.hardwareRayTracing)) {
+    const bool hardwareEdit = edit == ProjectRenderingEdit::HardwareRayTracing;
+    if (((backendChanged || hardwareEdit) && !projectBackendAllowsHardware(settings.backendPreference)) ||
+        !projectAllowsGiMethod(settings.backendPreference, settings.globalIllumination.method) ||
+        (hardwareEdit && !settings.hardwareRayTracing)) {
         settings.hardwareRayTracing = false;
         settings.hardwareRayTracingReflections = false;
         settings.hardwareRayTracingShadows = false;
-        // SSGI/DDGI are raster algorithms and survive a backend that cannot run DXR.
-        if (settings.globalIllumination.method != GlobalIlluminationMethod::ScreenSpace &&
-            !isProbeGi(settings.globalIllumination.method))
+        if (settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing)
             settings.globalIllumination.method = GlobalIlluminationMethod::Disabled;
         return;
     }
-    if (edit == ProjectRenderingEdit::HardwareRayTracing && settings.hardwareRayTracing) {
+    if (hardwareEdit) {
         settings.hardwareRayTracingReflections = true;
         settings.hardwareRayTracingShadows = true;
     }
     if (settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing) {
-        if (edit == ProjectRenderingEdit::GiMethod) settings.hardwareRayTracing = true;
+        if (edit == ProjectRenderingEdit::GiMethod || edit == ProjectRenderingEdit::GiMode)
+            settings.hardwareRayTracing = true;
         settings.hardwareRayTracingReflections = false;
         if (settings.globalIllumination.mode == GlobalIlluminationMode::Realtime)
             settings.hardwareRayTracingShadows = false;

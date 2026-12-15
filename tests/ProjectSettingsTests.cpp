@@ -742,7 +742,55 @@ void editingDependenciesAndRestart() {
         applyProjectRenderingEdit(draft, ProjectRenderingEdit::Backend);
         require(!draft.hardwareRayTracing && draft.globalIllumination.method == GlobalIlluminationMethod::SoftwareWorld,
             "Software world GI remains selectable without a DXR backend.");
-        require(!projectBackendAllowsHardware(backend), "Strict D3D11 variants do not expose hardware/GI editing.");
+        const auto controls = projectRenderingControls(draft);
+        require(!controls.hardware && !controls.reflections && !controls.shadows && !controls.fallback &&
+                !projectAllowsGiMethod(backend, GlobalIlluminationMethod::PathTracing),
+            "Strict D3D11 variants block every DXR-only editor entry, including GI method.");
+        for (auto method : {GlobalIlluminationMethod::Disabled, GlobalIlluminationMethod::ScreenSpace,
+                GlobalIlluminationMethod::ProbeGrid, GlobalIlluminationMethod::SoftwareWorld}) {
+            draft.globalIllumination.method = method;
+            applyProjectRenderingEdit(draft, ProjectRenderingEdit::GiMethod);
+            require(projectAllowsGiMethod(backend, method) && draft.globalIllumination.method == method &&
+                !draft.hardwareRayTracing, "Raster GI must stay selectable after choosing a strict backend.");
+        }
+        for (auto edit : {ProjectRenderingEdit::GiMethod, ProjectRenderingEdit::GiMode,
+                ProjectRenderingEdit::HardwareRayTracing}) {
+            draft.globalIllumination.method = GlobalIlluminationMethod::PathTracing;
+            draft.hardwareRayTracing = edit == ProjectRenderingEdit::HardwareRayTracing;
+            applyProjectRenderingEdit(draft, edit);
+            require(!draft.hardwareRayTracing && !draft.hardwareRayTracingReflections && !draft.hardwareRayTracingShadows &&
+                    draft.globalIllumination.method == GlobalIlluminationMethod::Disabled &&
+                    draft.globalIllumination.targetSamples == 901,
+                "A reverse-order edit cannot request DXR again or lose the authored sample budget.");
+        }
+        // A legacy manifest can still carry a request authored on another machine.
+        draft.globalIllumination.method = GlobalIlluminationMethod::PathTracing;
+        draft.hardwareRayTracing = true;
+        const auto loaded = draft;
+        require(!projectRenderingControls(draft).hardware && draft == loaded,
+            "Merely inspecting inactive legacy requests never clears them.");
+    }
+    for (auto backend : {MainRenderBackend::D3D11Dxr, MainRenderBackend::D3D12}) {
+        draft = {};
+        draft.backendPreference = backend;
+        const auto controls = projectRenderingControls(draft);
+        require(controls.hardware && !controls.reflections && !controls.shadows &&
+                controls.fallback == (backend == MainRenderBackend::D3D12) &&
+                projectAllowsGiMethod(backend, GlobalIlluminationMethod::PathTracing),
+            "A DXR-capable policy exposes path tracing and gates standalone effects on its parent.");
+        draft.globalIllumination.method = GlobalIlluminationMethod::PathTracing;
+        applyProjectRenderingEdit(draft, ProjectRenderingEdit::GiMethod);
+        require(draft.hardwareRayTracing && !projectRenderingControls(draft).reflections &&
+                projectRenderingControls(draft).shadows, "Both DXR backends support progressive shadow control.");
+        draft.globalIllumination.mode = GlobalIlluminationMode::Realtime;
+        applyProjectRenderingEdit(draft, ProjectRenderingEdit::GiMode);
+        require(!projectRenderingControls(draft).shadows && !draft.hardwareRayTracingShadows,
+            "Realtime path tracing cannot edit standalone shadows.");
+        draft.globalIllumination.method = GlobalIlluminationMethod::ProbeGrid;
+        draft.globalIllumination.indirectSpecular = false;
+        applyProjectRenderingEdit(draft, ProjectRenderingEdit::GiMethod);
+        require(!projectRenderingControls(draft).reflections && projectRenderingControls(draft).shadows,
+            "Disabling indirect specular gates only raster reflections, independent of the saved path mode.");
     }
     require(projectBackendAllowsHardware(MainRenderBackend::D3D11Dxr), "The hybrid backend allows feature requests.");
     require(projectBackendAllowsHardware(MainRenderBackend::D3D12),

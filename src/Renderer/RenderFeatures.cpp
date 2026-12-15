@@ -193,10 +193,13 @@ RenderFeatureMatrix evaluateRenderFeatures(const FeatureRequests& requests,
                 "The scene shadow method is Disabled.");
         } else if (!hardwareActive) {
             set(RenderFeature::HardwareShadows, FeatureState::BlockedByDependency, hardwareReason);
+        } else if ((probeGi || screenGi) && !capabilities.rasterGiHardwareProbesExecuted) {
+            set(RenderFeature::HardwareShadows, FeatureState::BlockedByDependency,
+                "No DXR probes ran. Reflection hits use scene visibility independently.");
         } else if (requests.globalIllumination == GlobalIlluminationMethod::PathTracing &&
                    requests.globalIlluminationMode == GlobalIlluminationMode::Realtime) {
             set(RenderFeature::HardwareShadows, FeatureState::BlockedByDependency,
-                "Realtime GI transports direct shadows; the ray-traced shadow preference is retained.");
+                "Realtime GI uses raster direct shadows and traces secondary visibility independently.");
         } else {
             set(RenderFeature::HardwareShadows, FeatureState::Active);
         }

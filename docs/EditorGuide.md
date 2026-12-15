@@ -28,7 +28,9 @@
 
 `Project > Project Settings...` 中，主后端及 native D3D12 回退策略需要保存后重启。窗口底部持续显示未保存待重启、已保存待重启，或改回当前启动设置但尚未保存的撤回提示；关闭再打开窗口不会丢掉待重启状态。照明参数在受支持的当前后端即时更新，不因此要求重启。
 
-硬件光追关闭时联动取消独立反射、独立阴影和 GI；开启时选择默认反射／阴影。选择 Path Tracing 自动开启硬件光追并取消独立反射，选择 Realtime 再取消独立光追阴影；GI 的间接贡献和质量参数保留。Auto／严格 D3D11 不支持硬件光追设置；主动选择这些后端会清除对应特性请求。原生 D3D12 与混合模式允许请求，原生 D3D12 在 DXR 1.1 可用的设备上直接执行原生光追。仅打开旧工程或设备能力不足不会自动改写请求。完整生效与降级边界见[主后端说明](RenderBackends.md)。
+主动关闭硬件光追或切换到 Auto／严格 D3D11 会取消独立硬件反射、独立硬件阴影和路径追踪。SSGI、DDGI、软件世界 GI 及其质量参数会保留。此时 GI 列表中的 Path tracing 显示为灰色，悬停可查看所需后端。选择原生 D3D12 或混合模式后可以请求路径追踪，它会自动开启硬件光追并取消独立反射，Realtime 还会取消独立硬件阴影。重新开启硬件总开关会选中适用的默认效果。
+
+编辑条件取决于下次启动选择。Device status 分开显示本次会话的 DXR 支持、当前请求和上一场景帧的实际执行状态。仅打开旧工程或遇到设备降级时，已有请求会保留。光栅 GI 的独立硬件阴影选项控制 DXR 探针，单独派发反射不会将它标成已执行。完整规则见[主后端说明](RenderBackends.md)。
 
 ## 保存场景初始视角与照明
 
@@ -320,7 +322,7 @@ F2 切换 Forward / Deferred；F3 打开项目配置；F1 隐藏 / 显示面板�
 
 同页 `Anti-aliasing` 提供 Off、FXAA、TAA，旧工程默认 FXAA。FXAA 在当前图像上平滑边缘，TAA 结合投影抖动与历史帧改善细小轮廓的稳定性。TAA 的 `Current frame weight` 越低越偏向稳定，越高越快响应运动和光照变化；拖动后实时生效。界面显示请求方案、实际方案、TAA 历史帧数及降级原因，保存与其他工程渲染配置一致。配置格式见 [工程管理](ProjectManagement.md#抗锯齿配置)。
 
-同页 `GI method` 提供 Disabled、Path tracing、Screen space (SSGI)、Probe grid (DDGI)。Path tracing 依赖硬件光追，可选渐进积累或实时模式，并独立配置反弹数、采样、降噪及 ReSTIR。SSGI 和 DDGI 使用 Deferred，可在 Low、Medium、High、Custom 间实时切换。自定义参数在切换预设后保留；保存项目设置可带到下次启动。
+同页 `GI method` 提供 Disabled、Path tracing、Screen space (SSGI)、Probe grid (DDGI) 和 Software world GI。Path tracing 可选渐进累积或实时模式，实时模式的降噪迭代只在启用降噪时可调，运动矢量选项用于时空降噪。三种光栅 GI 使用 Deferred，可在 Low、Medium、High、Custom 间实时切换。切换预设保留自定义参数，保存项目设置可带到下次启动。
 
 在 F3 的 Rendering 页选 `Probe grid (DDGI)`，开启 `Indirect diffuse (color bleeding)` 和 `Indirect specular (reflections)` 可同时看到探针互染和金属倒影。支持 DXR 时，打开 `Hardware ray tracing` 与 `Ray-traced reflections` 可反射屏幕外的物体。只关闭 `Ray-traced reflections` 时，探针仍可使用 DXR，镜面改用 SSR。SSR 参数 `SSR distance`、`SSR steps` 和 `SSR thickness` 分别默认 2 m、8 步和 0.2 m。
 
