@@ -9,6 +9,7 @@
 #include <RestArtEngine/ImGui/ImGuiLayer.h>
 #include <imgui_internal.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <functional>
@@ -22,6 +23,10 @@ using Json = nlohmann::json;
 void require(bool value, const std::string& message) {
     if (!value) throw std::runtime_error("AA UI: " + message);
 }
+struct FrameScope {
+    FrameScope() { rae::diagnostics::beginFrame(); }
+    ~FrameScope() { rae::diagnostics::endFrame(); }
+};
 std::string read(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     require(bool(input), "Cannot read isolated project manifest.");
@@ -134,8 +139,7 @@ bool runAntiAliasingUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::
         const auto startupBackend = renderer.mainBackendSelection().requested;
         std::string visibleText;
         const auto frame = [&](const char* evidence = nullptr) {
-            diagnostics::beginFrame();
-            struct EndTrace { ~EndTrace() { diagnostics::endFrame(); } } trace;
+            FrameScope trace;
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 require(message.message != WM_QUIT, "The test window unexpectedly quit.");
@@ -211,7 +215,24 @@ bool runAntiAliasingUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::
             frame(); frame();
             require(std::abs(settingsWindow()->Size.x - size.x) < 2, "Settings width did not match the requested size.");
         };
-        const auto selectMethod = [&](const char* label, renderer::AntiAliasingMethod method) {
+        using AA = renderer::AntiAliasingMethod;
+        using Pass = renderer::RenderPassKind;
+        const auto checkExecution = [&](AA requested, AA expected) {
+            const auto status = renderer.antiAliasingStatus();
+            require(status.requested == requested && status.effective == expected,
+                std::string("Unexpected AA execution for ") + renderer::antiAliasingMethodName(requested) +
+                ": " + status.reason);
+            const auto& passes = renderer.activePipeline().passes;
+            const auto has = [&](Pass kind) {
+                return std::any_of(passes.begin(), passes.end(), [kind](const auto& p) {
+                    return p.kind == kind && !p.skipped;
+                });
+            };
+            require(has(Pass::AntiAliasing) == (expected != AA::Disabled) &&
+                has(Pass::AntiAliasingPresent) == (expected == AA::TAA),
+                "The scene passes disagree with the effective AA method.");
+        };
+        const auto selectMethod = [&](const char* label, AA method) {
             auto* content = contentWindow();
             click(locate(content, content->GetID("##AntiAliasingMethod")).GetCenter());
             require(!context->OpenPopupStack.empty() && context->OpenPopupStack.back().Window,
@@ -224,16 +245,34 @@ bool runAntiAliasingUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::
             require(renderer.shaderRevision() == shaderRevision, "Changing AA recompiled the material shader.");
         };
         resizeSettings({760, 650});
-        selectMethod("Off", renderer::AntiAliasingMethod::Disabled);
-        require(renderer.antiAliasingStatus().effective == renderer::AntiAliasingMethod::Disabled,
-            "Off still executes anti-aliasing.");
-        selectMethod("FXAA", renderer::AntiAliasingMethod::FXAA);
-        require(renderer.antiAliasingStatus().effective == renderer::AntiAliasingMethod::FXAA,
-            "FXAA request did not execute spatial AA.");
-        selectMethod("TAA", renderer::AntiAliasingMethod::TAA);
-        const auto taa = renderer.antiAliasingStatus();
-        require(taa.effective == renderer::AntiAliasingMethod::TAA || !taa.reason.empty(),
-            "TAA fallback has no explanation.");
+        selectMethod("Off", AA::Disabled);
+        checkExecution(AA::Disabled, AA::Disabled);
+        // Classify the actual camera image, not a saved hardware request.
+        // In particular Cornell launches with progressive GI, while strict
+        // D3D11 keeps that request but renders the scene with raster AA.
+        const auto gi = renderer.globalIlluminationStatus();
+        const bool path = gi.effective == renderer::GlobalIlluminationMethod::PathTracing;
+        const bool progressive = path && gi.effectiveMode == renderer::GlobalIlluminationMode::Progressive;
+        const bool alignedDxr = path || gi.usesHardwareReflections ||
+            (renderer.hardwareRayTracingActive() && !gi.usesHardwareProbeTrace);
+        const auto checkProject = [&](AA method, AA expected) {
+            const auto* name = renderer::antiAliasingMethodName(method);
+            selectMethod(name, method);
+            checkExecution(method, expected);
+            const auto status = renderer.antiAliasingStatus();
+            if (expected != method) {
+                const auto* reason = progressive ? "Progressive path tracing" : "DXR image alignment";
+                require(status.reason.find(reason) != std::string::npos &&
+                    visibleText.find(reason) != std::string::npos, "The UI did not explain the AA override.");
+            }
+            const auto current = renderer.globalIlluminationStatus();
+            if (path) require(current.effective == gi.effective && current.effectiveMode == gi.effectiveMode &&
+                current.historyRevision == gi.historyRevision, "AA editing disturbed active path tracing.");
+            report["projectAA"][name] = {{"effective", renderer::antiAliasingMethodName(status.effective)},
+                {"reason", status.reason}};
+        };
+        checkProject(AA::FXAA, progressive ? AA::Disabled : AA::FXAA);
+        checkProject(AA::TAA, progressive ? AA::Disabled : alignedDxr ? AA::FXAA : AA::TAA);
         report["checks"].push_back("Actual Off / FXAA / TAA combo updates renderer requests without shader compilation");
         auto* content = contentWindow();
         const auto slider = locate(content, content->GetID("##TemporalCurrentWeight"));
@@ -275,6 +314,21 @@ bool runAntiAliasingUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::
             "Saving AA changed the running backend or shader.");
         frame("aa-settings-saved");
         report["checks"].push_back("Save via actual button round-trips AA and preserves backend, GI and project metadata");
+        if (alignedDxr) {
+            // A bypassed request still needs a positive raster control. Keep
+            // this copy out of the editor draft and the persisted project.
+            auto raster = settings;
+            raster.hardwareRayTracing = false;
+            raster.globalIllumination.method = renderer::GlobalIlluminationMethod::Disabled;
+            for (auto method : {AA::FXAA, AA::TAA}) {
+                raster.antiAliasing.method = method;
+                FrameScope trace;
+                require(renderer.render(raster, editor.world(), editor.assets(), error, editor.materialPreview()), error);
+                checkExecution(method, method);
+                require(renderer.present(false, error), error);
+            }
+            report["checks"].push_back("FXAA and TAA execute on the same view without DXR");
+        }
         report["validationErrors"] = renderer.validationErrorCount();
         require(renderer.validationErrorCount() == 0, "Graphics validation errors.");
         report["passed"] = true;

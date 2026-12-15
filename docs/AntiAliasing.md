@@ -28,15 +28,19 @@ TAA 将历史保存在固定的输出像素上，光栅采样按 16 相位 Halto
 
 MSAA 尚未实现：RHI 需要多采样附件、PSO 采样数及 resolve，延迟管线还需要多采样 G-buffer 的着色契约。Vulkan／OpenGL／非 Windows 平台尚未有运行验证。
 
-验证入口（使用本次构建的完整可执行路径与独立工作目录）：
+验证时将 `$engineRoot` 指向引擎目录，`$renderExe` 指向本次构建的程序，各输出目录彼此独立。显式指定 Cornell Box 可覆盖镜面球和缎面球的暗部反射。
 
 ```powershell
-& $renderExe --aa-self-test --backend d3d11 --capture-dir $aaOutput11
-& $renderExe --aa-self-test --backend d3d12 --no-backend-fallback --capture-dir $aaOutput12
-& $renderExe --aa-self-test --backend d3d11Dxr --capture-dir $aaOutputHybrid
-& $renderExe --aa-ui-self-test --backend d3d11 --capture-dir $aaUiOutput
+$cornell = Join-Path $engineRoot 'Projects/PathTracing_CornellBox'
+& $renderExe --project $cornell --aa-self-test --backend d3d11 --capture-dir $aaOutput11
+& $renderExe --project $cornell --aa-self-test --backend d3d12 --no-backend-fallback --hardware-rt --capture-dir $aaOutput12
+& $renderExe --project $cornell --aa-self-test --backend d3d11Dxr --no-backend-fallback --hardware-rt --capture-dir $aaOutputHybrid
+& $renderExe --project $cornell --aa-ui-self-test --backend d3d11 --capture-dir $aaUiOutput11
+& $renderExe --project $cornell --aa-ui-self-test --backend d3d12 --no-backend-fallback --hardware-rt --capture-dir $aaUiOutput12
 ```
 
-测试输出质量参考图、方法对照和 JSON 报告。质量参考为 GPU 高分辨率渲染后降采样，不以“图像发生变化”代替边缘质量验证。
+`anti-aliasing.json` 分别记录球体轮廓、暗部倒影和几何边缘相对 GPU 高分辨率降采样参考图的误差。暗部与轮廓都要求 FXAA 和 TAA 比关闭时误差更小。
+
+`aa-ui-report.json` 的 `projectAA` 记录在项目设置中选择 FXAA 和 TAA 后的实际方法与原因。测试在项目副本中点击控件，核对生效的 Pass、界面提示、历史和保存结果。默认 Cornell Box 在具备 DXR 且执行渐进路径追踪时，两项都显示 Off。严格 D3D11 下两项分别执行 FXAA、TAA。涉及 DXR 对齐时，测试还会关闭硬件路径，用同一相机独立验证光栅 FXAA 和 TAA，保留工程中的请求值。
 
 算法背景：[NVIDIA FXAA 说明](https://developer.download.nvidia.com/assets/gamedev/files/sdk/11/FXAA_WhitePaper.pdf)、[Microsoft MiniEngine TemporalBlend](https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/MiniEngine/Core/Shaders/TemporalBlendCS.hlsl)。当前 Shader 为引擎实现，不要求外部 Shader 源码。
