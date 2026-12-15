@@ -38,7 +38,7 @@
 
 ## 渲染实现与边界
 
-Windows 实现位于 `src/Renderer/D3D12/HardwareRayTracing.*`，在现有 DX11 设备的同一适配器上创建 DX12 设备。需要 DXR 1.1、Shader Model 6.5、DX11 共享 fence 接口和可写共享图像格式。DXC 的 `dxcompiler.dll` 与匹配的 `dxil.dll` 随程序放置；CMake 从 Windows SDK 自动复制，也可配置 `DXC_RUNTIME_DIRECTORY`。Premake 构建调用 `scripts/Copy-DxcRuntime.ps1`；CMake install 同步分发 DLL。缺失时配置页报告原因。
+Windows 实现位于 `src/Renderer/D3D12/HardwareRayTracing.*`，要求 DXR 1.1 和 Shader Model 6.5。混合后端在现有 DX11 设备的同一适配器上创建 DX12 设备，另需 DX11 共享 fence 接口和可写共享图像格式。DXC 的 `dxcompiler.dll` 与匹配的 `dxil.dll` 随程序放置；CMake 从 Windows SDK 自动复制，也可配置 `DXC_RUNTIME_DIRECTORY`。Premake 构建调用 `scripts/Copy-DxcRuntime.ps1`；CMake install 同步分发 DLL。缺失时配置页报告原因。
 
 原生 D3D12 后端走同一模块的 native 模式：不再创建第二套 DX12 设备，而是把光栅 device/queue 交给 DXR transport，输出为普通 D3D12 UAV 图像；RHI 以 `importTexture` 采样/复制，硬件预览复制到场景颜色，Realtime 间接光复制到 RHI 纹理后由光照 Pass 采样。native 模式不创建 D3D11 device、共享纹理或共享 fence；混合模式继续保留原 DX11/DX12 共享桥。
 
@@ -48,13 +48,19 @@ Windows 实现位于 `src/Renderer/D3D12/HardwareRayTracing.*`，在现有 DX11 
 
 硬件预览和 Progressive 完整图像通过共享 RGBA8 纹理交回 DX11，在选中描边和 UI 前复制到当前视口。Realtime 则共享 RGBA16_FLOAT 间接光纹理，由 Forward／Deferred 光照 Shader 在主表面直接光之后、曝光和显示转换之前读取；直接光、其阴影和背景保留当前光栅设置。该路径替换原近似环境间接光，不重复叠加主表面直接光。现有深度与 G-buffer 仍是光栅中间结果，最终 Scene Color 才包含组合结果。
 
-两条 API 通过双向 fence 排序共享图像读写。CPU 在重用命令 allocator 和上传资源前等待上一份 DX12 提交；队列间使用 Signal／Wait，超时及设备移除返回诊断。内部累积与引导图像保持 FP32，实时共享输出使用 FP16 并限制有限值范围。按视口分配的图像合计 60 字节／像素，4K 约 475 MiB，另有场景及加速结构开销；不能承诺固定 FPS。
+混合后端通过双向 fence 排序共享图像读写。CPU 在重用命令 allocator 和上传资源前等待上一份 DX12 提交。队列间使用 Signal／Wait，超时及设备移除返回诊断。
+
+### 视口显存估算
+
+两条 DXR 路径的六张主图像按当前视口大小分配。RGBA8 完整输出占 4 字节／像素，RGBA16F 间接光占 8 字节，RGBA32F 样本均值、法线与距离、材质、上一帧世界位置各占 16 字节。基础合计 76 字节／像素，在 3840×2160 下约为 601 MiB。
+
+实时重建使用独立的读写对。只开时域降噪另加 64 字节／像素，只开间接 reservoir 历史另加 80 字节／像素。两者同开时共用几何和材质历史，合计另加 96 字节／像素。以上仅按纹理格式与尺寸估算，不含资源对齐、探针图集、光栅目标、材质纹理、加速结构、上传缓冲和捕获副本。
 
 DXR 通道可在 Windows 的原生 D3D12 和 D3D11 + DXR 混合后端运行。硬件追踪覆盖不透明静态网格及其 Actor 变换。Vulkan、OpenGL、Linux、macOS 的硬件光追尚未实现。
 
 Realtime 每帧持续采样，以 `History samples` 限制历史权重。当前视线或表面变化后原始路径均值重新开始，独立的时域重建可按几何和材质复用旧帧。Low／Medium／High 每像素每帧分别追踪 1／1／2 条路径。Custom 可以独立调整采样、滤波与运动矢量。Progressive 仍按目标样本停止，无时域降噪。
 
-`Ray-traced reflections` 控制硬件预览，也会在 SSGI 或 DDGI 开启 `Indirect specular` 时把镜面后端选为 DXR。DDGI 可同时执行 DXR 探针与 DXR 镜面，关闭该反射选项可继续使用 DXR 探针，倒影切回软件路径。普通表面使用 SSR，金属表面可通过解析图元或世界体素获取画外几何。DDGI 仅启用镜面时只提交反射 dispatch；两个阶段同时启用时共用场景加速结构和提交，分别写入 HDR 镜面结果与探针 SH、距离矩。Deferred 合成读取启用的输出。
+`Ray-traced reflections` 控制硬件预览，也会在 SSGI、DDGI、软件世界 GI 或混合 GI 开启 `Indirect specular` 时把镜面后端选为 DXR。DDGI 可同时执行 DXR 探针与 DXR 镜面，关闭该反射选项可继续使用 DXR 探针，倒影切回软件路径。普通表面使用 SSR，金属表面可通过解析图元或世界体素获取画外几何。DDGI 仅启用镜面时只提交反射 dispatch；两个阶段同时启用时共用场景加速结构和提交，分别写入 HDR 镜面结果与探针 SH、距离矩。Deferred 合成读取启用的输出。
 
 `Ray-traced shadows` 控制硬件预览、渐进路径追踪及 DXR 探针的光源遮挡。独立 DXR 镜面的命中着色与实时路径追踪的次级光照按光源检查可见性，场景全局阴影 Disabled 可关闭这些测试。Deferred 和实时路径追踪的主表面直接光沿用光栅阴影。路径追踪的两个间接贡献开关只分类第一接收表面的 BRDF，次级表面保留完整光传输，因此漫反射 GI 仍可出现在路径追踪的镜面里。SSGI／DDGI 的 DXR 镜面只计算一次物体倒影，具体限制见[实时镜面反射](GlobalIllumination.md#实时镜面反射)。
 

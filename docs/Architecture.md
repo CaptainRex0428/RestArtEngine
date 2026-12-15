@@ -205,7 +205,7 @@ F11 全屏由 `MinimalApp` 管理 Win32 窗口样式、位置及 UI 显示状态
 | Actor 的 Transform 与 `StaticMeshComponent` | Actor / Static Mesh Component | 静态网格或 LightComponent，无任意组件栈。 |
 | 视口变换手柄与网格拾取 | 视口选择及移动 / 旋转 / 缩放工具 | 支持多选，Gizmo 以主 Actor 为枢轴对整组应用同一世界增量；编辑事务覆盖批量增删与变换；使用 Y 轴向上的引擎坐标。 |
 | `MeshAsset` | Static Mesh 资产 | 内置几何与 OBJ／FBX 静态网格；无骨骼动画 / Nanite / LOD 工具链。 |
-| `MaterialAsset` 参数编辑 | Material Instance 的参数调节 | 共享标准 Shader，尚无节点图、材质继承或纹理采样参数。 |
+| `MaterialAsset` 参数和材质图 | 参数与节点驱动的表面着色 | 可连接底色、粗糙度和金属度，读取四套 UV 与纹理，支持命名输入和 Custom HLSL。材质继承尚未实现。 |
 | Shader 编辑器 Apply | 修改后编译并更新预览 | 共享光栅 HLSL 编译为 Shader Model 5 字节码，由当前 D3D11／D3D12 后端创建候选管线。 |
 | Save | 将编辑成果保存到磁盘 | Apply 与 Save 分离，不存在自动 Cook 或派生数据缓存。 |
 
@@ -231,7 +231,7 @@ Content 资产由 `AssetRegistry`（`src/Assets/AssetRegistry.cpp`）扫描 `<�
 
 `Rhi.h` 的资源／图形命令已有 D3D11 与实验性原生 D3D12 实现；实际启动切换由 SceneRenderer 管理，不经过 `RenderBackend.h` 的旧生命周期骨架。D3D12 的窗口、UI、共享光栅场景、预览、截图、屏幕景深、选中描边、Inspector 资源捕获、GPU Pass 时间戳和原生 DXR／GI 已经接入。解析光追与 GPU 裁剪计数尚未迁移，具体矩阵见 [RenderBackends](RenderBackends.md)。混合模式通过共享图像把 DX12／DXR 1.1 结果交给 D3D11；原生 D3D12 复用光栅 device/queue 直接把硬件图像交给 RHI。两条 DXR 路径共用 `src/Renderer/D3D12/HardwareRayTracing.*` 的场景/编译/调度实现；细节见 [HardwareRayTracing](HardwareRayTracing.md)。Scene / Assets 不依赖具体图形 API；Vulkan／OpenGL、完整后端热切和设备丢失恢复尚未实现。
 
-解析式兼容模式使用 GPU Shader 求交：内置 Sphere / Plane / Cube 使用精确解析路径，其余网格使用 `StructuredBuffer<RayTriangle>` 遍历。硬件模式将全部可见网格纳入 GPU BLAS／TLAS，提供逐帧预览及渐进／实时路径采样，保留材质草稿与双面语义。`GlobalIlluminationSettings`／`Status` 分开表达算法、更新模式、间接贡献与实际能力。渐进模式累积完整路径追踪画面；实时模式持续输出线性 HDR 间接光，由 Forward／Deferred 的光照 Shader 与各自直接光合成。间接漫反射／GGX 镜面贡献独立控制，曝光在显示阶段处理。配置入口为 `Project → Project Settings... → Rendering`，请求值存于 `.raproject` 的可选 `rendering` 对象；历史失效及预算见 [GlobalIllumination](GlobalIllumination.md)。实时模式有边缘感知空间滤波，尚无运动重投影、发光／透明材质及其他后端 GI。
+解析式兼容模式使用 GPU Shader 求交：内置 Sphere / Plane / Cube 使用精确解析路径，其余网格使用 `StructuredBuffer<RayTriangle>` 遍历。硬件模式将全部可见网格纳入 GPU BLAS／TLAS，提供逐帧预览及渐进／实时路径采样，保留材质草稿与双面语义。`GlobalIlluminationSettings`／`Status` 分开表达算法、更新模式、间接贡献与实际能力。渐进模式累积完整路径追踪画面；实时模式持续输出线性 HDR 间接光，由 Forward／Deferred 的光照 Shader 与各自直接光合成。间接漫反射／GGX 镜面贡献独立控制，曝光在显示阶段处理。配置入口为 `Project → Project Settings... → Rendering`，请求值存于 `.raproject` 的可选 `rendering` 对象；历史失效及预算见 [GlobalIllumination](GlobalIllumination.md)。实时模式支持空间滤波、相机与逐物体重投影、时域降噪及可选的样本复用。Deferred 主场景还支持 SSGI、DDGI、软件世界 GI 和混合 GI。当前材质仍不提供发光与透明输出。
 
 ### 编辑器选中描边
 
@@ -308,8 +308,8 @@ Content 资产由 `AssetRegistry`（`src/Assets/AssetRegistry.cpp`）扫描 `<�
 
 ### 必须守住的约定
 
-1. **常量缓冲布局**：`SceneConstants`(176B) / `ObjectConstants`(160B) / `RayConstants`(5136B) / `ShadowConstants`(160B) 由 `static_assert` 与运行时 `D3DReflect` 双向锁定，改字段必须同时改 C++ 与 HLSL。
-2. **资源绑定**：基础场景使用 `t0..t4`、`s0/s1`；描边另用 `t5/t6` 与 `b4` 的 32B 常量缓冲。`validateShader()` 检查相应契约；新增 Shader 还必须接入候选发布路径。
+1. **常量缓冲布局**：`SceneConstants`(176B) / `ObjectConstants`(224B) / `RayConstants`(5136B) / `ShadowConstants`(160B) 由 `static_assert` 与运行时 `D3DReflect` 双向锁定，改字段必须同时改 C++ 与 HLSL。
+2. **资源绑定**以每个着色阶段为单位。描边在 `t5/t6` 读取遮罩和深度，光栅图材质使用 `b11`，DXR 图材质按实际命中读取 `t18/t19` 及 `t24` 起的纹理表。新增绑定须同步候选管线反射校验、根签名和运行时绑定。
 3. **前向 / 延迟一致性**：两条路径共享 `ShadeSurface()`，`--editor-self-test` 会比对两者图像差异。
 4. **场景加载事务性**：先在临时 `World` + `AssetLibrary` 中完成解析与引用校验，成功后才提交；失败保留当前数据。
 5. **工程资产不写回引擎**：编辑器所有保存路径都解析到当前工程的 `contentRoot` / `shaderRoot`。

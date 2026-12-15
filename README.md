@@ -35,8 +35,8 @@ RestArtEngine 是一个**单可执行文件**的 Windows 引擎：编译 `RestAr
 | 路径 | 后端 | 用途 |
 | --- | --- | --- |
 | 解析式 GPU 光追 | DX11 像素着色器 | 内置图元精确求交 + 三角形缓冲，做一次弹射反射与解析阴影，**不是 DXR** |
-| 硬件光追通道 | 混合模式的 DX12 / DXR 1.1（同适配器） | 场景反射、所有投影灯阴影、路径追踪 GI 的求交底座；原生 D3D12 尚未接入此功能 |
-| 路径追踪 GI | 复用 DXR 通道的 compute | 渐进累积或实时间接光；Forward / Deferred 消费其间接光 |
+| 硬件光追通道 | 同适配器 D3D11＋D3D12 混合模式或独立 D3D12，均要求 DXR 1.1 | 硬件预览、光栅 GI 的独立反射、硬件探针和路径追踪求交 |
+| 路径追踪 GI | 复用 DXR 计算管线 | 渐进累积完整画面，或持续采样并重建间接光供 Forward / Deferred 合成 |
 
 引擎长期目标是同时支持 **PBR 与 NPR 两套渲染体系**：共享适用的管线基础，并保留各自的着色与 Feature 差异。当前已有 PBR 着色基础，NPR 体系及双体系组合尚未实现；完整目标与边界见 [渲染开发要求](docs/RenderingDevelopment.md#pbr-与-npr-双体系目标)。
 
@@ -87,23 +87,23 @@ RestArtEngine 是一个**单可执行文件**的 Windows 引擎：编译 `RestAr
 
 **渲染**
 
-引擎同时保留两条光栅路径。Forward 在几何绘制时直接着色，Deferred 先写三张 G-buffer 再做一次全屏光照。两条路径共用同一套材质参数、光照与色调映射定义，所以切换路径通常只换常量，不动资产；但 Deferred 是从 G-buffer 反推表面，拿不到 UV 和像素导数，依赖这两者的材质换到 Deferred 会明显不同。`--editor-self-test` 比的是固定场景的平均像素差，不是逐像素相等——这一点常被误解成缺陷。
+Forward 在几何绘制时直接着色。Deferred 先在几何阶段求值材质，写入底色与粗糙度、法线与金属度、世界位置和运动信息，再进行全屏光照。两条路径均可在材质求值时使用 UV 和贴图。光栅 GI 需要 Deferred，可选 SSGI、DDGI、软件世界体素探针，或将屏幕近场与世界缓存组合的混合 GI。算法与成本见[全局光照](docs/GlobalIllumination.md)。
 
-阴影有九种接法，切换只改常量，不重建资源。光栅的五种（2×2 PCF、硬比较、3×3 PCF、PCSS、两级 CSM）共用一张 2048² × 2 切片深度数组；GTAO 和 Deferred Contact Shadow 只作用于延迟路径，Forward 下自动退回阴影贴图；解析光追完全不跑阴影 Pass；`Disabled` 连贴图都不采样。需要留意的是：光栅路径里只有第一盏开启投影的方向光能吃到阴影贴图，其余灯要么换解析光线，要么走硬件光追。
+方向光的阴影贴图使用 4096² × 2 深度数组，支持硬比较、2×2、3×3、4×4 PCF、PCSS 和两级 CSM。GTAO 与 Contact Shadow 在 Deferred 生效。光栅阴影贴图只分配给第一盏可投影的方向光。解析光追和硬件光追有各自的兼容条件，详见[后端选择与回退](docs/RenderBackends.md)。
 
-光线部分按需叠加，三条路径定位不同。解析光追跑在像素着色器里，内置球/平面/立方体用精确求交（上限 32 个图元），其余网格走 `StructuredBuffer<RayTriangle>`，只做一次弹射反射和解析阴影，和 DXR 没有关系；硬件光追是同一适配器上的 DX12/DXR 1.1 通道，用内联 `RayQuery` 遍历 TLAS，负责反射、所有投影灯的阴影，以及路径追踪 GI 的求交；路径追踪 GI 复用这条通道做单向前向积分，矩形灯有 NEE 与 MIS，既能渐进累积整帧，也能只输出间接光供光栅消费。三者不是画质档位，选错不会自动降级——失败原因在 GI 状态入口和诊断面板里。
+D3D11 解析光追对内置球、平面和立方体做精确求交，最多处理 32 个兼容图元，其余网格走三角形缓冲。硬件光追通过 `RayQuery` 遍历场景加速结构。渐进路径追踪支持矩形灯的直接光采样与多重重要性采样。实时路径追踪提供 Low、Medium、High 和 Custom 预算，可按相机或逐物体运动重投影。Project Settings 的 Rendering 页分别展示保存请求、设备能力和上一场景帧实际执行的功能。
 
 灯光最多 32 盏可见直接光，天光单独累加。矩形光在光栅端是确定性的四点积分，近距离能看出采样痕迹；只有路径追踪里才用面积/BRDF 采样与 MIS，所以同一盏灯在两种路径下的柔度和衰减并不相同。曝光只影响显示，重算 HDR 时不清 GI 历史。
 
-检查视图有 11 种，从 Lit/Unlit 一直排到 Albedo、法线、位置、Roughness、Metallic、Specular F0、线性深度和直接漫反射/直接高光分量。它们读的是 Shader 求值后的有效数据，包含尚未 Apply 的材质草稿，而不是 CPU 侧的资产字段。
+检查视图包括 Lit、Unlit、Albedo、法线、位置、粗糙度、金属度、Specular F0、线性深度、直接漫反射和直接高光。`GI indirect` 用于检查间接光，`GI probes` 显示探针分布。材质检查会反映视口中有效的编辑草稿。
 
 景深分两种实现。光栅端对最终颜色和深度做屏幕空间 gather，最大 24 px 半径，恢复不了被前景挡住的背景；渐进路径追踪则在主光线上按圆形光圈采样，遮挡正确，也随样本收敛。正交相机、`focus ≤ 焦距` 和数据视图都会自动关掉它。
 
-材质不止调颜色。`Cull`（Off/Front/Back）、`ZTest`（九种比较模式，含 Disabled）、`ZWrite` 都按材质生效，光栅、阴影、解析/三角形光追、DXR 和 GI 读的是同一份状态；镜像缩放会翻转绕序，背面法线也会跟着翻。旧 `twoSided` 数据仍按双面读，但新资产建议直接用 Cull。
+材质图支持底色、粗糙度和金属度输出，每图最多 16 个节点、4 个纹理采样。DXR 按命中三角形的 Actor 材质槽、UV 与纹理求值，主命中和次级命中共用同一着色逻辑。硬件路径要求 `ZTest` 为 Less 或 LessEqual 且开启 `ZWrite`。依赖像素导数的 Custom HLSL 等不兼容情况会保留光栅画面并显示原因。细节见[硬件光追](docs/HardwareRayTracing.md)。
 
 剔除只做到视锥这一层：主视图和每个阴影级联各自测包围盒，DXR 场景不剔——屏幕外的物体仍可能贡献阴影、反射或间接光。规模验收要求视锥内一千万三角形、硬件光追和实时 GI 同时开着，`--render-scale-test` 会导出 JSON、BMP 和 CPU Trace。
 
-诊断工具由引擎原生实现。CPU Trace 提供多线程时间线、Scope 汇总和 Chrome Trace JSON；D3D11 / D3D12 的 GPU Pass 时间来自异步时间戳。Frame Inspector 可冻结最终输出或选定 Pass 前后附件，检查 Draw 的 PSO、资源绑定、逐次常量及 Shader 源码，按通道看图、读原始像素，并保存包含资源的 `.raframe` 离线包。Runtime 提供结构化消息、图形验证消息和进程内存。数据口径与限制见 [诊断工具](docs/Diagnostics.md)，管线声明见 [渲染管线组合层](docs/RenderPipeline.md)。
+诊断工具由引擎原生实现。CPU Trace 提供多线程时间线、Scope 汇总和 Chrome Trace JSON。GPU Pass 时间来自异步时间戳。Frame Inspector 支持查看编译图与资源版本，从实际 Draw 绑定导航到生产者和消费者，冻结所选 Pass 前后资源并读取像素。离线 `.raframe` v3 保留图和冻结图像，也能打开旧 v2 包。捕获范围和限制见[诊断工具](docs/Diagnostics.md)。
 
 一帧的 Pass 顺序和资源依赖由 `RenderPipeline` 声明，执行、诊断和测试读的是同一份数据——这是引擎里少数不允许「三处各写一遍」的地方。
 
@@ -123,7 +123,7 @@ RestArtEngine 是一个**单可执行文件**的 Windows 引擎：编译 `RestAr
 
 场景编辑是选择驱动的：Outliner 或视口选 Actor，Details 改变换、Mesh 和材质槽；Gizmo 支持世界/局部和吸附，Alt+拖动复制整组。多选下的整组变换和批量删除各记一条撤销。
 
-材质编辑器是一个独立系统窗口：160 px 球体实时预览，改参数立刻反映到所有引用该材质的 Actor；Apply 提交到内存，Save 才落盘，Discard 回到上次提交。Shader 页编辑工程自己的 `Standard.hlsli`，Apply 时 2 个 VS + 7 个 PS 作为候选整体编译、反射校验、建 GPU 对象，全过才替换，失败保留上一版。
+材质编辑器提供独立窗口、球体预览和节点列表。修改草稿会更新引用该材质的 Actor。Apply 提交内存修改，Save 写盘，Discard 回到上次提交。Shader 页可编辑工程的 `Standard.hlsli`。候选管线经过编译、反射校验与 GPU 对象创建，失败时保留可用版本。
 
 撤销覆盖 Actor 增删复制、Gizmo、Details 数值、Mesh/材质槽赋值、可见性、背景、相机和灯光参数，默认 64 步；材质/Shader 草稿、Actor 改名和打开视角不在里面，这是已知缺口。
 
@@ -154,7 +154,7 @@ Content 浏览器分 Project/Engine 两个来源，支持面包屑、前后退�
 - Git（第三方依赖是 submodule，首次需 `git submodule update --init`）
 - D3D11 路径需要 Feature Level 11.0；硬件设备创建失败时可回退 WARP 软件渲染（性能较低）
 - 实验性原生 D3D12 需要可用的 D3D12 设备／驱动，最低 Feature Level 11.0；硬件优先，无可用硬件设备时尝试 D3D12 WARP。D3D12 初始化仍失败时，再按主后端回退设置处理
-- 混合模式的硬件光追与路径追踪 GI 额外需要 DXR 1.1、Shader Model 6.5、同适配器 DX12 与 `dxcompiler.dll` / `dxil.dll`；不满足时保留光栅画面并报告原因
+- 混合后端和原生 D3D12 的硬件光追均需 DXR 1.1、Shader Model 6.5 与匹配的 `dxcompiler.dll` / `dxil.dll`。混合后端还要求同适配器 DX12 和共享资源同步能力。缺少硬件光追能力时保留光栅画面并报告原因
 
 ## 构建
 
@@ -216,15 +216,15 @@ Premake 还会在项目 `.idea/` 下生成 RestArtEngine 与 RefreshConfig 运�
 
 ## 生产与性能
 
-先把运行时的真实约束说清楚。编辑器窗口按主屏 80% 打开，场景颜色是 RGBA8，不跑 MSAA；G-buffer 三张 RGBA16F；GI 在 DXR 通道下按视口吃 60 字节/像素，4K 约 475 MiB，加速结构、上传缓冲和光栅目标还没算进去。实时 GI 是持续更新，不是「稳定 60 帧」；渐进模式收敛多久取决于 GPU、分辨率和场景，工程里能调的只有每帧样本、目标样本和反弹数。
+编辑器窗口按主屏 80% 打开，场景颜色为 RGBA8。DXR 的主图像占 76 字节／像素，3840×2160 时约 601 MiB。重建历史、探针、光栅目标和场景另外占用显存，见[视口显存估算](docs/HardwareRayTracing.md#视口显存估算)。实际帧率及渐进收敛时间取决于算法、预算、分辨率、场景和 GPU。
 
 规模基准是 `--render-scale-test`：一千万个非退化三角形、硬件光追和实时 GI 同时开、1920×1080，导出 JSON、BMP 和 CPU Trace。它分别记录首次准备、暖机、稳态同步帧时间，以及 DXGI 的 local/nonlocal 内存；同步帧时间包含 CPU 提交到 GPU 完成，不含 Present 和编辑器 UI，不要拿它当 GPU 执行时间。
 
 诊断本身有成本。GPU 计时是异步 query，读不到就留到下一帧，不自旋；Frame Inspector 的资源副本上限 256 MiB，像素读回会阻塞，别把读像素挂在鼠标悬停上。资源 GC 默认 60 秒扫一次，闲置 60 秒的资源才回收，临时截图保留一小时。
 
-打包分发只需要 `RestArtEngine.exe`、引擎 `Content/`、`Engine.raeengine` 和 DXC 运行库（`dxcompiler.dll`、`dxil.dll`）。工程目录可以单独拷贝，换机器后靠 `engineAssociation` 和注册表重新绑定；跨盘符不会写死绝对路径。
+分发时请保留引擎清单、`Content/`、`Shaders/`、程序使用的界面资源及运行库。工程可单独拷贝，换机器后可通过 `engineAssociation` 和注册表重新绑定引擎。
 
-出问题先看状态栏和 GI 状态入口，不要先怀疑画面。常见的几类：DXR 通道不可用（层级、SM 6.5、DXC DLL、同适配器或共享 fence 任一不满足），此时保留光栅画面并显示原因；硬件通道整帧停用（可见材质用了非 Less/LessEqual 的 ZTest 或 ZWrite Off）；GI 不亮（方法没开、硬件没开、两个贡献开关都关了，或者当前在非 Lit 数据视图）；局部光没有阴影（光栅只给第一盏方向光贴图，其余要解析光线或硬件光追）；缩略图没更新（场景缩略图只在保存场景时重画）。
+排障时先检查渲染设置中的设备状态和上一帧实际路径。硬件光追不可用时检查 DXR 能力、着色器编译器、材质图兼容性和深度状态。路径追踪需要硬件光追。光栅 GI 请确认使用 Deferred、已启用所需的间接贡献，并选中 Lit 或对应的 GI 检查视图。普通场景保存只写引用和配置，缩略图刷新取决于保存入口。
 
 ## 快速开始
 
@@ -334,54 +334,58 @@ Project Manager 递归扫描 `Projects/**/*.raproject` 并列出可打开的示�
 
 | 工程 | 用途 |
 | --- | --- |
-| `Projects/Sandbox` | 实时 GI 演示：球 / 立方体 / 平面网格、程序化网格材质、金属反射与 2048² 阴影。工程启用硬件光追 + 实时 GI（4 / 512 / 4）。 |
+| `Projects/Sandbox` | 实时 GI 演示，包含球、立方体、平面、程序化材质和金属反射。工程请求硬件光追和实时路径追踪（4 / 512 / 4）。 |
 | [`Projects/PathTracing_CornellBox`](Projects/PathTracing_CornellBox/README.md) | 渐进路径追踪：红 / 绿侧墙、白色地面与顶面、矩形顶灯、三颗不同粗糙度金属球。工程启用硬件光追 + progressive GI（16 / 65536 / 12），并保存初始视角与曝光。 |
 
 ## 渲染管线
 
-这套结构不是一次设计出来的。Forward 的几何直接着色和 Deferred 的全屏光照共享同一份材质求值，阴影、光线和后期都是可选 Pass；把它们写成一个固定的 `render()`，加一个特性就要在几百行里找插入点，诊断标签和计时还得手写。现在顺序由声明描述，执行、诊断和测试读同一份数据，所以同一张 Pass 表能同时出现在 Profiler、文档和 CPU 测试里。
+主场景按当前帧的后端、相机与渲染设置选择 Pass。下图概括主要路径，具体执行条件见[渲染管线组合层](docs/RenderPipeline.md)。
 
 ```text
 [帧输入] 相机 / 场景常量 b0 / 灯光 b7 / 三角形场景 b2+t4
         ↓
-[阴影]   方向光深度 1~2 级联 → 2048² × 2 Texture2DArray
+[阴影]   方向光深度 1~2 级联 → 4096² × 2 Texture2DArray
          （AnalyticRay / Disabled 不产生该 Pass）
         ↓
-[硬件]   DXR 1.1 compute：反射 / 阴影 / GI → 图像与间接光 t9（可选）
+[硬件]   按需执行 DXR，提供整图、间接光、光栅镜面或探针结果
         ↓
-Deferred: G-buffer ×3 → 全屏光照（GTAO / Contact Shadow / 解析光追阴影可选）
+Deferred: G-buffer 与运动信息 → 全屏光照 → 可选光栅 GI
 Forward : 背景 + 几何 → 绘制时直接着色
         ↓
-        DOF（可选，屏幕空间）→ 选中描边（仅编辑器）→ 帧捕获
+        景深快照与合成 → 抗锯齿 → 选中描边（各阶段按需执行）
         ↓
         编辑器：场景渲染纹理 → ImGui 视口与面板 → Present
         无 UI：直接绘制到交换链 → Present
 ```
 
-`RenderPipeline` 把上面的顺序声明成 Pass 列表（读 / 写资源位），`SceneRenderer` 按固定顺序执行；诊断面板显示同一份声明与「本帧实际执行」的差别。主场景几何、阴影、Forward/Deferred 通过 D3D11／实验性 D3D12 的实际 RHI 执行资源创建、附件绑定和 Draw。D3D12 后端会记录实际资源状态转换与屏障，但没有完整 Render Graph 编译、瞬态别名或多队列调度。Inspector 捕获和 Pass 时间戳已覆盖两后端；DXR、DOF、Outline 仍有差异，范围见[后端说明](docs/RenderBackends.md#实际-rhi-执行范围)。
+`RenderPipeline` 声明 Pass 和资源读写，图编译器生成依赖边、逻辑版本、寿命和稳定执行序。`SceneRenderer` 按编译结果执行，记录实际跳过和降级。两端通过 RHI 提交主场景、光栅景深与描边。D3D12 仍由后端管理资源转换和 fence。自动屏障、瞬态内存别名与多队列调度尚未实现，详见[后端说明](docs/RenderBackends.md#实际-rhi-执行范围)。
 
 - 常量缓冲契约（CPU / HLSL 双向锁定，候选管线创建时用 `D3DReflect` 校验）：
 
 | 槽 | 缓冲 | 字节 | 内容 |
 | --- | --- | --- | --- |
 | `b0` | `SceneConstants` | 176 | viewProj、相机位置 / 正交标记、主光、粗糙 / 金属 / 曝光 / 光追开关、viewport debug、near/far、tanHalfFov |
-| `b1` | `ObjectConstants` | 160 | world、normalMatrix、baseColor + UV mask、roughness / metallic / flags |
+| `b1` | `ObjectConstants` | 224 | world、法线变换、材质参数、UV mask 和运动矩阵 |
 | `b2` | `RayConstants` | 5136 | 解析图元计数 + 32 个 `RayObject` |
 | `b3` | `ShadowConstants` | 160 | 两级光矩阵、阴影方案参数、级联参数 |
 | `b4` | `OutlineConstants` | 32 | 描边颜色、半径、1/w、1/h、前方描边开关 |
-| `b5` | `HardwareConstants` | 208 | DXR 帧参数（仅硬件通道） |
-| `b6` | `GlobalIlluminationConstants` | 16 | GI 视口与启用状态 |
+| `b5` | `HardwareConstants` / `AntiAliasingConstants` | 208 / 224 | 分别由硬件光追与光栅抗锯齿使用 |
+| `b6` | `GlobalIlluminationConstants` | 128 | 间接光、屏幕追踪、视口和历史参数 |
 | `b7` | `LightingConstants` | 3104 | 光源计数 / 阴影索引 / 天光 + 32 × 96 B `GpuLight` |
-| `b8` | `DepthOfFieldConstants` | 32 | 焦点、CoC 缩放、最大半径、视口 |
+| `b8` | `DepthOfFieldConstants` / `DenoiseConstants` | 32 / 80 | 分别由光栅景深和 DXR 重建使用 |
+| `b9` | `ProbeConstants` | 96 / 80 | 光栅探针与 DXR 探针各自的布局 |
+| `b10` | `WorldVolumeConstants` | 32 | 体素原点、尺寸与网格间距 |
+| `b11` | `MaterialGraphConstants` | 1296 | 光栅材质图指令与参数 |
 
-- 资源绑定：`t0..t2` G-buffer、`t3` 阴影数组、`t4` 三角形缓冲、`t5` 描边遮罩、`t6` 深度、`t9` 间接光、`t10/t11` UV 顶点 / 三角形、`t12` 景深输入；`s0` 点采样 + Clamp，`s1` 比较采样。硬件通道另有 `t7` TLAS、`t8` 平滑法线与 `u0..u4` UAV。新增绑定必须同时更新校验器的允许清单。
+- 资源槽按阶段解释。光栅读取 `t0..t2` 表面数据、`t3` 阴影、`t5/t6` 遮罩和深度、`t9` 间接光、`t12` 景深输入及 `t16` 运动信息。世界体素使用 `t22/t23`。DXR 材质图读取 `t18/t19` 和 `t24` 起的纹理表，完整计算绑定见[硬件光追](docs/HardwareRayTracing.md)。新增绑定须同步校验和运行时提交。
 - 阴影方案：
 
 | 方案 | 说明 |
 | --- | --- |
-| `ShadowMap`（默认） | 2×2 PCF，共享深度数组 |
+| `ShadowMap` | 2×2 PCF，共享深度数组 |
 | `ShadowMapHard` | 单次比较，最锐利也最易锯齿 |
 | `ShadowMapPCF9` | 3×3 PCF |
+| `ShadowMapPCF16` | 4×4 PCF，场景默认值 |
 | `ShadowMapPCSS` | blocker search + 可变半影 |
 | `ShadowMapCSM2` | 两级级联，按 10% 近远距离切分 |
 | `GTAO` | 仅 Deferred；乘在环境光上，Forward 回退到阴影贴图 |
@@ -389,9 +393,9 @@ Forward : 背景 + 几何 → 绘制时直接着色
 | `AnalyticRay` | 4 条抖动光线，所有开启投影的灯光都可投影；不使用光栅阴影 Pass |
 | `Disabled` | 不采样阴影贴图，也不投射解析阴影 |
 
-- 材质唯一开放入口是工程 `Shaders/Materials/Standard.hlsli` 的 `EvaluateMaterial(worldPosition, normal, Surface)`；`Surface` 提供 albedo / roughness / metallic / grid 与 `uv0..uv3`、`uvMask`。入口签名固定，反射校验会拒绝不兼容的签名或绑定。
-- 光栅阶段的 Shader 共 9 个（2 个 VS + 7 个 PS，含景深），作为一次候选整体发布：要么全部成功，要么保留上一版可用管线。
-- 前向 / 延迟一致性：`--editor-self-test` 比较两条路径在固定场景的平均像素差，而不是逐像素相等；依赖 UV 或像素导数的材质在 Deferred 下本就与 Forward 不同。
+- 工程 `Shaders/Materials/Standard.hlsli` 提供 `EvaluateMaterial`。图材质在标准求值后覆盖已连接的输出。分区、UV 和纹理的适用范围见[渲染开发要求](docs/RenderingDevelopment.md)。
+- 光栅候选编译和管线验证通过后再发布。DXR 会针对已使用的图材质函数准备计算管线。
+- `--editor-self-test` 比较固定场景的前向和延迟图像。`--material-graph-self-test` 另测材质草稿、纹理、槽覆盖、命中着色和失败恢复。
 
 ## 编辑器工作流
 
@@ -455,13 +459,13 @@ Forward : 背景 + 几何 → 绘制时直接着色
 
 引擎接口在 `include/RestArtEngine/`，实现在 `src/`，可执行入口在 `app/`。新增可复用功能放进对应模块，不要堆进入口文件；工程只承载数据。
 
-每次功能迭代走同一条路：先把 Pass 和资源依赖写进 `RenderPipeline` 声明，再补特性状态，最后才写执行代码。声明错了，校验器会在帧开始时直接报错；声明对了，诊断标签、测试和文档表格会自动对上。新增 Pass 和新增特性的分步说明在 [渲染管线组合层](docs/RenderPipeline.md)，不要绕过它直接往 `render()` 里加分支。
+新增 Pass 时先声明读写和前后约束，再实现执行、诊断和测试。校验器检查资源版本和依赖，真实绑定需要用 GPU 捕获核对。具体步骤见[渲染管线组合层](docs/RenderPipeline.md)。
 
-渲染之外的新功能有各自的入口：新灯型改 `Scene/Light.h` 的枚举、序列化、`Renderer/Lighting.cpp` 的打包和两份 HLSL 估计器；新阴影方法按 `ShadowMethods` 列出的落点接；新 GI 算法从 `GlobalIlluminationMethod` 和 DXR dispatch 分支开始；相机镜头改 `Camera.h` 和 b0 契约，记得同步 `static_assert` 与反射校验。
+新 GI 算法从 `GlobalIlluminationMethod`、设置和能力判定开始，按需接入光栅 Pass 或 DXR 调度。相机镜头改动要同步 `Camera.h` 和场景常量契约，灯型和阴影的扩展要求见[渲染开发要求](docs/RenderingDevelopment.md)。
 
 验证先于文档。改动至少跑对应专项自测，涉及管线或特性时补 CPU 测试；测试一律用隔离工程，不要拿真实工程当靶子。截图和文档与功能同一次提交更新，宁可写得少，也不要留下与代码不符的描述。
 
-尚待扩展的能力包括原生 D3D12 的完整 Feature／诊断覆盖与异步提交优化、NPR 体系、纹理与切线、局部光栅阴影、GI 时间降噪与重投影、Vulkan／OpenGL 及多 GI 历史。各项的当前边界以对应技术文档为准，不把实验后端的最小场景闭环当作完整能力覆盖。
+待扩展的能力包括原生 D3D12 的解析光追和 GPU 裁剪计数、NPR 着色、切线与局部光栅阴影、多视口独立 GI 历史、Vulkan 和 OpenGL。
 
 目录归属、常见改动落点、必须守住的常量缓冲 / 资源 / 事务性约定，以及提交前的验证命令，汇总在 **[架构文档 · 开发指引](docs/Architecture.md#开发指引)**。
 
@@ -488,6 +492,12 @@ ctest --test-dir build/cmake-vs2022 -C Debug --output-on-failure
 | `--self-test` | 前向 / 延迟、光追开关、检查视图与 UI 的基准截图 |
 | `--editor-self-test` | Actor 变换、材质 / 网格赋值、Shader Apply 成功与失败回滚、资源契约校验、Shader 保存/重载、场景存读回环、拾取、手柄拖拽、相机环绕/平移/聚焦、删除与文本输入隔离、Dock 布局与主题 |
 | `--gi-self-test` | 间接颜色、收敛、历史生命周期、曝光不重置历史 |
+| `--project-settings-self-test` | 后端与 GI 联动、重启提示、实际执行状态及保存重开 |
+| `--material-graph-self-test` | 光栅材质图、纹理和可用的 DXR 命中着色，使用 Sandbox 副本 |
+| `--realtime-gi-self-test --path-tracing` | Cornell 实时重建、运动和历史失效 |
+| `--raster-gi-self-test` / `--world-gi-self-test` | Cornell 光栅 GI、混合漫反射、离屏几何与反射 |
+| `--metal-reflection-self-test` | 金属粗糙度扫描。添加 `--hardware-rt` 可比较 DXR 与渐进参考 |
+| `--inspector-self-test` / `--inspector-ui-self-test` | 图版本、冻结资源、离线包与交互 |
 | `--hardware-rt-self-test` | 硬件执行、参数、Shader 与工程配置的保存 / 重载 |
 | `--lighting-self-test` | 五类灯光、有限阴影、矩形光 MIS 与 GI 历史 |
 | `--camera-self-test` | 投影、景深、预览与 GI 交互 |
@@ -541,22 +551,22 @@ Capture 外框回归使用 `scripts/Test-Capture.ps1`：从桌面合成画面读
 
 ## 当前边界
 
-- 编辑器可在启动时选择 D3D11、D3D11＋DXR 混合模式或实验性原生 D3D12；Auto 仍选择严格 D3D11。原生 D3D12 已接入主设备、场景、UI、预览、截图、Inspector 资源捕获与 GPU Pass 时间戳；尚无 DXR／GI、解析光追、DOF、Outline 和 GPU 裁剪计数，完整矩阵见[后端说明](docs/RenderBackends.md)。旧 `RenderBackend` 生命周期骨架不参与实际场景绘制；D3D12 已执行资源屏障，完整 Render Graph、后端热切与设备丢失恢复尚未实现。
-- 场景颜色是 RGBA8；没有 HDR 交换链、MSAA、Bloom / SSAO 等通用后处理栈。GTAO 与 Contact Shadow 是延迟光照内部的着色项，景深是唯一的独立显示阶段 Pass。
+- Windows 支持严格 D3D11、混合后端与实验性原生 D3D12。Auto 选择严格 D3D11。原生 D3D12 可使用 DXR、GI、光栅景深、选中描边和 Inspector，仍缺少旧解析光追与 GPU 裁剪计数。运行时设备热切和设备丢失恢复尚未实现，详见[后端说明](docs/RenderBackends.md)。
+- 场景颜色为 RGBA8。支持屏幕景深、FXAA 和 TAA。GTAO 与 Contact Shadow 在延迟光照内部执行。尚无 HDR 交换链、MSAA 或 Bloom。
 - 光栅路径只有首个投影方向光使用阴影贴图；其余方向光与局部光需要解析光追或硬件光追才能投影。矩形光是四点积分，不是 LTC。
-- 路径追踪 GI 只存在于 DXR 通道：没有软件回退，预览与缩略图永不显示 GI；没有降噪器、运动重投影或其他 GI 算法。实时模式是持续更新而非固定帧率；渐进模式需要足够样本，噪点不属于缺陷。
+- 路径追踪要求 DXR。渐进模式持续到目标样本数，实时模式可使用空间和时域重建。软件 GI 受屏幕可见域、体素或探针精度限制。材质球和缩略图使用光栅工具预览。
 - 解析光追是一次弹射反射 + 解析阴影，32 个内置图元之外走三角形遍历；它不是完整的路径追踪，也不参与 GI。
 - 硬件通道要求 DXR 1.1、SM 6.5、`dxcompiler.dll` / `dxil.dll` 与同适配器 DX12；不可用时保留光栅画面并报告原因。可见材质若使用 `ZTest` 非 Less / LessEqual 或 `ZWrite Off`，该帧硬件通道整体停用。
-- 位置／法线顶点保持 24 字节，最多四套可选 UV；尚无切线、顶点色、纹理采样、MTL／DCC 材质图转换、骨骼动画与蒙皮导入。
+- 位置和法线顶点保持 24 字节，另有最多四套 UV。图材质支持纹理采样。尚无切线、顶点色、MTL／DCC 材质图转换、骨骼动画或蒙皮导入。
 - 最多 32 盏可见直接灯，天光单独累加；矩形光是唯一可用的解析发光面，没有发光材质、透明、折射或体积散射。
 - 场景只有 static mesh / light / camera 三类 Actor，没有父子层级、通用组件系统、标签 / 图层或 Prefab。
 - 撤销历史默认 64 步且不持久化；材质 / Shader 草稿、Actor 改名与打开视角书签不在撤销范围内；批量 Ctrl+D 目前每个 Actor 记一条。
 - 六个工作区面板可停靠与浮动，但面板身份固定，没有动态插件面板、命名布局或逐显示器字体 DPI 适配。
-- 材质编辑器是参数式，没有节点图 / 材质继承；命令输入不是 shell，不捕获 stdout，历史仅当前会话。
+- 材质编辑器提供有序节点列表与输入选择，尚无材质继承。命令输入使用编辑器的命令注册表，历史仅保存在当前会话。
 - 资产类型只有 `staticMesh` 与 `material`；容器写入不是原子的（导入 / 重导入走临时文件 + 排他发布），场景保存是事务性的。
 - 视锥剔除已实现，遮挡剔除未实现；DXR 场景在几何或实例变换变化时重建世界空间数据。
 - 四分屏只有活动格承载 DXR / GI 历史；非活动格是光栅预览，可能滞后一帧；相机预览为光栅且最长边 1024 px。
-- 场景缩略图（`.rthumb`）只在保存场景时刷新，普通材质 / 网格修改不会触发重绘。
+- 普通 Save Scene 只保存场景和资产引用。需要更新 `.rthumb` 时使用带缩略图渲染的保存入口。
 - 移植性：目前只有 Windows 实际可用；已有 RHI 资源／绘制切片不代表完整跨 API 能力，Linux / macOS、Vulkan / OpenGL 与编辑器跨平台适配尚未完成。
 
 ## 第三方依赖与许可
