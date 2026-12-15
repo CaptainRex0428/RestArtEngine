@@ -122,6 +122,7 @@ enum class RenderPassKind : std::uint8_t {
     ProbeSpatialFilter,
     ScreenSpaceDiffuseFilter,
     WorldProbeLighting,
+    DepthOfFieldCopy,
 };
 
 struct RenderPassDeclaration {

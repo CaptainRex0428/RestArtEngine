@@ -401,10 +401,16 @@ void postChain() {
     build.selectionOutline = true;
     build.frameCapture = true;
     const auto pipeline = buildScenePipeline(build);
+    const auto copy = indexOf(pipeline, RenderPassKind::DepthOfFieldCopy);
     const auto dof = indexOf(pipeline, RenderPassKind::DepthOfField);
     const auto mask = indexOf(pipeline, RenderPassKind::SelectionMask);
     const auto composite = indexOf(pipeline, RenderPassKind::SelectionComposite);
     const auto capture = indexOf(pipeline, RenderPassKind::FrameCapture);
+    require(copy < dof && passAt(pipeline, copy).reads == PipelineResource::SceneColor &&
+        passAt(pipeline, copy).writes == PipelineResource::DepthOfFieldSource &&
+        passAt(pipeline, dof).reads == (PipelineResource::DepthOfFieldSource | PipelineResource::SceneDepth) &&
+        passAt(pipeline, dof).writes == PipelineResource::SceneColor,
+        "Depth of field must read a distinct snapshot and write to scene color.");
     require(dof < mask && mask < composite && composite < capture,
         "Post-processing order must be depth of field, outline, then capture.");
     require(contains(passAt(pipeline, mask).writes, PipelineResource::SelectionMask),
@@ -467,6 +473,11 @@ void antiAliasingChain() {
             build.selectionOutline=true; build.frameCapture=true;
             const auto pipeline=buildScenePipeline(build);
             require(validatePipeline(pipeline).valid,"AA pipeline has an unproduced dependency.");
+            require(passAt(pipeline, indexOf(pipeline, RenderPassKind::DepthOfFieldCopy)).reads ==
+                    PipelineResource::AntiAliasingSource &&
+                passAt(pipeline, indexOf(pipeline, RenderPassKind::DepthOfField)).writes ==
+                    PipelineResource::AntiAliasingSource,
+                "Depth of field must operate on the AA input before either AA resolve.");
             const auto aa=indexOf(pipeline,RenderPassKind::AntiAliasing);
             require(indexOf(pipeline,RenderPassKind::DepthOfField)<aa &&
                 aa<indexOf(pipeline,RenderPassKind::SelectionMask),"AA must run after DOF and before editor overlays.");
@@ -656,9 +667,13 @@ void nativeBackendFeatureAvailability() {
     auto native = capableDevice();
     native.nativeD3D12 = true;
     native.analyticRayTracingAvailable = false;
+    native.editorSelection = true;
+    const auto shared = evaluateRenderFeatures(requests, native);
+    require(shared.isActive(RenderFeature::DepthOfField) && shared.isActive(RenderFeature::SelectionOutline),
+        "Native D3D12 shares both raster depth of field and editor selection with D3D11.");
+    // Simulate a stripped build independently of the production backend capabilities.
     native.depthOfFieldAvailable = false;
     native.selectionOutlineAvailable = false;
-    native.editorSelection = true;
     native.hardwareRayTracingBackendAllowed = false;
     const auto matrix = evaluateRenderFeatures(requests, native);
     for (const auto feature : {RenderFeature::AnalyticRayTracing, RenderFeature::DepthOfField,

@@ -185,7 +185,11 @@
             std::chrono::duration<double, std::milli>(Clock::now() - passStart).count();
         if (activeTiming && context) context->End(activeTiming->timestamps[3 + activePass * 2].Get());
         if (native12 && !gpuQueriesUnavailable) try { native12->endDiagnosticPass(); } catch (...) { gpuQueriesUnavailable = true; }
-        diagnosticFrame.passes[activePass].lastEventId = diagnosticFrame.events.size();
+        auto& pass = diagnosticFrame.passes[activePass];
+        if (pass.firstEventId > diagnosticFrame.events.size()) {
+            // Copies, transport and empty/culled stages have no Draw range.
+            pass.firstEventId = pass.lastEventId = 0;
+        } else pass.lastEventId = diagnosticFrame.events.size();
         diagnosticPassTrace.reset();
         activePass = static_cast<std::size_t>(-1);
     }

@@ -117,6 +117,7 @@ struct D3D11Pipeline final : GraphicsPipeline {
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11RasterizerState> rasterizer;
     ComPtr<ID3D11DepthStencilState> depth;
+    ComPtr<ID3D11BlendState> blend;
     const GraphicsPipelineDesc& description() const noexcept override { return desc; }
 };
 template<class Native, class Public>
@@ -210,6 +211,28 @@ public:
         ++statistics_.texturesCreated;
         return result;
     }
+    void copyTextureRegion(const TextureHandle& destinationHandle, const TextureHandle& sourceHandle,
+        std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::uint32_t sourceLayer) override {
+        require(!activePass_, "Texture copy requires the graphics pass to have ended.");
+        auto& destination = owned<D3D11Texture>(destinationHandle, identity_);
+        auto& source = owned<D3D11Texture>(sourceHandle, identity_);
+        require(destination.object != source.object, "Texture copy cannot alias its source.");
+        require(sourceLayer < source.desc.arrayLayers, "Texture copy source layer is out of range.");
+        require(destination.desc.format == source.desc.format && width && height &&
+            static_cast<std::uint64_t>(x) + width <= source.desc.width &&
+            static_cast<std::uint64_t>(y) + height <= source.desc.height &&
+            width <= destination.desc.width && height <= destination.desc.height,
+            "Texture copy region or format is invalid.");
+        const bool depth = source.desc.format == Format::Depth32Float;
+        if (depth) require(x == 0 && y == 0 && width == source.desc.width && height == source.desc.height &&
+            width == destination.desc.width && height == destination.desc.height,
+            "Depth copies require complete, identically sized subresources.");
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        unbindShaderAliases({destination.object.Get()});
+        const D3D11_BOX box{x, y, 0, x + width, y + height, 1};
+        context_->CopySubresourceRegion(destination.object.Get(), 0, 0, 0, 0, source.object.Get(),
+            sourceLayer, depth ? nullptr : &box);
+    }
     ShaderHandle createShader(ShaderStage stage, std::span<const std::byte> bytecode, std::string_view name) override {
         require(!bytecode.empty(), "Shader bytecode is empty.");
         auto result = std::make_shared<D3D11Shader>();
@@ -238,6 +261,7 @@ public:
         }
         require(!desc.depthFormat || *desc.depthFormat == Format::Depth32Float, "Unsupported depth attachment format.");
         require(!desc.depthEnable || desc.depthFormat.has_value(), "Depth testing requires a pipeline depth format.");
+        require(desc.colorWriteMask <= ColorWriteMask::All, "Invalid color write mask.");
         auto result = std::make_shared<D3D11Pipeline>();
         result->desc = desc;
         result->owner = identity_;
@@ -273,6 +297,18 @@ public:
         depth.DepthWriteMask = desc.depthWrite ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
         depth.DepthFunc = comparison(desc.depthCompare);
         check(device_->CreateDepthStencilState(&depth, &result->depth), "Create pipeline depth state");
+        if (desc.alphaBlend || desc.colorWriteMask != ColorWriteMask::All) {
+            D3D11_BLEND_DESC blend{};
+            auto& target = blend.RenderTarget[0];
+            target.BlendEnable = desc.alphaBlend;
+            target.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            target.SrcBlendAlpha = D3D11_BLEND_ONE;
+            target.DestBlend = target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            target.BlendOp = target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            target.RenderTargetWriteMask = static_cast<UINT8>(desc.colorWriteMask);
+            check(device_->CreateBlendState(&blend, &result->blend), "Create pipeline blend state");
+            debugName(result->blend.Get(), desc.name);
+        }
         debugName(result->layout.Get(), desc.name);
         debugName(result->rasterizer.Get(), desc.name);
         debugName(result->depth.Get(), desc.name);
@@ -450,7 +486,7 @@ public:
         context_->DSSetShader(nullptr, nullptr, 0);
         context_->RSSetState(pipeline.rasterizer.Get());
         context_->OMSetDepthStencilState(pipeline.depth.Get(), 0);
-        context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+        context_->OMSetBlendState(pipeline.blend.Get(), nullptr, 0xffffffffu);
         pipeline_ = handle;
     }
     void bindVertexBuffers(std::uint32_t first, std::span<const VertexBufferBinding> bindings) override {

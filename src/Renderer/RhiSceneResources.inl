@@ -1,5 +1,5 @@
 // Scene targets are created and owned through RHI. Native aliases below are
-// transitional interop for UI, diagnostics, outline and the DXR shared bridge.
+// transitional interop for UI, diagnostics and the DXR shared bridge.
 bool createSceneTargets(std::uint32_t targetWidth, std::uint32_t targetHeight, std::string& error) {
     try {
         SceneTargets candidate;

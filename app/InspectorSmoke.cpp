@@ -393,23 +393,71 @@ bool runInspectorSmoke(rae::renderer::SceneRenderer& renderer,
         require(renderer.saveFrameCapture(output / "shadow-cascades.raframe", error), error);
         passed("CSM2 shadow capture stores both depth-array layers with independent subresource metadata");
 
-        if (renderer.mainBackendSelection().effective != renderer::MainRenderBackend::D3D12) {
-            renderer.setFrameCaptureOptions({});
-            settings.outlineActors = &actor;
-            settings.outlineActorCount = 1;
-            frame(true);
-            bool nativeDraw = false;
-            for (const auto& event : renderer.frameCapture().events) {
-                if (event.command.find("(native)") == std::string::npos) continue;
-                nativeDraw = true;
-                require(!event.detailedState && event.vertexShader.empty() && event.pixelShader.empty(),
-                    "Native stages must not inherit the previous RHI pass's Shader identity or detailed state.");
+        settings.shadowMethod = renderer::ShadowMethod::Disabled;
+        settings.outlineActors = &actor;
+        settings.outlineActorCount = 1;
+        settings.cameraLens.depthOfField = {true, 2.0f, 0.7f, 36.0f};
+        renderer.setFrameCaptureOptions({"Selection composite", true});
+        const auto compositeFrame = frame(true);
+        require(renderer.frameCapture().valid && renderer.frameCapture().frameId == compositeFrame,
+            "Selection pass did not produce a new capture.");
+        const auto mask = resource("SelectionMask");
+        require(renderer.frameCapture().resources[mask].boundary == "Before" &&
+            pixel(mask)[0] > 0.99f && pixel(mask, 1, 1)[0] == 0.0f,
+            "The visible selection mask did not capture the center sphere and clear background.");
+        const auto hasConstant = [](const auto& event, unsigned slot) {
+            return std::any_of(event.constants.begin(), event.constants.end(), [slot](const auto& binding) {
+                return binding.stage == "PS" && binding.slot == slot && binding.bytes.size() == 32;
+            });
+        };
+        unsigned visible = 0, occluded = 0, composite = 0, dof = 0;
+        for (const auto& event : renderer.frameCapture().events) {
+            if (event.pass == "Selection masks") {
+                require(event.actorId == actor && event.detailedState && event.pixelShader == "PSOutlineMask" &&
+                    event.pipelineState.find("ZWrite Off") != std::string::npos,
+                    "The selected mesh was not submitted with inspected, read-only depth state.");
+                if (event.pipelineState.find("Depth LessEqual") != std::string::npos &&
+                    event.pipelineState.find("Write R |") != std::string::npos) ++visible;
+                if (event.pipelineState.find("Depth Greater") != std::string::npos &&
+                    event.pipelineState.find("Write G |") != std::string::npos) ++occluded;
+            } else if (event.pass == "Selection composite") {
+                require(event.detailedState && event.pixelShader == "PSOutlineComposite" && hasConstant(event, 4) &&
+                    event.pipelineState.find("Blend source alpha") != std::string::npos,
+                    "The outline composite did not retain the actual blend mode or constants.");
+                ++composite;
+            } else if (event.pass == "Screen-space depth of field") {
+                require(event.detailedState && event.pixelShader == "PSDepthOfField" && hasConstant(event, 8),
+                    "The depth of field draw did not retain the active shader or lens constants.");
+                ++dof;
             }
-            require(nativeDraw, "Selection outline did not exercise a native Draw inspection gap.");
-            settings.outlineActors = nullptr;
-            settings.outlineActorCount = 0;
-            passed("native outline Draws explicitly omit unobserved bindings and prior-Pass Shader identities");
         }
+        require(visible == 1 && occluded == 1 && composite == 1 && dof == 1,
+            "Missing or duplicated inspection events for the mask, overlay or lens.");
+        const auto& passes = renderer.frameCapture().passes;
+        const auto copy = std::find_if(passes.begin(), passes.end(), [](const auto& pass) {
+            return pass.name == "Depth of field source copy";
+        });
+        require(copy != passes.end() && copy->drawCalls == 0 && copy->firstEventId == 0 && copy->lastEventId == 0,
+            "A texture copy must preserve its own Pass identity without claiming geometry Draw events.");
+        require(renderer.saveFrameCapture(output / "selection-composite.raframe", error), error);
+        // Exercise the non-sampleable swapchain as well as the editor target.
+        // A borrowed actor list alone must not opt runtime renders into outlines.
+        settings.editorViewport = false;
+        renderer.setFrameCaptureOptions({"Screen-space depth of field", true});
+        const auto lensFrame = frame(true);
+        require(renderer.frameCapture().valid && renderer.frameCapture().frameId == lensFrame,
+            "Depth of field did not produce a new capture.");
+        const auto sharpSource = resource("DepthOfFieldSource");
+        require(renderer.frameCapture().resources[sharpSource].boundary == "Before" && pixel(sharpSource)[0] > 0.0f,
+            "The independent lens input was not captured before the screen-space pass.");
+        require(!renderer.renderFeatures().isActive(renderer::RenderFeature::SelectionOutline) &&
+            renderer.renderFeatures().isActive(renderer::RenderFeature::DepthOfField) &&
+            same(pixel(sharpSource), pixel(resource("Before / SceneColor"))),
+            "Runtime lens input must match the original backbuffer without an editor overlay.");
+        require(renderer.saveFrameCapture(output / "depth-of-field.raframe", error), error);
+        settings.outlineActors = nullptr;
+        settings.outlineActorCount = 0;
+        passed("RHI outline mask channels, alpha composite, lens input and per-pass shader state");
 
         renderer.clearFrameCapture();
         float invalid[4]{};

@@ -48,7 +48,7 @@ Auto 当前直接选择 11，属于初始选择，因此回退开关关闭也可
 | 用户截图／F9 | 保存当前 backbuffer | 原生 D3D12 backbuffer 回读；与 Frame Inspector 资源快照不同 |
 | 解析／软件射线效果 | D3D11 Shader 路径可用 | 尚未迁移，保留请求并报告不可用 |
 | 硬件光追与渐进／实时 GI | 混合模式：D3D11 消费 D3D12/DXR 共享结果 | 原生 D3D12：同一 device/queue 执行 DXR 1.1，硬件图像复制回光栅场景；DXR 不可用时保留请求并报告原因 |
-| 景深与选中描边 | 现有 D3D11 路径 | 尚未迁移，保留请求并报告不可用 |
+| 景深与选中描边 | RHI 屏幕景深、可见与遮挡遮罩、透明合成 | 共享 RHI 实现，渐进 DXR 已采样薄透镜时跳过屏幕景深，选中描边在 AA 完成后合成 |
 | Frame Inspector 资源捕获／冻结纹理 | 终帧或选定 Pass 边界，实际 RHI Draw/常量状态、raw 像素与离线包 | 原生 D3D12 资源复制及分层阴影快照，按需回读/显示，复用 `.raframe` 离线包；不依赖 D3D11 纹理 |
 | GPU Pass 计时 | D3D11 timestamp/disjoint，异步关联原帧 | 主队列 timestamp query heap、频率与提交 fence，完成后回读；不是 CPU submit 耗时 |
 | GPU primitive 统计查询 | D3D11 主几何查询，范围见诊断说明 | 尚未迁移；拓扑数量和 RHI 提交统计不冒充 GPU 裁剪结果 |
@@ -96,17 +96,20 @@ D3D11 没有 DXR 接口；DXR 是 D3D12 的光追 API。混合模式中的硬件
 - 网格顶点／索引／UV、常量缓冲、场景颜色／深度／G-buffer／阴影数组的创建与上传。
 - Shader 模块和图形管线：顶点布局、剔除、镜像绕序、深度测试／写入、颜色与深度格式；热编译在候选阶段完成支持的材质管线创建，失败保留上一代。
 - 阴影每级深度 Pass，Forward 背景与几何、G-buffer 与 Deferred 光照。Pass 持有实际附件和采样句柄，执行 Load/Clear/Store、冲突校验和解绑；Forward 几何以 Load 保留背景及深度。
+- `Device::copyTextureRegion` 在图形 Pass 之间复制同格式纹理，拒绝同资源读写、跨设备、越界和局部深度拷贝。屏幕景深先复制当前颜色，再采样副本和场景深度。选中遮罩通过管线写掩码分别写 R、G，合成使用源 Alpha 混合。Inspector 可在对应 Pass 边界冻结源色和遮罩。
 - 命令层实际绑定、上传和 Draw，并提供累计执行统计 `SceneRenderer::rhiStatistics()`。统计只覆盖通过 RHI 的工作，不能当作整帧所有 API 调用数量。
 
 每次常量上传必须让此前提交的 Draw 保留其数据，直到 GPU 消费完毕。D3D11 后端使用有序 `UpdateSubresource`；D3D12 为更新保留上传分配和资源引用，提交后等待 fence 完成再回收，不能重复覆盖尚未消费的 GPU 地址。Pass 结束释放附件和绘制绑定；新 Pass 重新绑定，不依赖 native 调用后的状态缓存。`DontCare` 允许后端保留或丢弃，不能假设初始化或内容保留。
 
-窗口／设备、ImGui、加载图片、截图及 Inspector 资源复制/读回按实际后端执行；D3D11 的 Outline、DOF、解析光追结构化缓冲及 DXR 共享桥仍保留独立实现，原生 D3D12 另外拥有自己的 DXR transport（不经过该桥），但 Outline、DOF 和解析光追仍未迁移。旧 `IRenderBackend` 生命周期骨架不参与上述实际 RHI 执行。
+窗口、设备、ImGui、加载图片、截图及 Inspector 资源复制和读回按实际后端执行。解析光追结构化缓冲仍依赖 D3D11。混合模式使用 DXR 共享桥，原生 D3D12 直接在光栅设备上执行 DXR。旧 `IRenderBackend` 生命周期骨架不参与上述 RHI 执行。
 
 D3D12 后端根据实际附件／采样／复制／UI／呈现用途记录资源状态转换与同步。共享 Pass 声明已绑定真实资源，但尚未统一覆盖所有上传、copy、UI 和 present 的图依赖；没有完整 Render Graph 编译、瞬态别名或多队列调度。后端执行资源屏障不能等同于已经实现通用 Render Graph。
 
 验证入口：`RhiTests` 使用 D3D11 WARP 实际绘制并 staging 回读；`D3D12RhiTests` 仅链接原生 D3D12 后端，离屏回读验证逐 Draw 常量版本、单层阴影数组采样、Load/Clear、无效绑定和无 present 的 UI 退役。后者需要可用 D3D12 设备（硬件或 WARP），设备不可用直接失败，不将跳过算作通过。
 
-`--native-d3d12-self-test --project <隔离示例路径> --capture-dir <输出目录>` 强制原生 D3D12 且禁止回退，验证场景/预览像素、参数变化、热编译失败保留、resize、GC、独立 UI 窗口与主窗最小化提交；DXR 1.1 可用时还会开启原生硬件预览与 Realtime GI，断言 HardwareTransport 实际执行并输出 BMP。该专项不会把未迁移功能标为通过，也没有副窗口 GUI 像素验收。旧 `--editor-self-test`、相机/材质等专项仍依赖 D3D11 原生读回，不能用于原生12。D3D11 场景回归使用 `scripts/Validate-Render.ps1`，启动策略使用后端矩阵，见 [渲染开发规范](RenderingDevelopment.md)；各后端结果不能相互代替。
+`--native-d3d12-self-test --project <隔离示例路径> --capture-dir <输出目录>` 强制原生 D3D12 且禁止回退，验证场景和预览像素、参数变化、景深与遮挡描边、热编译失败保留、resize、GC、独立 UI 窗口与主窗最小化提交。DXR 1.1 可用时还会开启原生硬件预览与 Realtime GI，断言 HardwareTransport 实际执行并输出 BMP。副窗口 GUI 仍需单独验收。
+
+`--camera-self-test` 通过公共读回接口验证 D3D11 和 D3D12 的景深及描边组合，具体范围见[相机](Camera.md#验证入口)。旧 `--editor-self-test` 和部分材质专项仍依赖 D3D11 原生读回。D3D11 场景回归使用 `scripts/Validate-Render.ps1`，启动策略使用后端矩阵，见[渲染开发规范](RenderingDevelopment.md)。各后端结果分别记录。
 
 `--inspector-self-test --backend <d3d11|d3d12> --project <隔离示例路径> --capture-dir <输出目录>` 面向所选后端的详细捕获、离线载荷、Pass 前后/阴影层、冻结与失败保留、实际 GPU 计时。它使用公共读回接口，不将 D3D12 descriptor 强转为 D3D11 SRV。该专项的实际执行结果、原生 UI 视觉验收和 RenderDoc 外部抓帧分别判断。
 

@@ -275,6 +275,36 @@ void runGpuTests() {
     expectPixel(pixels, 16, 16, {255, 255, 0, 255}, "Clear must replace triangle contents");
     expectPixel(pixels, 32, 1, {255, 255, 0, 255}, "Clear must replace background");
 
+    const auto source = device.createTexture({64, 32, 1, rhi::Format::RGBA8Unorm, true, "Snapshot"});
+    rejects([&] { device.copyTextureRegion(source, foreignTarget, 0, 0, 64, 32); }, "Foreign copy source.");
+    rejects([&] { device.copyTextureRegion(target, target, 0, 0, 64, 32); }, "Copy alias.");
+    rejects([&] { device.copyTextureRegion(source, target, 1, 0, 64, 32); }, "Out-of-range copy.");
+    rejects([&] { device.copyTextureRegion(source, target, 0, 0, 64, 32, 1); }, "Invalid copy layer.");
+    device.copyTextureRegion(source, target, 0, 0, 64, 32);
+    require(readback(fixture, source) == pixels, "Snapshot must copy all source pixels.");
+
+    auto overlay = pipelineDescription;
+    overlay.colorWriteMask = static_cast<rhi::ColorWriteMask>(16);
+    rejects([&] { (void)device.createGraphicsPipeline(overlay); }, "Invalid color channels.");
+    overlay.colorWriteMask = rhi::ColorWriteMask::Green;
+    pass.colors[0].load = rhi::LoadOp::Load;
+    commands.beginRenderPass(pass);
+    rejects([&] { device.copyTextureRegion(source, target, 0, 0, 64, 32); }, "Copy within open pass.");
+    commands.bindVertexBuffers(0, vertexBinding);
+    commands.bindGraphicsPipeline(device.createGraphicsPipeline(overlay));
+    commands.writeBuffer(constants, bytes(Constants{{-0.5f, 0, 0, 0}, {0, 0, 1, 0}}));
+    commands.draw(3);
+    overlay.colorWriteMask = rhi::ColorWriteMask::All;
+    overlay.alphaBlend = true;
+    commands.bindGraphicsPipeline(device.createGraphicsPipeline(overlay));
+    commands.writeBuffer(constants, bytes(Constants{{0.5f, 0, 0, 0}, {0, 0, 1, 0.5f}}));
+    commands.draw(3);
+    commands.endRenderPass();
+    const auto composite = readback(fixture, target);
+    expectPixel(composite, 16, 16, {255, 0, 0, 255}, "Write G only, preserve R/B/A");
+    expectPixel(composite, 48, 16, {128, 128, 128, 255}, "Straight alpha must blend with destination");
+    require(readback(fixture, source) == pixels, "Later draws must not overwrite the source snapshot.");
+
     const auto& stats = device.statistics();
     require(stats.buffersCreated >= 3 && stats.texturesCreated >= 1 &&
         stats.shadersCreated >= 2 && stats.pipelinesCreated >= 2,

@@ -334,25 +334,35 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         require(renderedText.find("not fully expanded include trees") != std::string::npos,
             "Frozen source UI lost its explicit source/bytecode debugging boundary.");
 
-        if (renderer.mainBackendSelection().effective != renderer::MainRenderBackend::D3D12) {
-            const auto partial = std::find_if(events.begin(), events.end(), [](const auto& event) {
-                return !event.detailedState && event.command.find("(native)") != std::string::npos;
-            });
-            require(partial != events.end(), "The D3D11 fixture did not retain a native partial Draw.");
-            // Opening the constant table can grow ImGui's table pool. Pointers
-            // into that pool are not stable across those intervening frames.
-            const auto* partialTable = context->Tables.GetByKey(tableId);
-            require(partialTable && partialTable->InnerWindow, "The Draw table disappeared before partial inspection.");
-            auto* partialWindow = partialTable->InnerWindow;
-            const auto partialIndex = static_cast<int>(std::distance(events.begin(), partial));
-            const auto partialSeed = ImHashData(&partialIndex, sizeof(partialIndex), tableId);
-            click(locate(partialWindow, ImHashStr(partial->pass.c_str(), 0, partialSeed)).GetCenter());
-            frame("inspector_partial_draw");
-            require(renderedText.find("Partial state reason:") != std::string::npos &&
-                renderedText.find(partial->pipelineState) != std::string::npos &&
-                renderedText.find("Retained partial data:") != std::string::npos,
-                "Partial Draw inspection must expose its recorded omission reason and available data.");
-        }
+        // The overlay is a regular RHI draw on both backends. Inspect its own
+        // constants and blend state rather than the preceding geometry's data.
+        const auto overlay = std::find_if(events.begin(), events.end(), [](const auto& event) {
+            return event.pass == "Selection composite" && event.detailedState;
+        });
+        require(overlay != events.end(), "The selected scene did not retain the outline composite Draw.");
+        // Filter through the actual widget to reveal the last row below the
+        // fixed header, independent of the number of selected mesh sections.
+        clickControl("Frozen Shader sources");
+        clickControl("##Event filter");
+        input.events = [](ImGuiIO& io) { io.AddInputCharactersUTF8("PSOutlineComposite"); };
+        frame(); frame();
+        require(renderedText.find("1 / " + std::to_string(events.size()) + " events match the filter.") != std::string::npos,
+            "Filtering by the outline shader did not isolate its Draw.");
+        // Opening the constant table can grow ImGui's table pool. Reacquire
+        // the draw table after those intervening frames.
+        const auto* overlayTable = context->Tables.GetByKey(tableId);
+        require(overlayTable && overlayTable->InnerWindow, "The Draw table disappeared before overlay inspection.");
+        const auto overlayIndex = static_cast<int>(std::distance(events.begin(), overlay));
+        const auto overlaySeed = ImHashData(&overlayIndex, sizeof(overlayIndex), tableId);
+        auto* overlayWindow = overlayTable->InnerWindow;
+        auto overlayRect = locate(overlayWindow, ImHashStr(overlay->pass.c_str(), 0, overlaySeed));
+        overlayRect.ClipWith(overlayWindow->ClipRect);
+        click({overlayRect.Min.x + 20, overlayRect.GetCenter().y});
+        frame("inspector_outline_draw");
+        require(renderedText.find("PSOutlineComposite") != std::string::npos &&
+            renderedText.find("Blend source alpha") != std::string::npos &&
+            renderedText.find("Outline constants") != std::string::npos,
+            "Outline Draw inspection must show its RHI shader, alpha blend and b4 constants.");
 
         show(editor::DiagnosticsTab::Runtime, {760, 660});
         ImGui::FocusWindow(diagnosticWindow());
@@ -377,6 +387,7 @@ bool runInspectorUiSmoke(rae::renderer::SceneRenderer& renderer, rae::imgui::ImG
         report["undoUnchanged"] = true;
         report["captureAndPixelWidgets"] = true;
         report["realDrawAndConstantSelection"] = true;
+        report["outlineShaderFilterAndSelection"] = true;
         report["keyboardIsolation"] = true;
         report["validationErrors"] = renderer.validationErrorCount();
         report["limits"] = "Saved actual main-window images require visual review; no secondary GUI pixel, native file-dialog automation, CPU debugger or command-replay claim.";

@@ -63,10 +63,6 @@ public:
     virtual void freeUiDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE) = 0;
 
     [[nodiscard]] virtual std::uint64_t uiTextureId(const rhi::TextureHandle&) = 0;
-    // Copies the selected source layer's rectangle into destination layer zero.
-    virtual void copyTextureRegion(const rhi::TextureHandle& destination, const rhi::TextureHandle& source,
-        std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
-        std::uint32_t sourceLayer = 0) = 0;
     // Same-format rectangle copy with an explicit destination offset. Editor
     // viewports live in a sub-rectangle of the scene target, so native DXR image
     // resolve cannot assume the copy starts at (0,0).

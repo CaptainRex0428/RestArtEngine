@@ -176,13 +176,6 @@ struct alignas(16) ShadowConstants {
 };
 static_assert(sizeof(ObjectConstants) == 224 && sizeof(RayConstants) == 5136 && sizeof(RayTriangle) == 116);
 static_assert(sizeof(ShadowConstants) == 160);
-// Editor-only outline constants, kept out of SceneConstants so the runtime scene
-// contract is unchanged when no editor selection exists.
-struct alignas(16) OutlineConstants {
-    XMFLOAT4 color;  // rgb + alpha, authored by the editor theme
-    XMFLOAT4 params; // ring radius in pixels, 1/width, 1/height, reserved
-};
-static_assert(sizeof(OutlineConstants) == 32);
 XMMATRIX actorMatrix(const scene::Actor& actor) {
     const auto& t = actor.transform;
     return XMMatrixScaling(t.scale[0], t.scale[1], t.scale[2]) *
@@ -260,7 +253,7 @@ bool validateShader(ID3DBlob* bytecode, const char* entry, std::string& error) {
         {"graphSampler", D3D_SIT_SAMPLER, 2, 0},
         {"RayConstants", D3D_SIT_CBUFFER, 2, sizeof(RayConstants)},
         {"ShadowConstants", D3D_SIT_CBUFFER, 3, sizeof(ShadowConstants)},
-        {"OutlineConstants", D3D_SIT_CBUFFER, 4, sizeof(OutlineConstants)},
+        {"OutlineConstants", D3D_SIT_CBUFFER, 4, sizeof(SelectionOutlinePass::Constants)},
         {"GlobalIlluminationConstants", D3D_SIT_CBUFFER, 6, sizeof(GlobalIlluminationConstants)},
         {"ProbeConstants", D3D_SIT_CBUFFER, 9, sizeof(ProbeConstants)},
         {"WorldVolumeConstants", D3D_SIT_CBUFFER, 10, sizeof(WorldVolumeConstants)},
@@ -704,17 +697,10 @@ struct SceneRenderer::Impl {
     ComPtr<ID3D11ShaderResourceView> shadowView;
     std::array<ComPtr<ID3D11RenderTargetView>, 3> gbufferTargets;
     std::array<ComPtr<ID3D11ShaderResourceView>, 3> gbufferViews;
-    ComPtr<ID3D11VertexShader> geometryVS, fullscreenVS;
-    ComPtr<ID3D11PixelShader> forwardPS, gbufferPS, deferredPS, backgroundPS;
-    ComPtr<ID3D11PixelShader> outlineMaskPS, outlineCompositePS, dofPS;
-    // Created on the first editor frame that has a selection; runtime frames
-    // never allocate the mask.
-    std::unique_ptr<SelectionOutlinePass> outline;
-    ComPtr<ID3D11InputLayout> inputLayout;
-    ComPtr<ID3D11Buffer> constants, objectConstants, rayConstants, shadowConstants, giConstants, lightingConstants, dofConstants, probeConstants;
+    SelectionOutlinePass outline;
     ComPtr<ID3D11Buffer> rayTriangleBuffer;
     ComPtr<ID3D11ShaderResourceView> rayTriangleView;
-    ComPtr<ID3D11Buffer> rayUvBuffer, rayUvIndexBuffer, zeroUvBuffer;
+    ComPtr<ID3D11Buffer> rayUvBuffer, rayUvIndexBuffer;
     ComPtr<ID3D11ShaderResourceView> rayUvView, rayUvIndexView;
     std::uint64_t rayUvBytes = 0;
     std::uint64_t rayTriangleHash = 0;
@@ -727,7 +713,7 @@ struct SceneRenderer::Impl {
     std::uint64_t usageEpoch = 0;
     struct GpuMesh {
         rhi::BufferHandle vertexBuffer, indexBuffer, uvBuffer;
-        ComPtr<ID3D11Buffer> vertices, indices, uv;
+        ComPtr<ID3D11Buffer> vertices, indices;
         UINT count = 0;
         assets::MeshGeometryKey geometry{};
         std::uint64_t bytes = 0, lastUsedEpoch = 0;
@@ -743,8 +729,6 @@ struct SceneRenderer::Impl {
     std::uint64_t revision = 0;
     assets::AssetLibrary defaultAssets;
     scene::World defaultWorld;
-    ComPtr<ID3D11RasterizerState> rasterizer;
-    ComPtr<ID3D11DepthStencilState> depthDisabled;
     ComPtr<ID3D11SamplerState> sampler, shadowSampler, materialSampler;
     struct GraphBinding {
         assets::MaterialGraph graph;
@@ -878,7 +862,6 @@ struct SceneRenderer::Impl {
 
         const auto shaderProgress = progress.range(0.0f, 0.70f);
         const float count = static_cast<float>(jobs.size());
-        ComPtr<ID3DBlob> geometryBytecode;
         for (std::size_t index = 0; index < jobs.size(); ++index) {
             const auto& job = jobs[index];
             const auto detail = std::string(job.entry) + " (" + std::to_string(index + 1) + "/" +
@@ -892,24 +875,7 @@ struct SceneRenderer::Impl {
             if (!compiled) return false;
             job.module = rhiDevice->createShader(job.stage,
                 gpuBytes(shader->GetBufferPointer(), shader->GetBufferSize()), job.label);
-            if (device && &job.module == &geometryModule) geometryBytecode = shader;
             shaderProgress.report(static_cast<float>(index + 1) / count, "Scene shader ready", detail);
-        }
-        if (device) {
-            geometryVS = d3d11::nativeVertexShader(geometryModule);
-            fullscreenVS = d3d11::nativeVertexShader(fullscreenModule);
-            ComPtr<ID3D11PixelShader>* nativePixels[] = {
-                &forwardPS, &gbufferPS, &deferredPS, &backgroundPS, &outlineMaskPS, &outlineCompositePS, &dofPS
-            };
-            for (std::size_t slot = 0; slot < std::size(nativePixels); ++slot)
-                *nativePixels[slot] = d3d11::nativePixelShader(pixelModules[slot]);
-            const D3D11_INPUT_ELEMENT_DESC layout[] = {
-                {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-                {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
-                {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-                {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            };
-            if (failed(device->CreateInputLayout(layout, static_cast<UINT>(std::size(layout)), geometryBytecode->GetBufferPointer(), geometryBytecode->GetBufferSize(), &inputLayout), "Create input layout", error)) return false;
         }
         rhi::GraphicsPipelineDesc probeDebugDesc;
         probeDebugDesc.vertexShader = probeDebugVS;
@@ -926,44 +892,28 @@ struct SceneRenderer::Impl {
         probeDebugDesc.depthFormat = rhi::Format::Depth32Float;
         probeDebugDesc.name = "GI probe debug spheres";
         probeDebugPipeline = rhiDevice->createGraphicsPipeline(probeDebugDesc);
-        if (device) {
-            progress.report(0.70f, "Preparing selection outline");
-            if (!outline) outline = std::make_unique<SelectionOutlinePass>();
-            if (!outline->initialize(device.Get(), error)) return false;
-        }
+        progress.report(0.70f, "Preparing selection outline");
+        outline.initialize(*rhiDevice);
 
         progress.report(0.73f, "Creating scene constant buffers");
-        const auto constant = [&](rhi::BufferHandle& handle, ComPtr<ID3D11Buffer>& native,
-            std::uint32_t size, const char* name) {
-            handle = rhiDevice->createBuffer({size, rhi::BufferUsage::Constant, false, name});
-            if (device) native = d3d11::nativeBuffer(handle);
+        const auto constant = [&](std::uint32_t size, const char* name) {
+            return rhiDevice->createBuffer({size, rhi::BufferUsage::Constant, false, name});
         };
-        constant(sceneBuffer, constants, sizeof(SceneConstants), "Scene constants");
-        constant(objectBuffer, objectConstants, sizeof(ObjectConstants), "Actor constants");
-        constant(rayBuffer, rayConstants, sizeof(RayConstants), "Analytic ray constants");
-        constant(shadowBuffer, shadowConstants, sizeof(ShadowConstants), "Shadow constants");
-        constant(giBuffer, giConstants, sizeof(GlobalIlluminationConstants), "GI constants");
-        constant(probeBuffer, probeConstants, sizeof(ProbeConstants), "DDGI probe constants");
-        constant(dofBuffer, dofConstants, sizeof(DepthOfFieldConstants), "DOF constants");
-        constant(lightingBuffer, lightingConstants, sizeof(LightingConstants), "Lighting constants");
-        aaBuffer = rhiDevice->createBuffer({sizeof(AntiAliasingConstants),rhi::BufferUsage::Constant,false,"Anti-aliasing constants"});
+        sceneBuffer = constant(sizeof(SceneConstants), "Scene constants");
+        objectBuffer = constant(sizeof(ObjectConstants), "Actor constants");
+        rayBuffer = constant(sizeof(RayConstants), "Analytic ray constants");
+        shadowBuffer = constant(sizeof(ShadowConstants), "Shadow constants");
+        giBuffer = constant(sizeof(GlobalIlluminationConstants), "GI constants");
+        probeBuffer = constant(sizeof(ProbeConstants), "DDGI probe constants");
+        dofBuffer = constant(sizeof(DepthOfFieldConstants), "DOF constants");
+        lightingBuffer = constant(sizeof(LightingConstants), "Lighting constants");
+        aaBuffer = constant(sizeof(AntiAliasingConstants), "Anti-aliasing constants");
         meshAttributes::PackedUv missingUvData{};
         this->zeroUv = rhiDevice->createBuffer({sizeof(missingUvData), rhi::BufferUsage::Vertex, true, "Absent UV stream"},
             gpuBytes(&missingUvData, sizeof(missingUvData)));
         progress.report(0.77f, "Scene constant buffers ready");
         if (device) {
-        progress.report(0.77f, "Creating raster, depth and sampler states");
-        zeroUvBuffer = d3d11::nativeBuffer(this->zeroUv);
-        D3D11_RASTERIZER_DESC raster{};
-        raster.FillMode = D3D11_FILL_SOLID;
-        raster.CullMode = D3D11_CULL_NONE;
-        raster.DepthClipEnable = TRUE;
-        if (failed(device->CreateRasterizerState(&raster, &rasterizer), "Create rasterizer", error)) return false;
-        D3D11_DEPTH_STENCIL_DESC depthDescription{};
-        depthDescription.DepthEnable = FALSE;
-        depthDescription.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        depthDescription.DepthFunc = D3D11_COMPARISON_LESS;
-        if (failed(device->CreateDepthStencilState(&depthDescription, &depthDisabled), "Create no-depth state", error)) return false;
+        progress.report(0.77f, "Creating sampler states");
         D3D11_SAMPLER_DESC samplerDescription{};
         samplerDescription.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         samplerDescription.AddressU = samplerDescription.AddressV = samplerDescription.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -997,6 +947,10 @@ struct SceneRenderer::Impl {
         progress.report(0.98f, "Preparing fullscreen pipelines", "Lighting, background and post-processing");
         (void)graphicsPipeline(2, 0, 16, true, false);
         (void)graphicsPipeline(3, 0, 16, true, true);
+        (void)graphicsPipeline(4, 0, visibleOutlineDepth, false);
+        (void)graphicsPipeline(4, 0, hiddenOutlineDepth, false);
+        (void)graphicsPipeline(5, 0, 16, true, false);
+        (void)graphicsPipeline(6, 0, 16, true, false);
         for (unsigned index=8;index<pixelModules.size();++index) (void)graphicsPipeline(index,0,16,true,false);
         // The probe debug pipeline is created separately from the cached variants.
         progress.report(1.0f, "Raster pipelines ready",
@@ -1044,7 +998,6 @@ struct SceneRenderer::Impl {
             const auto uvBytes = static_cast<std::uint32_t>(uv.size() * sizeof(meshAttributes::PackedUv));
             gpu.uvBuffer = rhiDevice->createBuffer({uvBytes, rhi::BufferUsage::Vertex, true, mesh.name + " UVs"},
                 gpuBytes(uv.data(), uvBytes));
-            if (device) gpu.uv = d3d11::nativeBuffer(gpu.uvBuffer);
             gpu.bytes += uvBytes;
         }
         gpu.lastUsed = Clock::now();
@@ -1295,10 +1248,11 @@ struct SceneRenderer::Impl {
     bool drawSelectedGeometry(const std::uint64_t* actors, std::uint32_t count, const scene::World& world,
                               const assets::AssetLibrary& assets, std::string& error) {
         if (!actors || count == 0) return true;
-        const UINT stride = sizeof(assets::MeshVertex), offset = 0;
+        diagnosticVS = "Private/Scene.hlsl::VSMain";
+        diagnosticPS = scenePixelEntries[4];
         std::unordered_set<assets::AssetId> preparedMeshes;
         for (const auto& actor : world.actors) {
-            if (actor.light || !actor.visible || !validTransform(actor)) continue;
+            if (actor.light || actor.camera || !actor.visible || !validTransform(actor)) continue;
             bool selected = false;
             for (std::uint32_t index = 0; index < count && !selected; ++index) selected = actors[index] == actor.id;
             if (!selected) continue;
@@ -1311,12 +1265,8 @@ struct SceneRenderer::Impl {
             XMStoreFloat4x4(&data.worldMatrix, matrix);
             XMStoreFloat4x4(&data.normalMatrix, XMMatrixTranspose(XMMatrixInverse(nullptr, matrix)));
             uploadConstants(objectBuffer, data);
-            ID3D11Buffer* vertexBuffers[] = {gpu.vertices.Get(), gpu.uv ? gpu.uv.Get() : zeroUvBuffer.Get()};
-            const UINT strides[] = {stride, gpu.uv ? static_cast<UINT>(sizeof(meshAttributes::PackedUv)) : 0u};
-            const UINT offsets[] = {offset, 0};
-            context->IASetVertexBuffers(0, 2, vertexBuffers, strides, offsets);
-            context->IASetIndexBuffer(gpu.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
-            context->DrawIndexed(gpu.count, 0, 0);
+            bindRhiMesh(gpu);
+            sceneCommands().drawIndexed(gpu.count);
             if (auto* event = recordDraw(actor.id, mesh->id, actor.mesh.materialId, gpu.count,
                 static_cast<std::uint32_t>(mesh->vertices.size()))) {
                 event->actorName = actor.name; event->meshName = mesh->name;
@@ -1324,17 +1274,6 @@ struct SceneRenderer::Impl {
             }
         }
         return true;
-    }
-
-    void drawFullscreen(ID3D11PixelShader* pixelShader) {
-        // A preceding geometry/shadow draw may have enabled per-material culling.
-        context->RSSetState(rasterizer.Get());
-        context->IASetInputLayout(nullptr);
-        context->VSSetShader(fullscreenVS.Get(), nullptr, 0);
-        context->PSSetShader(pixelShader, nullptr, 0);
-        context->OMSetDepthStencilState(depthDisabled.Get(), 0);
-        context->Draw(3, 0);
-        recordDraw(0, 0, 0, 0, 3);
     }
 };
 
@@ -2281,7 +2220,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     state.context->HSSetShader(nullptr, nullptr, 0);
     state.context->DSSetShader(nullptr, nullptr, 0);
     state.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    state.context->RSSetState(state.rasterizer.Get());
     const D3D11_VIEWPORT viewport{static_cast<float>(viewportX), static_cast<float>(viewportY), static_cast<float>(viewportWidth), static_cast<float>(viewportHeight), 0, 1};
     state.context->RSSetViewports(1, &viewport);
     state.context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -2393,7 +2331,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             }
         }
     }
-    const bool depthOfField = !state.native12 && depthOfFieldEligible(cameraView.lens) && settings.debugView <= 1;
+    const bool depthOfField = depthOfFieldEligible(cameraView.lens) && settings.debugView <= 1;
     const bool selectionOutline = settings.editorViewport && settings.outlineActors &&
         settings.outlineActorCount > 0;
     PipelineBuildInputs pipelineInputs;
@@ -2419,10 +2357,10 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
     pipelineInputs.depthOfField = depthOfField;
     pipelineInputs.antiAliasing = antiAliasing;
     pipelineInputs.temporalAntiAliasing = temporalAntiAliasing;
-    pipelineInputs.selectionOutline = selectionOutline && !state.native12;
+    pipelineInputs.selectionOutline = selectionOutline;
     pipelineInputs.frameCapture = diagnosticMainScene && state.captureRequested;
 
-    const D3D11_VIEWPORT sceneViewport{static_cast<float>(viewportX), static_cast<float>(viewportY),
+    const rhi::Viewport sceneViewport{static_cast<float>(viewportX), static_cast<float>(viewportY),
         static_cast<float>(viewportWidth), static_cast<float>(viewportHeight), 0, 1};
     ID3D11RenderTargetView* backbuffer = (settings.editorViewport || settings.offscreenTarget)
         ? state.sceneTarget.Get() : state.backbuffer.Get();
@@ -2706,10 +2644,6 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.uploadConstants(state.worldProbeVolumeBuffer, state.worldProbeVolume);
         commands.bindConstantBuffers(rhi::ShaderStage::Pixel, 10, std::span(&state.worldProbeVolumeBuffer, 1));
     }
-    if (state.context) {
-        ID3D11Buffer* probeConstantBuffer = state.probeConstants.Get();
-        state.context->PSSetConstantBuffers(9, 1, &probeConstantBuffer);
-    }
     bool hardwareFrameReady = false;
     bool hardwareReflectionReady = false;
     bool thinLensImage = false;
@@ -2749,7 +2683,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         state.context->PSSetShaderResources(10, 2, uvResources);
         }
         if (diagnosticMainScene) state.prepareGeometryStatistics(hardwareFrameReady && !realtimeGiRequested && !rasterGiMethod);
-        commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY, sceneViewport.Width, sceneViewport.Height});
+        commands.setViewport(sceneViewport);
     };
     const auto releaseRasterInputs = [&] {
         if (!state.context) return;
@@ -2769,8 +2703,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         ~RhiPassScope() {
             state.sceneCommands().endRenderPass();
             if (!complete && state.context) {
-                // Native postprocess/outline bridges can fail with no RHI pass
-                // active. Release their temporary outputs/reads on that path.
+                // The DXR bridge can fail outside an RHI graphics pass.
                 state.context->OMSetRenderTargets(0, nullptr, nullptr);
                 ID3D11ShaderResourceView* empty[13]{};
                 state.context->PSSetShaderResources(0, 13, empty);
@@ -2907,9 +2840,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
                         }
                     }
                 }
-                thinLensImage = hardwareFrameReady && settings.debugView == 0 &&
-                    settings.globalIllumination.method == GlobalIlluminationMethod::PathTracing &&
-                    !realtimeGiRequested;
+                thinLensImage = frame.thinLens[2] > 0.0f;
                 if (realtimeIndirect) {
                     if (state.native12) {
                         if (auto* indirect = state.hardwareRayTracing->nativeIndirect()) {
@@ -3059,12 +2990,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             rasterPass.colors = {{filter ? state.ssgiFilteredImage : state.ssgiRawImage,
                 rhi::LoadOp::Clear, rhi::StoreOp::Store, {}}};
             commands.beginRenderPass(rasterPass);
-            commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.Width * 0.5f),
-                std::ceil(sceneViewport.Height * 0.5f), 0.0f, 1.0f});
+            commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.width * 0.5f),
+                std::ceil(sceneViewport.height * 0.5f), 0.0f, 1.0f});
             state.drawRhiFullscreen(filter ? 19 : 12, false);
             if (!filter) state.giStatus.usesHybridDiffuse = hybridDiffuse;
-            commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY,
-                sceneViewport.Width, sceneViewport.Height});
+            commands.setViewport(sceneViewport);
             commands.endRenderPass();
             break;
         }
@@ -3080,11 +3010,10 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             }
             bindWorldTraceInputs(rasterPass, pass.reads);
             commands.beginRenderPass(rasterPass);
-            commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.Width * 0.5f),
-                std::ceil(sceneViewport.Height * 0.5f), 0.0f, 1.0f});
+            commands.setViewport({0.0f, 0.0f, std::ceil(sceneViewport.width * 0.5f),
+                std::ceil(sceneViewport.height * 0.5f), 0.0f, 1.0f});
             state.drawRhiFullscreen(16, false);
-            commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY,
-                sceneViewport.Width, sceneViewport.Height});
+            commands.setViewport(sceneViewport);
             commands.endRenderPass();
             state.giStatus.usesScreenSpaceReflections = true;
             state.giStatus.softwareReflectionGeometry = primitiveReflections ?
@@ -3167,7 +3096,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.beginRenderPass(rasterPass);
             commands.setViewport({0, 0, static_cast<float>(size.width), static_cast<float>(size.height)});
             state.drawRhiFullscreen(20, false);
-            commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY, sceneViewport.Width, sceneViewport.Height});
+            commands.setViewport(sceneViewport);
             commands.endRenderPass();
             state.worldLightInputs = lighting;
             state.worldLightRevision = state.revision;
@@ -3210,8 +3139,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.beginRenderPass(rasterPass);
             commands.setViewport({0, 0, static_cast<float>(traceColumns), static_cast<float>(rows)});
             state.drawRhiFullscreen(17, false);
-            commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY,
-                sceneViewport.Width, sceneViewport.Height});
+            commands.setViewport(sceneViewport);
             commands.endRenderPass();
             break;
         }
@@ -3244,8 +3172,7 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             commands.beginRenderPass(rasterPass);
             commands.setViewport({0, 0, static_cast<float>(columns), static_cast<float>(rows)});
             state.drawRhiFullscreen(filter ? 18 : 11, false);
-            commands.setViewport({sceneViewport.TopLeftX, sceneViewport.TopLeftY,
-                sceneViewport.Width, sceneViewport.Height});
+            commands.setViewport(sceneViewport);
             commands.endRenderPass();
             if (filter) break;
             std::swap(state.probeAtlasA, state.probeAtlasB);
@@ -3334,25 +3261,30 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             state.context->OMSetRenderTargets(1, &backbuffer, nullptr);
             break;
         }
-        case RenderPassKind::DepthOfField: {
-            // Progressive hardware frames already resolved thin-lens depth of
-            // field inside the path; the declared pass short-circuits.
+        case RenderPassKind::DepthOfFieldCopy: {
+            // A successful progressive path already sampled the physical lens.
+            // If hardware execution failed, the raster fallback still needs DOF.
             if (thinLensImage) break;
             state.beginDiagnosticPass(pass.name);
-            if (!state.renderDepthOfField(backbuffer, sceneViewport, cameraView.lens, error)) return false;
+            state.copyDepthOfFieldSource(rasterDestinationImage);
+            break;
+        }
+        case RenderPassKind::DepthOfField: {
+            if (thinLensImage) break;
+            state.beginDiagnosticPass(pass.name);
+            state.renderDepthOfField(pass.name, rasterDestinationImage, sceneViewport, cameraView.lens);
             break;
         }
         case RenderPassKind::SelectionMask: {
             state.beginDiagnosticPass(pass.name);
-            if (!state.outline) { error = "Selection outline is not initialized."; return false; }
-            if (!state.outline->prepare(targetWidth, targetHeight, error)) return false;
-            const auto drawSelected = [&] {
-                return state.drawSelectedGeometry(settings.outlineActors, settings.outlineActorCount,
-                    world, assets, error);
-            };
-            if (!state.outline->drawMasks(state.context.Get(), state.depth.Get(), sceneViewport,
-                    state.geometryVS.Get(), state.inputLayout.Get(), state.outlineMaskPS.Get(),
-                    state.constants.Get(), state.objectConstants.Get(), drawSelected, error)) return false;
+            state.outline.beginMasks(*state.rhiDevice, commands, pass.name, state.sceneDepthImage, sceneViewport);
+            const rhi::BufferHandle maskConstants[] = {state.sceneBuffer, state.objectBuffer};
+            commands.bindConstantBuffers(rhi::ShaderStage::Vertex, 0, maskConstants);
+            for (const auto comparison : {Impl::visibleOutlineDepth, Impl::hiddenOutlineDepth}) {
+                commands.bindGraphicsPipeline(state.graphicsPipeline(4, 0, comparison, false));
+                if (!state.drawSelectedGeometry(settings.outlineActors, settings.outlineActorCount,
+                    world, assets, error)) return false;
+            }
             break;
         }
         case RenderPassKind::AntiAliasing: {
@@ -3368,11 +3300,9 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         }
         case RenderPassKind::SelectionComposite: {
             state.beginDiagnosticPass(pass.name);
-            if (!state.outline) { error = "Selection outline is not initialized."; return false; }
-            state.outline->composite(state.context.Get(), backbuffer, state.depthView.Get(), sceneViewport,
-                state.fullscreenVS.Get(), state.outlineCompositePS.Get(),
+            state.outline.beginComposite(commands, pass.name, destinationImage, state.sceneDepthImage, sceneViewport,
                 settings.outlineColor, settings.outlineThickness, settings.outlineFrontObjects);
-            state.recordDraw(0, 0, 0, 0, 3);
+            state.drawRhiFullscreen(5, false);
             break;
         }
         case RenderPassKind::GiDebugOverlay: {
@@ -3439,13 +3369,11 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
         featureRequests.hardwareRayTracingShadows = settings.hardwareRayTracingShadows;
         featureRequests.globalIllumination = settings.globalIllumination.method;
         featureRequests.globalIlluminationMode = settings.globalIllumination.mode;
-        featureRequests.depthOfField = depthOfFieldEligible(cameraView.lens) && settings.debugView <= 1;
+        featureRequests.depthOfField = depthOfField;
         featureRequests.selectionOutline = selectionOutline;
         FeatureCapabilities featureCapabilities;
         featureCapabilities.nativeD3D12 = state.native12 != nullptr;
         featureCapabilities.analyticRayTracingAvailable = !state.native12;
-        featureCapabilities.depthOfFieldAvailable = !state.native12;
-        featureCapabilities.selectionOutlineAvailable = !state.native12;
         featureCapabilities.shaderPipelineReady = state.revision != 0;
         // The module is linked even when strict D3D11 intentionally never creates it.
         featureCapabilities.hardwareRayTracingBuilt = true;
@@ -3565,7 +3493,7 @@ bool SceneRenderer::applyShaderSource(const std::string& source, std::string& di
             impl_->hardwareRuntimeFailed = false;
         }
     }
-    // No live GPU state or source is changed until all twelve stages and contracts pass.
+    // Publish the new modules and their complete set of validated PSOs together.
     impl_->geometryModule = std::move(candidate.geometryModule);
     impl_->fullscreenModule = std::move(candidate.fullscreenModule);
     impl_->probeDebugPipeline = std::move(candidate.probeDebugPipeline);
@@ -3574,16 +3502,6 @@ bool SceneRenderer::applyShaderSource(const std::string& source, std::string& di
     impl_->pixelModules = std::move(candidate.pixelModules);
     impl_->graphicsPipelines = std::move(candidate.graphicsPipelines);
     impl_->graphPrograms = std::move(candidate.graphPrograms);
-    impl_->geometryVS = std::move(candidate.geometryVS);
-    impl_->fullscreenVS = std::move(candidate.fullscreenVS);
-    impl_->forwardPS = std::move(candidate.forwardPS);
-    impl_->gbufferPS = std::move(candidate.gbufferPS);
-    impl_->deferredPS = std::move(candidate.deferredPS);
-    impl_->backgroundPS = std::move(candidate.backgroundPS);
-    impl_->outlineMaskPS = std::move(candidate.outlineMaskPS);
-    impl_->outlineCompositePS = std::move(candidate.outlineCompositePS);
-    impl_->dofPS = std::move(candidate.dofPS);
-    impl_->inputLayout = std::move(candidate.inputLayout);
     impl_->materialSource = source;
     impl_->sceneSource = std::move(candidate.sceneSource);
     ++impl_->revision;
@@ -3820,7 +3738,7 @@ rae::GarbageCollectionMemoryStats SceneRenderer::collectGarbage(double maxIdleSe
             boundIndex.Reset();
         }
         result.gpuBytesReleasedEstimate += mesh.bytes;
-        result.objectsReleased += mesh.uv ? 3 : 2;
+        result.objectsReleased += mesh.uvBuffer ? 3 : 2;
         it = state.meshes.erase(it);
     }
     if (!state.raySceneActive && state.rayTriangleBuffer && expired(state.rayLastUsed)) {

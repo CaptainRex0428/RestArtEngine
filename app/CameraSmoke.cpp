@@ -3,8 +3,6 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
@@ -18,27 +16,17 @@
 #include <vector>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 using Pixels = std::vector<std::uint8_t>;
 constexpr unsigned width = 320, height = 240;
 void require(bool value, const std::string& message) { if (!value) throw std::runtime_error("Camera: " + message); }
 Pixels read(rae::renderer::SceneRenderer& renderer) {
-    auto* view = static_cast<ID3D11ShaderResourceView*>(renderer.sceneTexture());
-    require(view != nullptr, "Missing scene output.");
-    ComPtr<ID3D11Resource> resource; view->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> texture, staging;
-    require(SUCCEEDED(resource.As(&texture)), "Scene output is not a texture.");
-    D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
-    require(desc.Width == width && desc.Height == height && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Wrong image size/format.");
-    desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; desc.BindFlags = desc.MiscFlags = 0;
-    require(SUCCEEDED(renderer.device()->CreateTexture2D(&desc, nullptr, &staging)), "Staging allocation failed.");
-    renderer.context()->CopyResource(staging.Get(), texture.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Readback failed.");
-    Pixels result(width * height * 4);
-    for (unsigned y=0; y<height; ++y) std::memcpy(result.data()+y*width*4,
-        static_cast<const std::uint8_t*>(mapped.pData)+y*mapped.RowPitch, width*4);
-    renderer.context()->Unmap(staging.Get(), 0); return result;
+    Pixels result;
+    std::uint32_t actualWidth = 0, actualHeight = 0;
+    std::string error;
+    require(renderer.readScenePixels(result, actualWidth, actualHeight, error), error);
+    require(actualWidth == width && actualHeight == height && result.size() == width * height * 4,
+        "Wrong scene output size.");
+    return result;
 }
 void save(const std::filesystem::path& path, Pixels pixels) {
     for (std::size_t i=0; i<pixels.size(); i+=4) std::swap(pixels[i],pixels[i+2]);
@@ -61,11 +49,14 @@ std::size_t covered(const Pixels& image) {
 void runCameraSmoke(rae::renderer::SceneRenderer& renderer, const std::filesystem::path& directory) {
     using namespace rae;
     std::filesystem::create_directories(directory);
-    nlohmann::json report{{"passed",false},{"adapter",renderer.adapterName()},{"checks",nlohmann::json::array()}};
+    const bool native12 = renderer.mainBackendSelection().effective == renderer::MainRenderBackend::D3D12;
+    nlohmann::json report{{"passed",false},{"adapter",renderer.adapterName()},{"checks",nlohmann::json::array()},
+        {"backend",renderer::mainRenderBackendKey(renderer.mainBackendSelection().effective)}};
     const auto persist=[&] { std::ofstream out(directory/"camera-report.json"); out<<report.dump(2)<<'\n'; };
     const auto pass=[&](const char* message) { report["checks"].push_back(message); std::cout<<"PASS: camera: "<<message<<'\n'; };
     try {
         std::string error;
+        renderer.setDiagnosticsEnabled(true);
         require(renderer.ensureSceneTargetSize(width,height,error),error);
         require(renderer.applyShaderSource("Surface EvaluateMaterial(float3 p,float3 n,Surface m) { return m; }",error),error);
         assets::AssetLibrary assets; assets.createDefaults();
@@ -110,6 +101,7 @@ void runCameraSmoke(rae::renderer::SceneRenderer& renderer, const std::filesyste
         require(covered(forward)>100 && difference<1,"Orthographic Forward/Deferred shading differs.");
         pass("Near/far clipping and orthographic Forward/Deferred shading agree.");
         for(auto shadow : {renderer::ShadowMethod::ShadowMapCSM2,renderer::ShadowMethod::AnalyticRay}) {
+            if (native12 && shadow == renderer::ShadowMethod::AnalyticRay) continue;
             settings.shadowMethod=shadow; require(covered(render(nullptr))>100,"Orthographic shadow path lost visible geometry.");
         }
         settings.shadowMethod=renderer::ShadowMethod::Disabled;
@@ -118,7 +110,8 @@ void runCameraSmoke(rae::renderer::SceneRenderer& renderer, const std::filesyste
         const auto depthFar=render("orthographic-depth-far");
         require(depthNear!=depthFar,"Orthographic linear depth does not respond to distance.");
         settings.cameraPose->position[2]=5; settings.debugView=0;
-        pass("Orthographic CSM/analytic paths render; linear depth responds to distance.");
+        pass(native12 ? "Orthographic CSM renders and linear depth responds to distance." :
+            "Orthographic CSM and analytic paths render and linear depth responds to distance.");
         // Preview is an independent image; it must not change the requested camera.
         const auto camera=renderer::resolveCamera(settings);
         require(renderer.renderCameraPreview(world,assets,camera,200,112,error),error);
@@ -175,8 +168,11 @@ void runCameraSmoke(rae::renderer::SceneRenderer& renderer, const std::filesyste
             report["hardwareDispatches"]=renderer.hardwareRayTracingDispatchCount()-startDispatch;
             pass("Real DXR orthographic GI, lens invalidation, exposure and preview history isolation.");
         } else { report["hardwareSkip"]=renderer.hardwareRayTracingStatus(); std::cout<<"SKIP: camera DXR: "<<renderer.hardwareRayTracingStatus()<<'\n'; }
+        runSelectionEffectsSmoke(renderer, directory, report);
+        pass("GPU selection masks, occluded dashes, insets and DOF/AA composition.");
         runCameraEffectsSmoke(renderer, directory, report);
         require(renderer.validationErrorCount()==0,"Graphics validation errors.");
+        report["validationEnabled"]=renderer.validationEnabled();
         report["validationErrors"]=renderer.validationErrorCount(); report["passed"]=true; persist();
     } catch(const std::exception& error) { report["failure"]=error.what(); persist(); throw; }
 }

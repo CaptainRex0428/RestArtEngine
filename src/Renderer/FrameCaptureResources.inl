@@ -29,14 +29,12 @@
             CapturedTexture image;
             image.kind = kind;
             image.image = rhiDevice->createTexture({desc.width, desc.height, 1, desc.format, true, "Frozen " + name});
-            if (native12) native12->copyTextureRegion(image.image, source, 0, 0, desc.width, desc.height, layer);
-            else {
+            rhiDevice->copyTextureRegion(image.image, source, 0, 0, desc.width, desc.height, layer);
+            if (!native12) {
                 image.texture = d3d11::nativeTexture(image.image);
                 image.view = d3d11::nativeShaderResource(image.image);
                 image.format = desc.format == rhi::Format::RGBA16Float ? DXGI_FORMAT_R16G16B16A16_FLOAT
                     : desc.format == rhi::Format::Depth32Float ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM;
-                context->OMSetRenderTargets(0, nullptr, nullptr);
-                context->CopySubresourceRegion(image.texture.Get(), 0, 0, 0, 0, d3d11::nativeTexture(source), layer, nullptr);
             }
             CapturedRenderResource resource;
             resource.name = name; resource.format = desc.format == rhi::Format::RGBA16Float ? "RGBA16F"
@@ -61,6 +59,8 @@
                 kind, std::string(pass.name), boundary);
         };
         add(PipelineResource::SceneColor, color, "SceneColor", 0);
+        add(PipelineResource::DepthOfFieldSource, dofSourceImage, "DepthOfFieldSource", 0);
+        add(PipelineResource::SelectionMask, outline.mask(), "SelectionMask (R visible / G occluded)", 0);
         add(PipelineResource::AntiAliasingSource,aaSourceImage,"AntiAliasingSource",0);
         add(PipelineResource::AntiAliasingHistory,aaResolvedImage,"AntiAliasingHistory RGB / linear depth",0);
         if (before && aaHistoryValid && contains(pass.reads,PipelineResource::PreviousAntiAliasingHistory))

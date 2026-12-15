@@ -17,6 +17,7 @@ enum class Format { RGBA8Unorm, RGBA16Float, Depth32Float, RGBA8Srgb };
 enum class ShaderStage { Vertex, Pixel };
 enum class CompareOperation { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
 enum class CullMode { None, Front, Back };
+enum class ColorWriteMask : std::uint8_t { None = 0, Red = 1, Green = 2, Blue = 4, Alpha = 8, All = 15 };
 enum class LoadOp { Load, Clear, DontCare };
 enum class StoreOp { Store, DontCare };
 
@@ -68,6 +69,10 @@ struct GraphicsPipelineDesc {
     std::vector<Format> colorFormats;
     std::optional<Format> depthFormat;
     std::string name;
+    // One write mask for all color attachments. Straight alpha uses
+    // src.rgb * src.a + dst.rgb * (1 - src.a), src.a + dst.a * (1 - src.a).
+    ColorWriteMask colorWriteMask = ColorWriteMask::All;
+    bool alphaBlend = false;
 };
 class GraphicsPipeline {
 public:
@@ -145,6 +150,11 @@ public:
     virtual ~Device() = default;
     [[nodiscard]] virtual BufferHandle createBuffer(const BufferDesc&, std::span<const std::byte> initial = {}) = 0;
     [[nodiscard]] virtual TextureHandle createTexture(const TextureDesc&) = 0;
+    // Outside a graphics pass, copy a region into destination layer zero at
+    // (0, 0). Formats must match. Depth copies must cover the entire layer.
+    virtual void copyTextureRegion(const TextureHandle& destination, const TextureHandle& source,
+        std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
+        std::uint32_t sourceLayer = 0) = 0;
     [[nodiscard]] virtual TextureHandle uploadRgba8(std::uint32_t width, std::uint32_t height,
         std::span<const std::byte> bytes, std::string_view name = {}, bool srgb = false) = 0;
     [[nodiscard]] virtual ShaderHandle createShader(ShaderStage, std::span<const std::byte>, std::string_view name = {}) = 0;

@@ -227,21 +227,20 @@ F11 全屏由 `MinimalApp` 管理 Win32 窗口样式、位置及 UI 显示状态
 
 Content 资产由 `AssetRegistry`（`src/Assets/AssetRegistry.cpp`）扫描 `<项目>/Content/**`：场景 `.rascene`、材质与网格 `.rasset`（旧 `.ramat`/`.raasset` 只读兼容）、着色器 `.hlsl/.hlsli`。注册表缓存类型、显示名、GUID、相对路径、所在文件夹、字节数与缩略图：材质和网格读容器清单里的 64×64 缩略图，场景读保存时生成的 GPU sidecar `<scene>.rthumb`，缺失则按 Actor 位置生成 CPU 布局图。编辑器在每次文件操作后重建，不解码几何；内置网格从引擎 `Content/Meshes/` 只读挂载，不再向项目生成 `Meshes/Builtin/`；旧图元 ID 保留内存兼容。自包含资产格式见 [AssetFormat.md](AssetFormat.md)（已实现）。
 
-`Rhi.h` 的资源／图形命令已有 D3D11 与实验性原生 D3D12 实现；实际启动切换由 SceneRenderer 管理，不经过 `RenderBackend.h` 的旧生命周期骨架。D3D12 的窗口、UI、共享光栅场景、预览、截图、Inspector 资源捕获、GPU Pass 时间戳和原生 DXR／GI 已经接入；解析光追、DOF、Outline 与 GPU 裁剪计数尚未迁移，具体矩阵见 [RenderBackends](RenderBackends.md)。混合模式通过共享图像把 DX12／DXR 1.1 结果交给 D3D11；原生 D3D12 复用光栅 device/queue 直接把硬件图像交给 RHI。两条 DXR 路径共用 `src/Renderer/D3D12/HardwareRayTracing.*` 的场景/编译/调度实现；细节见 [HardwareRayTracing](HardwareRayTracing.md)。Scene / Assets 不依赖具体图形 API；Vulkan／OpenGL、完整后端热切和设备丢失恢复尚未实现。
+`Rhi.h` 的资源／图形命令已有 D3D11 与实验性原生 D3D12 实现；实际启动切换由 SceneRenderer 管理，不经过 `RenderBackend.h` 的旧生命周期骨架。D3D12 的窗口、UI、共享光栅场景、预览、截图、屏幕景深、选中描边、Inspector 资源捕获、GPU Pass 时间戳和原生 DXR／GI 已经接入。解析光追与 GPU 裁剪计数尚未迁移，具体矩阵见 [RenderBackends](RenderBackends.md)。混合模式通过共享图像把 DX12／DXR 1.1 结果交给 D3D11；原生 D3D12 复用光栅 device/queue 直接把硬件图像交给 RHI。两条 DXR 路径共用 `src/Renderer/D3D12/HardwareRayTracing.*` 的场景/编译/调度实现；细节见 [HardwareRayTracing](HardwareRayTracing.md)。Scene / Assets 不依赖具体图形 API；Vulkan／OpenGL、完整后端热切和设备丢失恢复尚未实现。
 
 解析式兼容模式使用 GPU Shader 求交：内置 Sphere / Plane / Cube 使用精确解析路径，其余网格使用 `StructuredBuffer<RayTriangle>` 遍历。硬件模式将全部可见网格纳入 GPU BLAS／TLAS，提供逐帧预览及渐进／实时路径采样，保留材质草稿与双面语义。`GlobalIlluminationSettings`／`Status` 分开表达算法、更新模式、间接贡献与实际能力。渐进模式累积完整路径追踪画面；实时模式持续输出线性 HDR 间接光，由 Forward／Deferred 的光照 Shader 与各自直接光合成。间接漫反射／GGX 镜面贡献独立控制，曝光在显示阶段处理。配置入口为 `Project → Project Settings... → Rendering`，请求值存于 `.raproject` 的可选 `rendering` 对象；历史失效及预算见 [GlobalIllumination](GlobalIllumination.md)。实时模式有边缘感知空间滤波，尚无运动重投影、发光／透明材质及其他后端 GI。
 
 ### 编辑器选中描边
 
-选中描边是**编辑器可视化**，不属于运行时场景渲染。它由一个独立通道 `SelectionOutlinePass`（`include/RestArtEngine/Renderer/SelectionOutline.h`、`src/Renderer/SelectionOutline.cpp`）承担，位置在场景着色全部完成之后、编辑器合成场景纹理之前：
+选中和材质拖放反馈共用 `SelectionOutlinePass`（`include/RestArtEngine/Renderer/SelectionOutline.h`、`src/Renderer/SelectionOutline.cpp`）。严格 D3D11、混合模式和原生 D3D12 都在景深及抗锯齿完成后通过 RHI 绘制，轮廓不会写进 TAA 历史。
 
-1. 场景几何照常写入颜色与深度（前向或延迟路径）。
-2. 遮罩通道把选中 Actor 画进一张场景尺寸的 RGBA 纹理两次：R 通道写「与场景深度相等」的可见片元（`LESS_EQUAL`），G 通道写「被其他几何挡住」的片元（`GREATER`），两次都不写深度。
-3. 合成通道用像素坐标读取遮罩与场景深度：只有相邻遮罩像素**比当前像素更近**时才画实线，因此同一表面内部的细节（地面网格、共面接缝）不会产生内边框，默认不描前方遮挡物，遮挡物上只画与被遮挡物体相交的那一圈虚线；设置窗口 `Outline front objects` 可开启双向深度比较，让前方物体也获得整圈实线（交线保持虚线）；G 通道只在其**边界**画屏幕空间虚线（内部保持原画面，不做填充），被挡住的部分仍可辨认。遮挡部分不使用填充样式。
+1. `Selection masks` 加载场景深度，清空与场景目标同尺寸的 RGBA8 遮罩。选中网格按 `LESS_EQUAL` 仅写 R 通道可见片元，再按 `GREATER` 仅写 G 通道遮挡片元。两次均保留场景深度。
+2. `Selection composite` 读取遮罩 t5、深度 t6 和 b4 的颜色、半径、视口原点及前景选项。默认只对近于当前像素的可见邻居画实线，开启 `Outline front objects` 后也可勾勒前方遮挡物的交界。G 通道只在边界显示虚线，虚线相位随视口移动，内部保留场景原色。合成使用源 Alpha 混合。
 
-渲染器只接收 `SceneSettings` 的编辑器字段：`outlineActors` / `outlineActorCount`（借用编辑器当前选中列表，只对本次调用有效）、`outlineColor`（默认品牌橙 `#FD7804`，也可改用主题强调色或自定义颜色）、`outlineThickness`（像素半径）。这些值由编辑器从 `UI > Selection outline...` 打开的独立设置窗口填入（开关、粗细、是否用主题强调色、预设颜色或自定义颜色），窗口关闭后选择仍保留；偏好与主题一起保存在本机 `RestArtEngine.ui.ini`。运行时 `render(settings, error)` 不填这些字段，遮罩纹理也只在编辑器第一次有选中时创建，无选中时不执行该通道，也不分配 mask；初始化仍会创建描边 Shader、常量缓冲与状态。描边颜色不写入场景资产，也不参与撤销或保存。
+渲染器只接收 `SceneSettings` 的编辑器字段：`outlineActors` / `outlineActorCount`（借用编辑器当前选中列表，只对本次调用有效）、`outlineColor`（默认品牌橙 `#FD7804`，也可改用主题强调色或自定义颜色）、`outlineThickness`（像素半径）。这些值由编辑器从 `UI > Selection outline...` 打开的独立设置窗口填入（开关、粗细、是否用主题强调色、预设颜色或自定义颜色），窗口关闭后选择仍保留；偏好与主题一起保存在本机 `RestArtEngine.ui.ini`。运行时 `render(settings, error)` 不填这些字段，遮罩纹理也只在编辑器第一次有选中时创建，无选中时跳过两个 Pass 并保留已创建的遮罩供复用。初始化仍会创建描边 Shader、常量缓冲与状态。描边颜色不写入场景资产，也不参与撤销或保存。
 
-工具预览按实际材质 ID 绑定，并使用独立的材质窗口／资产详情／场景缩略图纹理槽；工具相机采用 1.5–80 的距离范围。预览生命周期及取景上限见 [渲染源码基线](RenderingDevelopment.md#当前源码基线与缺口)。描边 Shader 与其余六个场景 Shader 共用完整候选发布与失败保留流程；硬件模式同时验证并发布 DXR 计算管线。工具预览不消费主场景硬件执行或诊断捕获。
+工具预览按实际材质 ID 绑定，并使用独立的材质窗口／资产详情／场景缩略图纹理槽；工具相机采用 1.5–80 的距离范围。预览生命周期及取景上限见 [渲染源码基线](RenderingDevelopment.md#当前源码基线与缺口)。描边与景深 Shader 及其管线参与场景候选发布，失败时保留上一代。硬件模式同时验证并发布 DXR 计算管线。工具预览不消费主场景硬件执行或诊断捕获。
 
 ## 开发指引
 

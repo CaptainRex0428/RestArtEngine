@@ -146,7 +146,13 @@ private:
         state << "TriangleList | Cull " << (pipeline.cullMode == rhi::CullMode::Back ? "Back" : pipeline.cullMode == rhi::CullMode::Front ? "Front" : "None")
             << " | Front " << (pipeline.frontCounterClockwise ? "CCW" : "CW")
             << " | Depth " << (pipeline.depthEnable ? (comparison < 8 ? comparisons[comparison] : "Unknown") : "Disabled")
-            << " | ZWrite " << (pipeline.depthWrite ? "On" : "Off") << " | Blend disabled | Samples 1";
+            << " | ZWrite " << (pipeline.depthWrite ? "On" : "Off")
+            << " | Blend " << (pipeline.alphaBlend ? "source alpha" : "disabled") << " | Write ";
+        if (pipeline.colorFormats.empty() || pipeline.colorWriteMask == rhi::ColorWriteMask::None)
+            state << "none";
+        else for (unsigned channel = 0; channel < 4; ++channel)
+            if (static_cast<unsigned>(pipeline.colorWriteMask) & (1u << channel)) state << "RGBA"[channel];
+        state << " | Samples 1";
         event.pipelineState = state.str();
         const auto texture = [&](const rhi::TextureHandle& image, std::string kind, std::uint32_t slot, std::uint32_t layer) {
             if (!image) return;

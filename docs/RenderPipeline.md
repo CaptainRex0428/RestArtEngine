@@ -65,7 +65,7 @@
 | `IndirectLighting` | 实时 GI 解析后的间接光 HDR 图，供光栅直接叠加 | 硬件传输 Pass |
 | `HardwareImage` | DXR 整幅预览/参考图 | 硬件传输 Pass |
 | `SelectionMask` | 编辑器描边遮罩（可见 / 遮挡双通道） | 描边遮罩 Pass |
-| `DepthOfFieldSource` | 景深 Pass 的内部源色副本 | 景深 Pass |
+| `DepthOfFieldSource` | 景深读取的独立源色副本 | `Depth of field source copy` |
 | `FrameCapture` | 帧检查器快照 | 捕获 Pass |
 | `ScreenSpaceHistory` | 未乘显示增益的漫反射历史与重投影深度 | SSGI composite，跨帧双缓冲 |
 | `ScreenSpaceDirectCurrent`、`ProbeLinearRadiance` | 当前帧线性光栅基底与可反弹的直接漫反射 | GI linear lighting 的两张 HDR 输出 |
@@ -135,7 +135,7 @@ TAA 则使用 `TAA resolve` 写 `AntiAliasingHistory`，随后 `TAA present` 写
 | 解析反射（`rayTracing`）或解析阴影 | 光照 Pass 增加 `RayTriangleScene` 读 |
 | DXR 可用且请求开启 | 增加 `Hardware ray tracing transport`；有传输就有 `Hardware image resolve` |
 | GI 实时模式且 DXR 实际运行 | 传输多写 `IndirectLighting`，光照多读它；`resolve` 运行时短路 |
-| 镜头启用景深且 `debugView <= 1` | 增加 `Screen-space depth of field` |
+| 透视镜头景深有效且 `debugView <= 1` | `Depth of field source copy` 复制当前场景色或 AA 输入，随后 `Screen-space depth of field` 读取副本及深度，写回原颜色目标 |
 | 编辑器有选中 | 增加 `Selection masks` + `Selection composite` |
 | 请求捕获下一帧 | 增加 `Frame capture` |
 
@@ -219,7 +219,7 @@ TAA 则使用 `TAA resolve` 写 `AntiAliasingHistory`，随后 `TAA present` 写
 有两种情况声明会略微超前于现实：
 
 - **硬件传输失败**：`Hardware image resolve` 被声明（因为尝试了传输），但执行时 `hardwareFrameReady == false`，该 case 直接短路，不产生计时行。
-- **渐进式硬件帧的景深**：`Screen-space depth of field` 被声明，但薄透镜景深已经在路径追踪里解析完成，case 短路，特性矩阵把它标成 `Degraded`。
+- **渐进式硬件帧的景深**在硬件传输成功且薄透镜已经采样时跳过源色复制和屏幕景深两个阶段。此时特性矩阵将屏幕景深标为 `Degraded`。传输失败时仍可对光栅结果执行两阶段景深。
 
 这类「声明按尝试、执行按结果」的差别被刻意保留：Pass 列表描述**这一帧计划做什么**，特性矩阵描述**最终实际生效什么**。两者对不上时，矩阵负责给出原因。
 

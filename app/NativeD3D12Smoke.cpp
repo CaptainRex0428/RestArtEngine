@@ -1,4 +1,5 @@
 #include "NativeD3D12Smoke.h"
+#include "CameraSmoke.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -297,8 +298,7 @@ bool runNativeD3D12Smoke(rae::renderer::SceneRenderer& renderer,
     error.clear();
     Json report{{"format", "RestArtEngine.NativeD3D12Smoke"}, {"version", 1},
         {"adapter", renderer.adapterName()}, {"passed", false}, {"checks", Json::array()},
-        {"notCovered", {"depth of field", "selection outline", "Frame Inspector frozen resources",
-            "DXR hardware preview on adapters without DXR 1.1"}}};
+        {"notCovered", {"DXR hardware preview on adapters without DXR 1.1"}}};
     const auto persist = [&] {
         std::ofstream stream(artifactDirectory / "native-d3d12-report.json", std::ios::trunc);
         stream << report.dump(2) << '\n';
@@ -501,6 +501,11 @@ bool runNativeD3D12Smoke(rae::renderer::SceneRenderer& renderer,
         require(renderPreview() == beforeGc, "GPU scene output changed after garbage collection.");
         pass("Inspector freezes native D3D12 resources; GC retains current scene and preview resources.");
 
+        // The occlusion fixture uses an extra cube. Keep it out of the
+        // preceding cache check, which measures only the live default scene.
+        runSelectionEffectsSmoke(renderer, artifactDirectory, report);
+        pass("GPU selection masks, occluded dashes, insets and DOF/AA composition.");
+
         runUiSmoke(renderer, ui, world, assets, artifactDirectory, report);
         pass("Native secondary UI, image replacement and minimized-main submissions complete without GPU validation errors.");
 
@@ -532,12 +537,12 @@ bool runNativeD3D12Smoke(rae::renderer::SceneRenderer& renderer,
             editorSettings.viewportY = 0;
             settings.globalIllumination.method = renderer::GlobalIlluminationMethod::Disabled;
             const auto captureEditorViewport = [&](std::uint32_t x, std::uint32_t y,
-                std::vector<std::uint8_t>& pixels, std::uint32_t& width, std::uint32_t& height) {
+                std::vector<std::uint8_t>& pixels, std::uint32_t& targetWidth, std::uint32_t& targetHeight) {
                 editorSettings.viewportX = x;
                 editorSettings.viewportY = y;
                 FrameScope frame;
                 require(renderer.render(editorSettings, world, assets, error), error);
-                require(renderer.readScenePixels(pixels, width, height, error), error);
+                require(renderer.readScenePixels(pixels, targetWidth, targetHeight, error), error);
             };
             const auto compareViewportOffset = [&](renderer::AntiAliasingMethod method, const char* name) {
                 editorSettings.antiAliasing.method = method;

@@ -51,7 +51,9 @@ SceneConstants 为 **176 字节**，在原字段后追加相机前向/正交标�
 
 当前一个激活视图拥有时间历史，四分屏非激活视图与相机/材质/资产预览拥有不同的输出纹理槽并使用光栅。ViewId 防止不同视图错误复用同一份历史；尚无多份常驻 DXR 历史。预览借用场景目标绘制后复制到其输出纹理，必须在主场景帧之前调用。替换后的预览纹理在UI提交安全边界退役。
 
-屏幕景深源码为 `Shaders/Private/DepthOfField.hlsli`，Pass实现在 `src/Renderer/DepthOfField.inl`，使用独立32B的b8常量；编译、反射和候选发布与主管线一并完成。Progressive在 `PathTracing.hlsli` 生成孔径射线，b5 HardwareConstants为208B。
+严格 D3D11、混合模式与原生 D3D12 共用 `src/Renderer/DepthOfField.inl` 和 `Shaders/Private/DepthOfField.hlsli`。先复制当前颜色到独立的 `DepthOfFieldSource`，再以 t12 读取副本、t6 读取场景深度，用 b8 的 32 字节常量限定焦平面和视口。只在相机矩形内合成，之后执行抗锯齿和编辑器描边。编译、反射和候选发布与主管线一并完成。
+
+渐进路径在 `PathTracing.hlsli` 生成孔径射线，b5 HardwareConstants 为 208 字节。只有硬件传输成功且已采样薄透镜时才跳过上述两个屏幕景深阶段。硬件传输失败时，光栅回退仍能保留景深。
 
 ## 保存兼容
 
@@ -65,7 +67,9 @@ Camera Actor、默认相机引用或扩展镜头/姿态书签使用 `.rascene` *
 
 ## 验证入口
 
-`CameraMathTests` 验证投影、射线、旋转和数值边界；`CameraPersistenceTests` 验证往返、旧版本和失败原子性。`--camera-self-test --capture-dir <目录>` 执行真实 GPU 投影、裁剪、预览、景深焦平面/光圈、四路输出及 GI 历史检查；`--editor-self-test` 覆盖 Camera 创建、镜头控件、查看/操纵、撤销、正交拾取、预览、四格输入/最大化和保存重开。测试应使用隔离工程。
+`CameraMathTests` 验证投影、射线、旋转和数值边界。`CameraPersistenceTests` 验证往返、旧版本和失败原子性。`--editor-self-test` 覆盖 Camera 创建、镜头控件、查看和操纵、撤销、正交拾取、预览、四格输入、最大化和保存重开。
+
+在隔离工程上分别以 `--backend d3d11` 和 `--backend d3d12 --no-backend-fallback` 运行 `--camera-self-test --project <工程路径> --capture-dir <输出目录>`。报告 `camera-report.json` 记录 GPU 投影、裁剪、预览、景深焦平面和光圈、四路输出，以及遮挡虚线、透明度、多选、偏移视口和 FXAA/TAA 与景深的组合。原生 D3D12 跳过仅 D3D11 支持的解析阴影。设备支持 DXR 时另验渐进薄透镜、实时后处理和 GI 历史。
 
 ## 扩展与迭代
 

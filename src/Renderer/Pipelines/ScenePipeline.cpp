@@ -92,6 +92,7 @@ const char* toString(RenderPassKind kind) noexcept {
     case RenderPassKind::ForwardBackground: return "Forward background";
     case RenderPassKind::ForwardGeometry: return "Forward geometry";
     case RenderPassKind::HardwareResolve: return "Hardware resolve";
+    case RenderPassKind::DepthOfFieldCopy: return "Depth of field source copy";
     case RenderPassKind::DepthOfField: return "Depth of field";
     case RenderPassKind::AntiAliasing: return "Anti-aliasing";
     case RenderPassKind::AntiAliasingPresent: return "Anti-aliasing present";
@@ -240,10 +241,13 @@ RenderPipeline buildScenePipeline(const PipelineBuildInputs& inputs) {
         add(RenderPassKind::HardwareResolve, "Hardware image resolve",
             PipelineResource::HardwareImage, rasterColor);
 
-    if (inputs.depthOfField)
+    if (inputs.depthOfField) {
+        add(RenderPassKind::DepthOfFieldCopy, "Depth of field source copy",
+            rasterColor, PipelineResource::DepthOfFieldSource);
         add(RenderPassKind::DepthOfField, "Screen-space depth of field",
-            rasterColor | PipelineResource::SceneDepth,
-            rasterColor | PipelineResource::DepthOfFieldSource);
+            PipelineResource::DepthOfFieldSource | PipelineResource::SceneDepth,
+            rasterColor);
+    }
 
     if (inputs.antiAliasing) {
         add(RenderPassKind::AntiAliasing, inputs.temporalAntiAliasing ? "TAA resolve" : "FXAA resolve",

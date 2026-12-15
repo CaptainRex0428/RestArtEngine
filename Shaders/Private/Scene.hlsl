@@ -974,7 +974,7 @@ float4 PSDeferred(FullscreenOutput input) : SV_TARGET
 cbuffer OutlineConstants : register(b4)
 {
     float4 outlineColor;  // rgb + alpha, authored by the editor theme
-    float4 outlineParams; // ring radius in pixels, 1/width, 1/height, reserved
+    float4 outlineParams; // ring radius in pixels, viewport origin xy, outline front objects
 };
 Texture2D<float4> outlineMask : register(t5); // r = visible silhouette, g = occluded
 Texture2D<float4> depthBuffer : register(t6);
@@ -1005,7 +1005,7 @@ float4 PSOutlineComposite(FullscreenOutput input) : SV_TARGET
     [unroll] for (int index = 0; index < 8; ++index)
     {
         const int2 offset = int2(round(kOutlineDirections[index] * (float)radius));
-        const int2 samplePosition = max(pixel + offset, int2(0, 0));
+        const int2 samplePosition = max(pixel + offset, int2(outlineParams.yz));
         const float4 neighbour = outlineMask.Load(int3(samplePosition, 0));
         // Default: a silhouette needs the selected fragment to be *nearer* than
         // the pixel we paint on, which keeps interior details out and leaves the
@@ -1024,7 +1024,9 @@ float4 PSOutlineComposite(FullscreenOutput input) : SV_TARGET
     }
     // The ring where an occluder crosses the selection stays dashed in both
     // modes; the option only widens the solid silhouette test above.
-    const bool dashOn = ((pixel.x + pixel.y) & 7) < 4;
+    // Anchor the dash phase to the view, even when its target has an inset.
+    const int2 localPixel = pixel - int2(outlineParams.yz);
+    const bool dashOn = ((localPixel.x + localPixel.y) & 7) < 4;
     float alpha = 0.0;
     if (solid > 0.5) alpha = outlineColor.a;
     else if (hiddenEdge > 0.5 && dashOn) alpha = outlineColor.a * 0.9;

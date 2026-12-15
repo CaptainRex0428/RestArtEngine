@@ -1,5 +1,9 @@
 // Pipeline variants share modules and are owned by the same device as targets
 // and buffers. No native context is passed through this execution contract.
+// Depth indices encode (compare * 2 + write). Both mask draws preserve scene depth.
+static constexpr unsigned visibleOutlineDepth = 2u * static_cast<unsigned>(rhi::CompareOperation::LessEqual);
+static constexpr unsigned hiddenOutlineDepth = 2u * static_cast<unsigned>(rhi::CompareOperation::Greater);
+
 rhi::GraphicsPipelineHandle graphicsPipeline(unsigned shaderIndex,
     unsigned rasterIndex, unsigned depthIndex, bool fullscreen, bool hasDepth = true, GraphProgram* program = nullptr) {
     // 7 is the shadow pass with no pixel stage; 8..10 are AA shaders.
@@ -29,6 +33,16 @@ rhi::GraphicsPipelineHandle graphicsPipeline(unsigned shaderIndex,
     else if (shaderIndex == 13) description.colorFormats = {rhi::Format::RGBA8Unorm, rhi::Format::RGBA16Float};
     else if (shaderIndex != 7) description.colorFormats = {rhi::Format::RGBA8Unorm};
     description.name = fullscreen ? "Scene fullscreen pipeline" : "Scene mesh pipeline";
+    if (shaderIndex == 4) {
+        const bool visible = depthIndex == visibleOutlineDepth;
+        description.colorWriteMask = visible ? rhi::ColorWriteMask::Red : rhi::ColorWriteMask::Green;
+        description.name = visible ? "Visible selection" : "Occluded selection";
+    } else if (shaderIndex == 5) {
+        description.alphaBlend = true;
+        description.name = "Selection composite";
+    } else if (shaderIndex == 6) {
+        description.name = "Screen-space depth of field";
+    }
     auto graphicsState = rhiDevice->createGraphicsPipeline(description);
     cache.emplace(key, graphicsState);
     return graphicsState;

@@ -648,12 +648,15 @@ GraphicsPipelineHandle Device12::createGraphicsPipeline(const GraphicsPipelineDe
         native.RTVFormats[index] = format(desc.colorFormats[index]);
     }
     if (desc.depthFormat) native.DSVFormat = format(*desc.depthFormat);
+    require(desc.colorWriteMask <= ColorWriteMask::All, "Invalid color write mask.");
     for (auto& blend : native.BlendState.RenderTarget) {
-        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendEnable = desc.alphaBlend;
+        blend.SrcBlend = desc.alphaBlend ? D3D12_BLEND_SRC_ALPHA : D3D12_BLEND_ONE;
+        blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = desc.alphaBlend ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
         blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        blend.RenderTargetWriteMask = static_cast<UINT8>(desc.colorWriteMask);
     }
     auto result = std::make_shared<Pipeline12>(); result->owner = identity_; result->desc = desc;
     checked(device_->CreateGraphicsPipelineState(&native, IID_PPV_ARGS(&result->object)), "Create graphics pipeline");
