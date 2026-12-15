@@ -399,8 +399,9 @@ float3 WorldSurfaceRadiance(int2 hit, float3 hitCellPosition)
     float4 plane = worldProbeSurface.Load(int3(record + int2(1, 0), 0)) * 2.0 - 1.0;
     float3 normal = normalize(plane.xyz);
     float3 material = worldProbeSurface.Load(int3(record, 0)).rgb;
-    int column = record.x >> 1;
-    int3 cell = int3(column % (int)worldVoxelDimensions.x, record.y, column / (int)worldVoxelDimensions.x);
+    uint column = (uint)record.x >> 1u;
+    uint rowWidth = max(1u, (uint)worldVoxelDimensions.x);
+    int3 cell = int3(column % rowWidth, record.y, column / rowWidth);
     float3 delta = hitCellPosition - (float3(cell) + 0.5);
     float3 axis = abs(normal);
     int3 u = axis.x >= max(axis.y, axis.z) ? int3(0, 1, 0) : int3(1, 0, 0);

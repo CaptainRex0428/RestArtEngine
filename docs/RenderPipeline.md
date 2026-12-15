@@ -119,7 +119,7 @@ DDGI 的光栅合成由 `probeGridGi` 选择，`updateProbeGrid` 控制漫反射
 两个容易问的问题：
 
 - **为什么 Forward 几何 Pass 要读 `SceneColor`？** 因为它是在背景已经画好的颜色上合成几何；如果背景 Pass 不在它前面，校验器会拒绝这份声明。它没有采样颜色纹理，但语义上确实是「读—改—写」。
-- **为什么 G-buffer Pass 不读 `RayTriangleScene`？** 因为 G-buffer 只做材质求值（`EvaluateMaterial`），反射与射线阴影发生在光照 Pass 的 `Shade()` 里；把三角形缓冲提前声明给 G-buffer 会让依赖图说谎。
+- **为什么 G-buffer Pass 不读 `RayTriangleScene`？** G-buffer 在 `EvaluateMaterial` 求出表面参数。需要软件射线的光照阶段才由 `DirectSurfaceLight` 查询阴影、`ApplyRasterReflection` 查询反射，因此由该阶段声明三角形缓冲。
 
 ### 4.3 可选能力如何改变列表
 

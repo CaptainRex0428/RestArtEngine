@@ -213,7 +213,7 @@ float3 ScreenProbeDirection(uint ray, uint rayCount, int3 coordinate, uint frame
     // Give each of the eight cells complementary angular strata.
     uint3 parity = uint3(coordinate) & 1u;
     uint stratum = parity.x + 2u * parity.y + 4u * parity.z;
-    float2 phase = ProbeSamplePhase(coordinate / 2, frame);
+    float2 phase = ProbeSamplePhase(coordinate >> 1, frame);
     phase = frac(phase + float2(stratum, (stratum * 5u) & 7u) / 8.0);
     return ProbeDirectionFromPhase(ray, rayCount, phase);
 }
@@ -406,7 +406,7 @@ float4 PSProbeSpatialFilter(FullscreenOutput input) : SV_TARGET
     // A dense probe volume can share a broader footprint without spreading
     // radiance across a large fraction of the scene. Limit each axis
     // independently so a shallow grid retains its contact lighting.
-    int3 radius = screenFallback ? int3(1, 1, 1) : clamp(int3(dimensions) / 8, 1, 2);
+    int3 radius = screenFallback ? int3(1, 1, 1) : int3(clamp(dimensions / 8u, 1u, 2u));
     [loop] for (int y = -radius.y; y <= radius.y; ++y)
     [loop] for (int z = -radius.z; z <= radius.z; ++z)
     [loop] for (int x = -radius.x; x <= radius.x; ++x)

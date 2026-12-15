@@ -445,11 +445,13 @@ float ShadowMapPCSSVisibility(float2 uv, float depth, float2 texel, float cascad
     const int2 mapLimit = int2(mapSize - 1, mapSize - 1);
     float blockerDepth = 0.0;
     float blockerCount = 0.0;
-    [unroll] for (int y = -2; y <= 1; ++y)
+    // Keep one row of the branch-heavy blocker search in the shader.
+    // The independent comparison taps below can still be fully unrolled.
+    [loop] for (int row = -2; row <= 1; ++row)
     {
         [unroll] for (int x = -2; x <= 1; ++x)
         {
-            float2 sampleUv = uv + texel * float2(x + 0.5, y + 0.5);
+            float2 sampleUv = uv + texel * float2(x + 0.5, row + 0.5);
             if (all(sampleUv >= 0.0) && all(sampleUv <= 1.0))
             {
                 int2 pixel = clamp((int2)floor(sampleUv * mapSize), int2(0, 0), mapLimit);
@@ -563,7 +565,7 @@ float ScreenSpaceContact(float3 position, float3 normal, float3 light)
 {
     float visibility = 1.0;
     const int steps = 8;
-    [unroll] for (int i = 1; i <= steps; ++i)
+    [loop] for (int i = 1; i <= steps; ++i)
     {
         float3 probe = position + normal * RAY_EPSILON + light * (0.08 * i);
         float4 clip = mul(float4(probe, 1.0), viewProjection);
@@ -593,7 +595,7 @@ float ShadowVisibility(float3 position, float3 normal, float3 light, float2 uv, 
         float3 tangent = normalize(cross(light, abs(light.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0)));
         float3 bitangent = cross(light, tangent);
         float visibility = 0.0;
-        [unroll] for (int sampleIndex = 0; sampleIndex < 4; ++sampleIndex)
+        [loop] for (int sampleIndex = 0; sampleIndex < 4; ++sampleIndex)
         {
             float2 offset = float2((sampleIndex & 1) ? 1.0 : -1.0, (sampleIndex & 2) ? 1.0 : -1.0) * 0.025;
             float3 ray = normalize(light + tangent * offset.x + bitangent * offset.y);
@@ -680,34 +682,40 @@ void DirectSurfaceLight(float3 position, float3 normal, float3 view, Surface mat
     }
 }
 
-float3 ShadeSurfaceContributions(float3 position, float3 normal, float3 view, Surface material, float2 uv,
-    bool deferred, out float3 directDiffuse, out float3 directSpecular)
+float3 CombineSurfaceLighting(float3 position, float3 normal, float3 view, Surface material,
+    float2 uv, bool deferred, float3 direct)
 {
-    DirectSurfaceLight(position, normal, view, material, uv, deferred, directDiffuse, directSpecular);
-    float3 direct = directDiffuse + directSpecular;
-    float nv = max(dot(normal, view), 0.001);
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), material.albedo, material.metallic);
-
+    float3 color = direct;
 #if !defined(RAE_HARDWARE_RAYTRACING)
     if (giViewport.x > 0.5)
     {
         float4 clip = mul(float4(position, 1.0), viewProjection);
         float2 localUv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
         uint2 pixel = min(uint2(saturate(localUv) * giViewport.yz), uint2(giViewport.yz) - 1u);
-        return direct + indirectLightingBuffer.Load(int3(pixel, 0)).rgb;
+        color += indirectLightingBuffer.Load(int3(pixel, 0)).rgb;
     }
+    else
 #endif
+    {
+        float nv = max(dot(normal, view), 0.001);
+        float3 f0 = lerp(float3(0.04, 0.04, 0.04), material.albedo, material.metallic);
+        float ambientOcclusion = 1.0;
+#if !defined(RAE_HARDWARE_RAYTRACING)
+        if (deferred && cascadeParameters.z > 0.5 && cascadeParameters.z < 1.5)
+            ambientOcclusion = ScreenSpaceGTAO(position, normal, uv);
+#endif
+        color += Environment(normal, 1.0) * material.albedo * (1.0 - material.metallic) * 0.58 * ambientOcclusion;
+        float3 reflection = reflect(-view, normal);
+        color += Environment(reflection, material.roughness) * Fresnel(nv, f0) * (1.0 - material.roughness * 0.45);
+    }
+    return color;
+}
 
-#if defined(RAE_HARDWARE_RAYTRACING)
-    float ambientOcclusion = 1.0;
-#else
-    float ambientOcclusion = deferred && cascadeParameters.z > 0.5 && cascadeParameters.z < 1.5 ?
-        ScreenSpaceGTAO(position, normal, uv) : 1.0;
-#endif
-    float3 ambientDiffuse = Environment(normal, 1.0) * material.albedo * (1.0 - material.metallic) * 0.58 * ambientOcclusion;
-    float3 reflection = reflect(-view, normal);
-    float3 ambientSpecular = Environment(reflection, material.roughness) * Fresnel(nv, f0) * (1.0 - material.roughness * 0.45);
-    return direct + ambientDiffuse + ambientSpecular;
+float3 ShadeSurfaceContributions(float3 position, float3 normal, float3 view, Surface material, float2 uv,
+    bool deferred, out float3 directDiffuse, out float3 directSpecular)
+{
+    DirectSurfaceLight(position, normal, view, material, uv, deferred, directDiffuse, directSpecular);
+    return CombineSurfaceLighting(position, normal, view, material, uv, deferred, directDiffuse + directSpecular);
 }
 
 float3 ShadeSurface(float3 position, float3 normal, float3 view, Surface material, float2 uv, bool deferred)
@@ -753,13 +761,6 @@ float3 ApplyRasterReflection(float3 color, float3 position, float3 normal, float
     return max(color, 0.0);
 }
 
-float3 Shade(float3 position, float3 normal, Surface material, float2 uv, bool deferred)
-{
-    float3 view = CameraViewDirection(position);
-    return ApplyRasterReflection(ShadeSurface(position, normal, view, material, uv, deferred),
-        position, normal, view, material, uv, deferred);
-}
-
 float3 DisplayColor(float3 linearColor)
 {
     float3 x = max(linearColor * max(parameters.z, 0.001), 0.0);
@@ -786,14 +787,16 @@ float4 OutputSurface(float3 position, float3 normal, Surface material, float2 uv
         float linearDepth = saturate(CameraDepth(position) / 100.0);
         return float4(linearDepth.xxx, 1.0);
     }
+    // Share the primary lighting evaluation with the direct-light debug views.
+    // FXC otherwise inlines another copy of all light and shadow paths here.
+    float3 view = CameraViewDirection(position);
+    float3 directDiffuse, directSpecular;
+    DirectSurfaceLight(position, normal, view, material, uv, deferred, directDiffuse, directSpecular);
     if (viewportDebug.z > 8.5 && viewportDebug.z < 10.5)
-    {
-        float3 directDiffuse, directSpecular;
-        ShadeSurfaceContributions(position, normal, CameraViewDirection(position), material,
-            uv, deferred, directDiffuse, directSpecular);
         return float4(DisplayColor(viewportDebug.z < 9.5 ? directDiffuse : directSpecular), 1.0);
-    }
-    return float4(DisplayColor(Shade(position, normal, material, uv, deferred)), 1.0);
+    float3 color = CombineSurfaceLighting(position, normal, view, material, uv, deferred,
+        directDiffuse + directSpecular);
+    return float4(DisplayColor(ApplyRasterReflection(color, position, normal, view, material, uv, deferred)), 1.0);
 }
 
 float4 Background(float2 uv)

@@ -70,17 +70,18 @@ float4 GraphSample(uint slot, float2 uv)
 {
     // The current texture uploader supplies one mip. Explicit LOD keeps
     // sampling defined in the per-material instruction loop.
+    float4 color = 1.0;
 #if defined(RAE_DXR_GRAPH_TEXTURES)
     // Different rays in one wave can hit unrelated materials.
     if (slot < RAE_DXR_GRAPH_TEXTURES)
-        return rayGraphTextures[NonUniformResourceIndex(slot)].SampleLevel(graphSampler, uv, 0);
+        color = rayGraphTextures[NonUniformResourceIndex(slot)].SampleLevel(graphSampler, uv, 0);
 #else
-    if (slot == 0) return graphTexture0.SampleLevel(graphSampler, uv, 0);
-    if (slot == 1) return graphTexture1.SampleLevel(graphSampler, uv, 0);
-    if (slot == 2) return graphTexture2.SampleLevel(graphSampler, uv, 0);
-    if (slot == 3) return graphTexture3.SampleLevel(graphSampler, uv, 0);
+    if (slot == 0) color = graphTexture0.SampleLevel(graphSampler, uv, 0);
+    else if (slot == 1) color = graphTexture1.SampleLevel(graphSampler, uv, 0);
+    else if (slot == 2) color = graphTexture2.SampleLevel(graphSampler, uv, 0);
+    else if (slot == 3) color = graphTexture3.SampleLevel(graphSampler, uv, 0);
 #endif
-    return 1;
+    return color;
 }
 
 #if defined(RAE_DXR_GRAPH_TEXTURES)
