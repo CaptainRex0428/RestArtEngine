@@ -1753,8 +1753,8 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
         // Realtime exports indirect transport only and normally keeps physical
         // visibility for secondary illumination. The global Disabled selection
         // is an explicit override for all light shadowing, including transport.
-        const bool transportShadows = frame.sceneConstants[35] < 1.5f && (pathRequested && realtime ? true : frame.shadows);
-        const bool imageShadows = frame.reflectionOnly ? frame.sceneConstants[35] < 1.5f : transportShadows;
+        const bool transportShadows = frame.sceneShadows && ((pathRequested && realtime) || frame.hardwareShadows);
+        const bool imageShadows = frame.reflectionOnly ? frame.sceneShadows : transportShadows;
         const std::uint32_t contributions = (frame.globalIllumination.indirectDiffuse ? 1u : 0u) |
             (frame.globalIllumination.indirectSpecular ? 2u : 0u);
         // Runtime callers may bypass project validation. Keep invalid floats out
@@ -2197,7 +2197,7 @@ bool HardwareRayTracing::render(const Frame& frame, const scene::World& world,
             state.message += "Raster reflection rays active.";
         } else if (!frame.probeUpdate) {
             state.message += std::string(frame.reflections ? "Reflections on, " : "Reflections off, ") +
-                (frame.shadows ? "shadows on." : "shadows off.");
+                (imageShadows ? "shadows on." : "shadows off.");
         }
         state.previousViewProjection = currentViewProjection;
         state.denoiseKey = nextDenoiseKey;

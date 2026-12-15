@@ -54,7 +54,11 @@ struct Frame {
     std::array<float, 4> probeCellSize{1, 1, 1, 0}; // per-axis cell extents in metres, reserved
     std::uint32_t probeRayCount = 16;
     std::uint32_t width = 0, height = 0;
-    bool reflections = true, shadows = true;
+    bool reflections = true;
+    // The raster shader may disable an unsupported shadow method locally.
+    // Only the scene-wide switch disables visibility for every DXR pass.
+    bool sceneShadows = true;
+    bool hardwareShadows = true;
     bool probeUpdate = false;
     // Raster GI reflections, optionally dispatched alongside a probe update.
     // The resolved texture is exposed through nativeIndirect()/indirectLighting().

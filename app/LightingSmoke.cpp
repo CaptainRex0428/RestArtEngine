@@ -3,8 +3,6 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include <d3d11.h>
-#include <wrl/client.h>
 #include <RestArtEngine/Assets/AssetLibrary.h>
 #include <RestArtEngine/Core/TraceProfiler.h>
 #include <RestArtEngine/Renderer/SceneRenderer.h>
@@ -15,7 +13,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -24,7 +21,6 @@
 #include <vector>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 using Json = nlohmann::json;
 using Pixels = std::vector<std::uint8_t>;
 using Mask = std::vector<bool>;
@@ -38,28 +34,12 @@ struct FrameScope {
     ~FrameScope() { rae::diagnostics::endFrame(); }
 };
 Pixels readScene(rae::renderer::SceneRenderer& renderer) {
-    auto* view = static_cast<ID3D11ShaderResourceView*>(renderer.sceneTexture());
-    require(view != nullptr, "Missing scene texture.");
-    ComPtr<ID3D11Resource> resource;
-    view->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> source, staging;
-    require(SUCCEEDED(resource.As(&source)), "Scene output is not a texture.");
-    D3D11_TEXTURE2D_DESC description{};
-    source->GetDesc(&description);
-    require(description.Width == width && description.Height == height &&
-        description.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Unexpected scene dimensions/format.");
-    description.Usage = D3D11_USAGE_STAGING;
-    description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    description.BindFlags = description.MiscFlags = 0;
-    require(SUCCEEDED(renderer.device()->CreateTexture2D(&description, nullptr, &staging)), "Cannot allocate GPU staging texture.");
-    renderer.context()->CopyResource(staging.Get(), source.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    require(SUCCEEDED(renderer.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Cannot read GPU scene pixels.");
-    Pixels pixels(static_cast<std::size_t>(width) * height * 4);
-    for (UINT y = 0; y < height; ++y)
-        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * width * 4,
-            static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch, width * 4);
-    renderer.context()->Unmap(staging.Get(), 0);
+    std::uint32_t w = 0, h = 0;
+    Pixels pixels;
+    std::string error;
+    require(renderer.readScenePixels(pixels, w, h, error), error);
+    require(w == width && h == height && pixels.size() == static_cast<std::size_t>(w) * h * 4,
+        "Unexpected RGBA8 scene readback dimensions.");
     return pixels;
 }
 void savePixels(const std::filesystem::path& path, const Pixels& pixels) {
@@ -134,7 +114,11 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
         }
         ~Restore() { if (!done) try { restore(); } catch (...) {} }
     } restore{renderer, renderer.shaderSource(), renderer.sceneTextureWidth(), renderer.sceneTextureHeight()};
+    const auto backend = renderer.mainBackendSelection();
+    const bool native12 = backend.effective == renderer::MainRenderBackend::D3D12;
     Json report{{"format", "RestArtEngine.LightingSmoke"}, {"version", 1}, {"adapter", renderer.adapterName()},
+        {"requestedBackend", renderer::mainRenderBackendKey(backend.requested.preference)},
+        {"backend", renderer::mainRenderBackendKey(backend.effective)},
         {"passed", false}, {"checks", Json::array()}, {"metrics", Json::object()}};
     const auto saveReport = [&] {
         std::ofstream stream(output / "lighting-report.json", std::ios::binary | std::ios::trunc);
@@ -256,6 +240,10 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
             require(rgb[0] > rgb[1] + 3 && rgb[0] > rgb[2] + 3 && changed(red, deferred, mask) > 30,
                 name + ": live color did not reach the receiver.");
             std::fill(std::begin(component.color), std::end(component.color), 1.f);
+            if (native12) {
+                pass(name + " live intensity/color, hidden/zero light and Forward/Deferred output");
+                continue;
+            }
             settings.rayTracing = true;
             const auto analytic = capture(name + "-software-ray");
             require(brightness(analytic, mask) > 3, name + ": software ray shading lost this light.");
@@ -263,6 +251,35 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
             require(brightness(render(), mask) < 1, name + ": hidden light remains in software ray shading.");
             settings.rayTracing = false;
             pass(name + " live intensity/color, hidden/zero light, Forward/Deferred and software ray output");
+        }
+
+        // The direct-only views share their primary light loop with Lit.
+        // Check both channels independently on the same neutral receiver.
+        {
+            const auto light = fixture(Type::Point, false);
+            const auto mask = receiverMask();
+            const auto directView = [&](const int view, const std::string& name) {
+                settings.debugView = view;
+                settings.path = Path::Forward;
+                const auto forward = capture(name + "-forward");
+                settings.path = Path::Deferred;
+                const auto deferred = capture(name + "-deferred");
+                world.findActor(light)->visible = false;
+                const auto dark = render();
+                world.findActor(light)->visible = true;
+                require(brightness(dark, mask) < 1 && changed(deferred, dark, mask) > 30 &&
+                    changed(forward, deferred, mask, 2) <= std::max<std::size_t>(8, count(mask) / 50),
+                    name + ": light visibility or Forward/Deferred agreement failed.");
+                const auto value = brightness(deferred, mask);
+                report["metrics"][name] = value;
+                return value;
+            };
+            const auto diffuse = directView(9, "Point-direct-diffuse");
+            const auto specular = directView(10, "Point-direct-specular");
+            require(diffuse > specular,
+                "Diffuse and specular debug views lost their distinct responses on the rough dielectric floor.");
+            settings.debugView = 0;
+            pass("Direct diffuse and specular views isolate the light in both raster paths");
         }
 
         {
@@ -322,6 +339,12 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
             block.scale[0] = block.scale[2] = .7f; block.scale[1] = .08f;
             const auto blockedMask = intersection(originalMask, receiverMask());
             const auto shadowed = capture(label + "-blocked");
+            if (settings.hardwareRayTracing) {
+                require(renderer.hardwareRayTracingActive() &&
+                    renderer.renderFeatures().at(renderer::RenderFeature::HardwareShadows).state ==
+                        renderer::FeatureState::Active,
+                    label + ": the enabled DXR shadow path was not active.");
+            }
             world.findActor(light)->light->castShadows = false;
             const auto noCast = capture(label + "-cast-off");
             world.findActor(light)->light->castShadows = true;
@@ -335,6 +358,17 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
                 label + ": opaque geometry does not cast a shadow or Cast shadows has no effect.");
             require(changed(noCast, globalOff, blockedMask, 2) < 8,
                 label + ": global Disabled does not suppress the same shadow as Cast shadows off.");
+            if (settings.hardwareRayTracing) {
+                const auto& status = renderer.renderFeatures().at(renderer::RenderFeature::HardwareShadows);
+                require(status.state == renderer::FeatureState::BlockedByDependency && !status.reason.empty(),
+                    label + ": global Disabled must explain why DXR shadows are inactive.");
+                settings.shadowMethod = shadow;
+                settings.hardwareRayTracingShadows = false;
+                const auto hardwareOff = capture(label + "-hardware-off");
+                require(renderer.hardwareRayTracingActive() && changed(noCast, hardwareOff, blockedMask, 2) < 8,
+                    label + ": switching off hardware shadows did not restore the lit receiver.");
+                settings.hardwareRayTracingShadows = true;
+            }
             settings.shadowMethod = shadow;
             if (finite) {
                 block.position[1] = 4;
@@ -346,15 +380,33 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
             settings.shadowMethod = Shadow::Disabled;
             pass(label + " occlusion, Cast shadows and global Disabled" + (finite ? ", finite shadow endpoint" : ""));
         };
-        shadowCase(Type::Point, Shadow::AnalyticRay, "Point-analytic-shadow", true);
-        shadowCase(Type::Spot, Shadow::AnalyticRay, "Spot-analytic-shadow", true);
-        shadowCase(Type::Rect, Shadow::AnalyticRay, "Rect-analytic-shadow", true);
+        if (!native12) {
+            shadowCase(Type::Point, Shadow::AnalyticRay, "Point-analytic-shadow", true);
+            shadowCase(Type::Spot, Shadow::AnalyticRay, "Spot-analytic-shadow", true);
+            shadowCase(Type::Rect, Shadow::AnalyticRay, "Rect-analytic-shadow", true);
+        }
         shadowCase(Type::Directional, Shadow::ShadowMap, "Directional-shadowmap", false);
+        shadowCase(Type::Directional, Shadow::ShadowMapPCF16, "Directional-pcf16", false);
+        shadowCase(Type::Directional, Shadow::ShadowMapPCSS, "Directional-pcss", false);
 
         // Tool-preview rendering intentionally cannot consume the main DXR/GI
         // history. Use the editor's scene texture path for real hardware tests.
         settings.offscreenTarget = false;
         settings.editorViewport = true;
+        if (native12) {
+            fixture(Type::Point);
+            const auto raster = render();
+            settings.rayTracing = true;
+            settings.shadowMethod = Shadow::AnalyticRay;
+            const auto unsupported = render();
+            const auto& status = renderer.renderFeatures().at(renderer::RenderFeature::AnalyticRayTracing);
+            require(status.state == renderer::FeatureState::UnavailableInBuild && !status.reason.empty() &&
+                raster == unsupported, "Unavailable analytic preview must preserve native lighting and explain why.");
+            report["analyticSkipped"] = status.reason;
+            settings.rayTracing = false;
+            settings.shadowMethod = Shadow::Disabled;
+            pass("Native D3D12 retains raster lighting when the D3D11 analytic path is requested");
+        }
         settings.hardwareRayTracing = true;
         settings.hardwareRayTracingReflections = false;
         settings.hardwareRayTracingShadows = true;
@@ -383,6 +435,8 @@ void runLightingSmoke(rae::renderer::SceneRenderer& renderer, const std::filesys
                 pass(name + " actual DXR light and hidden-state receiver pixels");
             }
             shadowCase(Type::Point, Shadow::AnalyticRay, "Point-hardware-shadow", true);
+            shadowCase(Type::Spot, Shadow::AnalyticRay, "Spot-hardware-shadow", true);
+            shadowCase(Type::Rect, Shadow::AnalyticRay, "Rect-hardware-shadow", true);
             light = fixture(Type::Point);
             settings.globalIllumination.method = Gi::PathTracing;
             settings.globalIllumination.mode = renderer::GlobalIlluminationMode::Progressive;

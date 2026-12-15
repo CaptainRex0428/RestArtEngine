@@ -1146,7 +1146,7 @@ int wmain(int argc, wchar_t** argv) {
         ui.setWindowChrome(&windowState.chrome);
         reportMainBackend(renderer);
         if (renderer.mainBackendSelection().effective == MainRenderBackend::D3D12 &&
-            (editorSelfTest || gcSelfTest || renderScaleTest || materialRenderStateTest || lightingSelfTest))
+            (editorSelfTest || gcSelfTest || renderScaleTest || materialRenderStateTest))
             throw std::runtime_error("This validation suite requires D3D11 native readback. Use --native-d3d12-self-test for native D3D12.");
         if (!interactive && !editor.initialize(project, renderer, error, loadProgress.range(.62f, .94f)))
             throw std::runtime_error(error);

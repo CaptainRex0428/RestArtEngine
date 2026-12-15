@@ -2821,7 +2821,8 @@ bool SceneRenderer::render(const SceneSettings& requested, const scene::World& w
             frame.height = static_cast<std::uint32_t>(viewportHeight);
             frame.reflections = settings.hardwareRayTracingReflections;
             frame.reflectionOnly = hardwareReflection;
-            frame.shadows = settings.hardwareRayTracingShadows && settings.shadowMethod != ShadowMethod::Disabled;
+            frame.sceneShadows = settings.shadowMethod != ShadowMethod::Disabled;
+            frame.hardwareShadows = settings.hardwareRayTracingShadows;
             frame.globalIllumination = settings.globalIllumination;
             frame.probeUpdate = hardwareProbeGi;
             if (hardwareProbeGi) {

@@ -42,7 +42,11 @@ Sky 是现有程序化环境的颜色与能量控制，不包含 HDRI 导入、�
 
 GPU 契约为独立 `LightingConstants`（b7），包含计数与模式、Sky 累加值和 32 个 96 字节光源，总计 3104 字节。Shader 热编译校验布局，普通参数通过常量更新。硬件 GI 历史键包含完整灯光数据；改变颜色、强度、方向、位置或可见性会失效累积，不需要重建不变的网格几何。
 
-当前在 Windows 上支持严格 D3D11、D3D11 搭配 D3D12/DXR 和[原生 D3D12](RenderBackends.md)。Vulkan、OpenGL、Linux 和 macOS 尚未接入。用隔离工程在 D3D11 主后端执行 `--lighting-self-test` 与 `--editor-self-test`。混合及原生模式下分别执行 `--hardware-rt-self-test` 与 `--gi-self-test`，核对实际派发和光照响应。
+当前在 Windows 上支持严格 D3D11、D3D11 搭配 D3D12/DXR 和[原生 D3D12](RenderBackends.md)。Vulkan、OpenGL、Linux 和 macOS 尚未接入。
+
+用独立的输出目录分别执行 `--lighting-self-test --backend d3d11`、`--lighting-self-test --backend d3d11Dxr --no-backend-fallback` 和 `--lighting-self-test --backend d3d12 --no-backend-fallback`，每次指定 `--capture-dir`。检查 `lighting-report.json` 中的请求与生效后端、直接光调试视图、PCF16 和 PCSS 的接收面像素。D3D11 额外覆盖软件解析射线，原生 12 验证该请求的降级原因与光栅画面。
+
+在支持 DXR 的设备上，混合与原生测试还要求点光、聚光和矩形光的遮挡响应，分别关闭单灯投影、硬件阴影和全局阴影，并将遮挡物移到光源背后。硬件结果需确认 `hardwareExecution.status` 为 `passed`，且有实际派发。可配合 `--hardware-rt-self-test` 和 `--gi-self-test` 验证场景输出及光照历史。完整 `--editor-self-test` 仍需 D3D11 主后端。
 
 ## 扩展与迭代
 
