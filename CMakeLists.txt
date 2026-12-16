@@ -4,6 +4,7 @@ include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+include(cmake/BuildAcceleration.cmake)
 if(MSVC)
     add_compile_options(/utf-8)
 endif()
@@ -149,6 +150,17 @@ endif()
 # Vendored ImGuizmo is compiled under /W4; silence its signed/unsigned noise.
 set_source_files_properties(vendor/ImGuizmo/src/ImGuizmo.cpp PROPERTIES
     COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/wd4245>")
+# Optional PCH/unity settings; MSBuild /MP is enabled separately for all targets.
+if(RA_UNITY_BUILD)
+    # Every app/* smoke driver carries its own anonymous-namespace harness
+    # helpers with identical names (require, savePixels, ...); merging those TUs
+    # into one jumbo unit would be a guaranteed redefinition error. Keep them as
+    # individual TUs, and keep the vendored ImGuizmo TU independent as well.
+    file(GLOB RA_APP_SMOKE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app/*.cpp")
+    set_source_files_properties(${RA_APP_SMOKE_SOURCES} vendor/ImGuizmo/src/ImGuizmo.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+endif()
+ra_apply_build_acceleration(RestArtEngine)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT RestArtEngine)
 
 include(CTest)

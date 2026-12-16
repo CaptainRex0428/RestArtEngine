@@ -11,7 +11,10 @@
       "displayName": "Windows / Visual Studio 2022 x64",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
-      "binaryDir": "${sourceDir}/build/cmake-vs2022"
+      "binaryDir": "${sourceDir}/build/cmake-vs2022",
+      "cacheVariables": {
+        "RA_MP": "ON"
+      }
     }
   ],
   "buildPresets": [

@@ -1,0 +1,43 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <_RaDxcRuntimeScript>$(MSBuildThisFileDirectory)Copy-DxcRuntime.ps1</_RaDxcRuntimeScript>
+  </PropertyGroup>
+
+  <!-- Cache discovery, not deployment. The signature includes the requested
+       SDK, all candidate DLLs and the resolver, so SDK changes invalidate it.
+       Copy still runs on every Build and repairs missing destination DLLs. -->
+  <Target Name="RestArtEngineCopyDxcRuntime" AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(Platform)' == 'x64'">
+    <PropertyGroup>
+      <RaDxcKitsRoot Condition="'$(RaDxcKitsRoot)' == ''">$([MSBuild]::GetRegistryValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Kits\Installed Roots', 'KitsRoot10'))</RaDxcKitsRoot>
+      <_RaDxcBin>$([MSBuild]::EnsureTrailingSlash('$(RaDxcKitsRoot)'))bin\</_RaDxcBin>
+      <_RaDxcState>$([MSBuild]::EnsureTrailingSlash('$(IntDir)'))dxc-runtime</_RaDxcState>
+    </PropertyGroup>
+    <ItemGroup>
+      <_RaDxcInputs Include="$(_RaDxcRuntimeScript);$(_RaDxcBin)10.0.*\x64\dxcompiler.dll;$(_RaDxcBin)10.0.*\x64\dxil.dll" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_RaDxcSignature>$(WindowsTargetPlatformVersion)|$(RaDxcKitsRoot)|@(_RaDxcInputs-&gt;'%(FullPath)|%(ModifiedTime)', '|')</_RaDxcSignature>
+    </PropertyGroup>
+    <ReadLinesFromFile File="$(_RaDxcState).signature" Condition="Exists('$(_RaDxcState).signature')">
+      <Output TaskParameter="Lines" ItemName="_RaDxcPreviousSignature" />
+    </ReadLinesFromFile>
+    <MakeDir Directories="$(IntDir)" />
+    <!-- The trailing dot keeps a registry root ending in '\' from escaping
+         its closing quote when powershell.exe parses the command line. -->
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(_RaDxcRuntimeScript)&quot; -SelectionFile &quot;$(_RaDxcState).path&quot; -SdkVersion &quot;$(WindowsTargetPlatformVersion)&quot; -KitsRoot &quot;$(_RaDxcBin)..&quot;"
+          Condition="!Exists('$(_RaDxcState).path') or '@(_RaDxcPreviousSignature)' != '$(_RaDxcSignature)'" />
+    <WriteLinesToFile File="$(_RaDxcState).signature" Lines="$(_RaDxcSignature)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ReadLinesFromFile File="$(_RaDxcState).path">
+      <Output TaskParameter="Lines" ItemName="_RaDxcSelectedDirectory" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'@(_RaDxcSelectedDirectory)' != ''">
+      <_RaDxcRuntime Include="@(_RaDxcSelectedDirectory-&gt;'%(Identity)\dxcompiler.dll');@(_RaDxcSelectedDirectory-&gt;'%(Identity)\dxil.dll')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_RaDxcRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(_RaDxcRuntime)' != ''" />
+    <Warning Text="No matching x64 DXC runtime found in the Windows SDK. Hardware ray tracing will report unavailable." Condition="'@(_RaDxcRuntime)' == ''" />
+    <ItemGroup>
+      <FileWrites Include="$(_RaDxcState).path;$(_RaDxcState).signature;@(_RaDxcRuntime-&gt;'$(OutDir)%(Filename)%(Extension)')" />
+    </ItemGroup>
+  </Target>
+</Project>

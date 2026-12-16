@@ -84,9 +84,6 @@ project "RestArtEngine"
 	filter "system:windows"
 		systemversion "latest"
 		defines { "_WINDOWS", "_CONSOLE" }
-		postbuildcommands {
-			'powershell -NoProfile -ExecutionPolicy Bypass -File "' .. path.getabsolute("scripts/Copy-DxcRuntime.ps1") .. '" -Destination "%{cfg.targetdir}" -SdkVersion "$(WindowsTargetPlatformVersion)"'
-		}
 
 	filter "configurations:Debug"
 		runtime "Debug"
@@ -104,3 +101,16 @@ project "RestArtEngine"
 		optimize "On"
 		symbols "Off"
 		defines { "_DIST", "NDEBUG" }
+
+-- Keep runtime deployment in the build graph, including no-op builds where a
+-- DLL was removed. Discovery is cached; ordinary builds use MSBuild Copy only.
+if _ACTION == "vs2022" then
+	require("vstudio")
+	local runtimeTargets = path.getabsolute("scripts/Copy-DxcRuntime.targets")
+	premake.override(premake.vstudio.vc2010, "importExtensionTargets", function(base, prj)
+		base(prj)
+		if prj.name == "RestArtEngine" then
+			premake.x('<Import Project="%s" />', path.translate(path.getrelative(prj.location, runtimeTargets), "\\"))
+		end
+	end)
+end

@@ -84,6 +84,8 @@ RestArtEngine.panels.ini
 # Test / validation output
 /screenshots/
 /artifacts/
+__pycache__/
+*.pyc
 
 # ---------------------------------------------------------------------------
 # Public documentation allowlist. New public docs must be explicitly listed;

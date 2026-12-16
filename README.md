@@ -149,7 +149,7 @@ Content 浏览器分 Project/Engine 两个来源，支持面包屑、前后退�
 
 - Windows 10 / 11（x64）
 - Visual Studio 2022 或 Visual Studio Build Tools 2022，安装「使用 C++ 的桌面开发」，包含 MSVC v143 x64/x86 工具和 Windows SDK
-- CMake **3.24+**（仅 CMake 构建方式需要）
+- CMake **3.24+**（CMake 构建方式）。可选的 FASTBuild 后端需要带对应生成器的 CMake **4.2+**
 - Premake **5.0**（仅 Premake 生成 solution 方式需要；`premake5.exe` 随仓库在 `scripts/premake/`）
 - Git（第三方依赖是 submodule，首次需 `git submodule update --init`）
 - D3D11 路径需要 Feature Level 11.0；硬件设备创建失败时可回退 WARP 软件渲染（性能较低）
@@ -162,6 +162,43 @@ Content 浏览器分 Project/Engine 两个来源，支持面包屑、前后退�
 
 ```powershell
 git submodule update --init
+```
+
+### 统一构建脚本
+
+Windows PowerShell 5.1 和 PowerShell 7 都可以调用 `scripts/Build.ps1` 完成工程生成、构建与耗时记录。以下示例在仓库根目录运行，其他目录可使用脚本的完整路径。
+
+```powershell
+.\scripts\Build.ps1                              # Premake / Debug，引擎及依赖，增量构建
+.\scripts\Build.ps1 -Configuration Release -Rebuild
+.\scripts\Build.ps1 -Backend CMake -Configure    # VS 2022 x64，启用 /MP
+.\scripts\Build.ps1 -Backend CMake -Target All   # 包含测试目标
+```
+
+助手自动定位 VS 2022 的 x64 MSBuild。Premake 配置或源文件列表变化时重新生成工程，`-Configure` 可强制重新生成。CMake 默认复用 `build/cmake-vs2022`，也可用 `-BuildDirectory` 指定本仓库的 VS 2022 x64 构建目录；不接受其他源码目录的缓存。`Dist` 配置仅适用于 Premake。
+
+每次运行在 `artifacts/build-assistant/` 下保存独立日志和 `report.json`，`latest.json` 指向最近完成调用的数据（其中 `logDirectory` 给出日志位置）。报告包含成功／失败、退出码、生成／构建墙钟耗时和 MSBuild 编译／链接任务累计耗时；任务累计值可能重叠，不能相加当作总耗时。暂支持英文和中文 MSBuild 任务摘要，缺失数据记为 `null`。工具失败时脚本返回非零退出码。
+
+使用 MSBuild 时，`-Jobs` 控制同时运行的项目数，默认 1。每个项目仍可通过 MSVC `/MP` 并行编译源文件。助手会拒绝同一仓库中的另一个助手构建，从 IDE 发起的构建请避开同一输出目录。
+
+新的 CMake Visual Studio 配置默认启用 `RA_MP`，Ninja 等生成器不注入 `/MP`。已有缓存如保存了 `RA_MP=OFF`，可用助手的 `-Configure` 或 CMake 的 `-DRA_MP=ON` 开启；`RA_PCH` 与 `RA_UNITY_BUILD` 保持默认关闭。助手基础检查可运行 `scripts/Test-BuildAssistant.ps1`。
+
+Premake 的 DXC 部署在首次构建或 SDK／解析脚本变化时查找配对的 `dxcompiler.dll` 和 `dxil.dll`，普通构建使用 MSBuild 增量复制，目标 DLL 丢失时也会补齐。`scripts/Test-DxcRuntime.ps1` 使用临时 SDK 夹具验证版本选择、增量复制和丢失恢复。
+
+**编译缓存与局域网联编**　选择 FASTBuild 后端即可用现有 CMake 目标构建 Debug 或 Release。需要带 FASTBuild 生成器的 [CMake 4.2 或更新版本](https://cmake.org/cmake/help/latest/generator/FASTBuild.html)、[FASTBuild x64](https://fastbuild.org/docs/download.html) 和 VS 2022 C++ 工具链。已验证 CMake 4.5.1、FASTBuild 1.20。可将两个工具加入 PATH，也可通过 `-CMakeExecutable` 和 `-FBuildExecutable` 指定路径。本机可以直接运行下列命令。
+
+```powershell
+.\scripts\Build.ps1 -Backend FASTBuild -Jobs 12
+.\scripts\Build.ps1 -Backend FASTBuild -Jobs 12 -Rebuild
+```
+
+该后端的 `-Jobs` 控制本机 FASTBuild 工作线程数，省略时由 FASTBuild 选择。`-Rebuild` 强制重建并允许命中对象缓存。Debug 和 Release 分别输出到 `build/fastbuild-debug`、`build/fastbuild-release`，缓存默认保存在 `artifacts/fastbuild-cache`，可用 `-CacheDirectory` 指定位置。每次运行的 `report.json` 记录 Hits、Misses、Stores，旁边的 `fastbuild-report.json` 含远程 CPU 时间和各编译任务统计。
+
+在用于提供算力的 Windows 机器上启动同版 `FBuildWorker.exe`，然后在发起构建的机器上用实际节点名替换下例的 `build-pc`。多个节点用分号分隔。工作节点可用时，FASTBuild 会分发适合远程执行的编译任务，并在发起端链接。查看日志中的 `<REMOTE: ...>` 和原始报告中的 `Remote CPU Time` 可确认实际参与情况。[节点配置](https://www.fastbuild.org/docs/features/distribution.html) · [环境变量](https://www.fastbuild.org/docs/environmentvariables.html)
+
+```powershell
+$env:FASTBUILD_WORKERS = 'build-pc'
+.\scripts\Build.ps1 -Backend FASTBuild -Distributed -Rebuild
 ```
 
 ### 方式一：Premake 生成 solution（Rider / Visual Studio）
